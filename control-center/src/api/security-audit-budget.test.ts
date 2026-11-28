@@ -6,6 +6,7 @@ import {
   createSecurityAuditBudget,
   criticReserveFor,
   freeSecurityAuditUnits,
+  fundedSecurityAuditHunterCount,
   minimumSecurityAuditBudget,
   planSecurityAuditHuntWave,
   refundSecurityAuditHunters,
@@ -799,4 +800,15 @@ test("an unlimited budget launches every planned unit without NaN", () => {
   assert.equal(wave.ledger.spent.hunters, 5);
   assert.equal(wave.ledger.pendingUnits, 0);
   assert.equal(securityAuditBudgetOverLimit(wave.ledger), false);
+});
+
+test("committed candidate verification cannot finance another hunt wave",()=>{
+  let l=ledgerFor("standard",12,3);
+  for(let i=0;i<4;i++){const r=spendSecurityAuditRecon(l);assert.ok(r.ok);l=r.ledger;}
+  const reserved=setSecurityAuditValidationReserve(l,4);assert.equal(reserved.shortfall,0);l=reserved.ledger;
+  assert.equal(fundedSecurityAuditHunterCount(l,4),0);
+  assert.equal(planSecurityAuditHuntWave(l,["next"],4).ok,false);
+  assert.equal(l.spent.hunters,0);
+  for(let i=0;i<4;i++){const r=spendSecurityAuditVerifier(l);assert.ok(r.ok);l=r.ledger;}
+  assert.equal(l.spent.verifiers,4);assert.equal(securityAuditBudgetOverLimit(l),false);
 });

@@ -423,3 +423,12 @@ export function consolidateCandidates(inputs: readonly CandidateIdentityInput[])
   // no afecta a ninguna decisión: son los que NO se agrupan.
   return { clusters, ungrouped, ambiguous };
 }
+
+/** Canonicalize only syntax of a chain of source symbols, without guessing
+ * equivalence of prose, controls, operations or arbitrary subsystem names. */
+export function normalizeCoverageBoundary(raw: string): string {
+  const trimmed=raw.trim();
+  const parts=trimmed.split(/\s*(?:→|->)\s*/);
+  if(parts.length<2||parts.some(p=>!/^[$A-Za-z_][$A-Za-z0-9_.:#/-]*(?:\([$A-Za-z0-9_,. ]*\))?$/.test(p))) return raw;
+  return parts.map(p=>p.replace(/, +/g,",").replace(/\( +/g,"(").replace(/ +\)/g,")")).join("→");
+}

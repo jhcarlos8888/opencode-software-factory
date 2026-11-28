@@ -457,3 +457,12 @@ test("A version diagnostic chained to a destructive command remains blocked", ()
   assert.equal(assessOpenCodePermission({ action: "shell", resources: [command], save: ["*"] }, projectPath, "workspace-write", undefined, { command, workdir: projectPath }).verdict, "block", command);
   assert.equal(claude("Bash", { command }).verdict, "block", command);
 });
+
+test("explicit native test commands authorize the existing scoped automatic Tester, never a negation or example",()=>{
+  for(const input of ["Ejecuta node --test y entrega la salida.","Ejecuta `node --test`.","Corre npm test."]) assert.equal(hasExplicitTesterExecutionRequest(input),true,input);
+  for(const input of ["No ejecutes node --test.","Ejecuta npm test. No ejecutes node --test.","Ejemplo: ejecuta node --test.","¿Ejecuta npm test?"]) assert.equal(hasExplicitTesterExecutionRequest(input),false,input);
+});
+
+test("explicit full test authority does not follow from a command with extra arguments",()=>{
+  for(const input of ["Ejecuta node --test test/unit.test.js.","Ejecuta npm test -- --watch.","Ejecuta node --test && npm install.","Ejecuta `npm test` con argumentos adicionales."]) assert.equal(hasExplicitTesterExecutionRequest(input),false,input);
+});

@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { buildExecutionSummary, createHandoffId, formatRoundSummaryMessage, type ExecutionSummary, type HandoffDescriptor, type HandoffOutputMetadata, type HandoffOutputRecord, type AgentResult } from "./orchestration.js";
 import { MAX_FILES_PER_WORK_THREAD, type InstructionFileMetadata, type StoredInstructionFile, type ValidInstructionFile } from "./instruction-files.js";
 import { workInstructionLimitError } from "./work-instruction-limit.js";
+import { initializeAuditorRegistry, collectHistoricalInspectionProposals } from "./auditor-registry.js";
 import { initializeSecurityAuditSchema } from "./security-audit-persistence.js";
 
 export type EngineId = "opencode" | "claude";
@@ -280,6 +281,8 @@ if (providerTable && !providerTable.sql.includes("'opencode-go'")) {
 // fuente canónica; estas tablas solo indexan y habilitan reanudación.
 // Llamada única, idempotente y aditiva, después del esquema actual.
 initializeSecurityAuditSchema(db);
+initializeAuditorRegistry(db);
+collectHistoricalInspectionProposals(db);
 
 export function listAssignments(): AgentAssignment[] {
   const rows = db.prepare(

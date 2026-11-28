@@ -473,9 +473,19 @@ export function spendSecurityAuditVerifier(
  * - La reserva de validación y el crítico final nunca se tocan.
  * - Caza solo tras completar las 4 llamadas baseline de recon.
  */
+/** Already owed validation calls are not available to finance new hunters. */
+export function fundedSecurityAuditHunterCount(ledger: SecurityAuditBudgetLedger, committedVerifiers = 0): number {
+  if(!Number.isSafeInteger(committedVerifiers)||committedVerifiers<0) throw new SecurityAuditBudgetConfigError("invalid committed validation calls");
+  const rawFree=Math.max(0,Math.floor(freeSecurityAuditUnits(ledger)));
+  const perCandidate=validatorsPerCandidateFor(ledger.profile);
+  if(perCandidate===1) return rawFree;
+  return Math.max(0,Math.min(rawFree,Math.floor((rawFree+ledger.reserved.validation-committedVerifiers)/(1+perCandidate))));
+}
+
 export function planSecurityAuditHuntWave(
   ledger: SecurityAuditBudgetLedger,
   unitIds: readonly string[],
+  committedVerifiers = 0,
 ): SecurityAuditWaveResult {
   if (!Array.isArray(unitIds) || unitIds.some((id) => typeof id !== "string" || id.length === 0)) {
     throw new SecurityAuditBudgetConfigError("unitIds debe ser una lista de strings no vacíos");
@@ -509,17 +519,7 @@ export function planSecurityAuditHuntWave(
   // verificador por candidato ya cubierto) y se conserva el comportamiento
   // previo: cazar todo el excedente libre. Con `maxInvocations === null`
   // `rawFree` es Infinity y el cociente también, así que se lanza todo sin NaN.
-  const perCandidate = validatorsPerCandidateFor(provisional.profile);
-  const rawFree = Math.max(0, Math.floor(freeSecurityAuditUnits(provisional)));
-  const huntCap = perCandidate === 1
-    ? rawFree
-    : Math.floor((rawFree + provisional.reserved.validation) / (1 + perCandidate));
-  // Los hunters se pagan del excedente libre (`spendCategory` de hunters tiene
-  // `key === null`): `huntCap` solo financia la verificación del candidato, así
-  // que `rawFree` entra SIEMPRE en el mínimo. Sin él, `huntCap > rawFree`
-  // (reserva de validación alta) lanzaba por encima del excedente y el gasto
-  // moría con `SecurityAuditBudgetConfigError`.
-  const launch = Math.max(0, Math.min(unitIds.length, rawFree, huntCap));
+  const launch = Math.min(unitIds.length, fundedSecurityAuditHunterCount(provisional, committedVerifiers));
   if (unitIds.length > 0 && launch === 0) {
     // Ninguna unidad es financiable: rechazo seguro con el motivo oficial y el
     // ledger de entrada intacto (el `provisional` local —con el crítico

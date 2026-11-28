@@ -215,3 +215,16 @@ test("budget-exhausted runs list pending fingerprints as candidates, not finding
   assert.equal(candidatesSection.includes("| fp-pendiente |"), false, "no entra en la tabla");
   assert.equal(bundle.stats.confirmed, 1);
 });
+
+test("shared exact trace coordinates are triage groups, not automatic deletion or merging",()=>{
+  const trace=[{file:"src/documents.js",line:21,kind:"entrypoint"},{file:"src/documents.js",line:22,kind:"propagation"},{file:"src/documents.js",line:26,kind:"sink"}];
+  const a={...confirmedHigh,fingerprint:"bola-read-a",traceCoordinates:trace};
+  const b={...confirmedHigh,fingerprint:"bola-read-b",traceCoordinates:trace};
+  const c={...confirmedHigh,fingerprint:"predictable-id",traceCoordinates:trace};
+  const d={...confirmedHigh,fingerprint:"separate-write",traceCoordinates:[...trace.slice(0,2),{file:"src/documents.js",line:38,kind:"sink"}]};
+  const bundle=buildSecurityAuditReports(input({findings:[a,b,c,d]}));
+  assert.equal(bundle.stats.confirmed,4);assert.equal(bundle.stats.duplicatesRemoved,0);
+  assert.match(bundle.report,/Rutas de evidencia compartidas/);
+  assert.match(bundle.report,/`bola-read-a`, `bola-read-b`, `predictable-id`/);
+  assert.ok(!(bundle.report.split("### Rutas de evidencia compartidas")[1]??"").split("## 3.")[0]?.includes("separate-write"));
+});

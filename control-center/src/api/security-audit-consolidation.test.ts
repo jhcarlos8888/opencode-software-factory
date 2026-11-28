@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  normalizeCoverageBoundary,
   classifyCandidateIdentity,
   consolidationKey,
   exactCandidateEquivalenceKey,
@@ -187,4 +188,11 @@ test("near-identical titles are never grouped when file or missing control diffe
   const result = consolidateCandidates([orders, documents, identityVariant]);
   assert.equal(result.clusters.length, 0, "parecidos textuales nunca se agrupan");
   assert.equal(result.ungrouped.length + result.ambiguous.length, 3);
+});
+
+test("coverage normalization merges only syntax of identical symbol chains",()=>{
+ assert.equal(normalizeCoverageBoundary("caller -> getDocument(authenticatedUser, id) -> documents:Map"),"caller→getDocument(authenticatedUser,id)→documents:Map");
+ assert.equal(normalizeCoverageBoundary("caller→getDocument(authenticatedUser,id)→documents:Map"),"caller→getDocument(authenticatedUser,id)→documents:Map");
+ assert.notEqual(normalizeCoverageBoundary("caller→createDocument(owner,text)→documents:Map"),normalizeCoverageBoundary("caller→getDocument(authenticatedUser,id)→documents:Map"));
+ assert.equal(normalizeCoverageBoundary("read with no owner check -> store"),"read with no owner check -> store");
 });

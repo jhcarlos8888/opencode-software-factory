@@ -8,6 +8,8 @@ import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { query as claudeQuery } from "@anthropic-ai/claude-agent-sdk";
 import { readClaudeLocalConfig } from "./models.js";
+import { persistentInspectionKey, observeInspection, activeInspection, recordInspectionUse } from "./auditor-registry.js";
+import { humanWaitTimeoutMs, humanWaitAction } from "./human-wait-deadline.js";
 import { addAgentRunApprovals, matchesAgentRunApproval, buildRunApprovalPatterns } from "./permission-approvals.js";
 import {
   createExecutionAdmissionGate, grantAgentRunApprovalKey, hasAgentRunApprovalKey
@@ -87,6 +89,8 @@ type PendingResolver = (answer: DecisionAnswer) => void;
 type RuntimeState = {
   runId: string;
   cancelled: boolean;
+  cancelReason?: string;
+  decisionTimers?: Map<string, ReturnType<typeof setTimeout>>;
   securityAuditRunId?: string;
   focusedPaths?: readonly string[];
   focusedController?: AbortController;
@@ -527,6 +531,44 @@ function automaticTesterVerification(state: RuntimeState, agent: AgentInput): bo
   return hasExplicitTesterExecutionRequest(run.instructions);
 }
 
+/** Deterministic timer, no model or monitoring agent. The ordinary round is
+ * cancelled on expiry; a later continuation must start a new round. */
+function armHumanWaitDeadline(state: RuntimeState, id: string): void {
+  if (state.securityAuditRunId || state.focusedPaths || state.cancelled) return;
+  const timeout=humanWaitTimeoutMs();
+  const timers=state.decisionTimers ??= new Map();
+  const tick=() => {
+    timers.delete(id);
+    if (state.cancelled || runtimeByRun.get(state.runId)!==state) return;
+    const decision=getExecutionDecision(id);
+    const action=humanWaitAction(decision?.status,decision?.createdAt ?? "",Date.now(),timeout);
+    if(action==="stop") return;
+    if(action==="wait"){
+      timers.set(id,setTimeout(tick,1000));
+      return;
+    }
+    void cancelExecution(state.runId,"Tiempo máximo de espera de intervención humana agotado; la ronda se canceló sin aprobar la solicitud. Continúa mediante una nueva ronda.")
+      .catch(error=>addLog(state.runId,"AUDITOR","warning","No se pudo cerrar la espera: "+sanitizeText(String(error))));
+  };
+  timers.set(id,setTimeout(tick,timeout));
+}
+function clearHumanWaitDeadlines(state: RuntimeState): void {
+  for(const timer of state.decisionTimers?.values()??[]) clearTimeout(timer);
+  state.decisionTimers?.clear();
+}
+function observeRememberedInspection(state: RuntimeState, agent: AgentInput, projectPath: string,
+    assessment: Parameters<typeof persistentInspectionKey>[1], native: unknown, request?: unknown) {
+  if(state.securityAuditRunId || state.focusedPaths || state.cancelled || !agent.enabled) return null;
+  const k=persistentInspectionKey({...agent,projectPath},assessment,native,request);
+  if(!k) return null;
+  try { return observeInspection(getFactoryDatabase(),k); }
+  catch { return null; } // registry failure must not create authority
+}
+function markRememberedInspectionUsed(state: RuntimeState, agent: AgentInput, id: string): void {
+  try { recordInspectionUse(getFactoryDatabase(),id); }
+  catch { addLog(state.runId,"AUDITOR","warning","No se pudo actualizar el contador de autorización persistente.",agent.id); }
+}
+
 function createOpenCodeDecision(
   state: RuntimeState,
   agent: AgentInput,
@@ -536,7 +578,7 @@ function createOpenCodeDecision(
   nativeInput: Record<string, unknown> | null = null
 ): void {
   const requestId = String(request.id ?? "");
-  if (!requestId) return;
+  if (!requestId || state.cancelled) return;
   const requestKey = `${sessionId}:${requestId}`;
   if (kind === "permission" && state.seenOpenCodePermissionRequests.has(requestKey)) return;
   const snapshot = getExecutionSnapshot(state.runId);
@@ -559,8 +601,9 @@ function createOpenCodeDecision(
     addLog(state.runId, "AUDITOR", assessment.verdict === "block" ? "warning" : "info",
       `Revisión humana requerida para ${agent.agentId} · ${action}: ${assessment.reason}`, agent.id);
   }
+  const decisionId=randomUUID();
   createExecutionDecision({
-    id: randomUUID(),
+    id: decisionId,
     runId: state.runId,
     agentRunId: agent.id,
     engine: "opencode",
@@ -575,6 +618,7 @@ function createOpenCodeDecision(
   addLog(state.runId, agent.agentId.toUpperCase(), "warning", `Solicitud pendiente: ${description}`, agent.id);
   updateExecutionAgent(agent.id, { status: "waiting" });
   updateExecutionRun(state.runId, "waiting");
+  armHumanWaitDeadline(state,decisionId);
 }
 
 async function pollOpenCodeAgent(
@@ -591,12 +635,14 @@ async function pollOpenCodeAgent(
     openCodeRequest<unknown>(runtime, "GET", `/api/session/${encodeURIComponent(sessionId)}/permission`).catch(() => null),
     openCodeRequest<unknown>(runtime, "GET", `/api/session/${encodeURIComponent(sessionId)}/form`).catch(() => null)
   ]);
+  if(state.cancelled) return "";
   for (const item of parseTextParts(messages)) {
     if (seenParts.has(item.key)) continue;
     seenParts.add(item.key);
     addLog(state.runId, agent.agentId.toUpperCase(), item.tool ? "info" : "success", item.text, agent.id);
   }
   for (const request of parseOpenCodeData<OpenCodePermission>(permissions)) {
+    if(state.cancelled) return "";
     const requestId = String(request.id ?? "");
     if (!requestId) continue;
     const requestKey = `${sessionId}:${requestId}`;
@@ -634,16 +680,20 @@ async function pollOpenCodeAgent(
         throw new Error("No se pudo resolver la solicitud source-only: " + sanitizeText(String(error)));
       }
     }
+    if(state.cancelled) return "";
     const auditorDecision = assessOpenCodePermission(
       request, currentRun?.projectPath ?? "", agent.permissionProfile,
       { instructions: currentRun?.instructions ?? "", agentId: agent.agentId, requireNativeShellEvidence: true, automaticTesterVerification: automaticTesterVerification(state, agent), capabilityScope: currentRun?.configurationSnapshot?.auditorScope ?? "" }, nativeInput
     );
-    if (auditorDecision.verdict === "auto") {
+    const remembered=observeRememberedInspection(state,agent,currentRun?.projectPath??"",auditorDecision,nativeInput,request);
+    const persisted=auditorDecision.verdict!=="auto" && remembered!==null && activeInspection(remembered);
+    if (auditorDecision.verdict === "auto" || persisted) {
       try {
         await replyOpenCodePermission(runtime, sessionId, requestId, "once");
         state.seenOpenCodePermissionRequests.add(requestKey);
+        if(persisted && remembered) markRememberedInspectionUsed(state,agent,remembered.id);
         addLog(state.runId, "AUDITOR", "success",
-          `Permiso aprobado automáticamente por Auditor (solo esta operación): ${agent.agentId} · ${String(request.action ?? request.permission)}. ${auditorDecision.reason}`,
+          `Permiso aprobado automáticamente por Auditor (solo esta operación): ${agent.agentId} · ${String(request.action ?? request.permission)}. ${persisted ? "Autorización persistente exacta y revalidada: "+remembered!.id : auditorDecision.reason}`,
           agent.id);
         continue;
       } catch (error) {
@@ -1140,6 +1190,7 @@ async function createClaudeDecision(
   details: unknown,
   signal: AbortSignal
 ): Promise<DecisionAnswer> {
+  if(state.cancelled) return {action:"deny"};
   const id = randomUUID();
   createExecutionDecision({
     id, runId: state.runId, agentRunId: agent.id, engine: "claude",
@@ -1150,6 +1201,7 @@ async function createClaudeDecision(
   state.pendingCount++;
   updateExecutionAgent(agent.id, { status: "waiting" });
   updateExecutionRun(state.runId, "waiting");
+  armHumanWaitDeadline(state,id);
   try {
     return await new Promise<DecisionAnswer>((resolveDecision, rejectDecision) => {
       const finish = (answer: DecisionAnswer) => {
@@ -1352,9 +1404,12 @@ async function runClaudeAgent(
           roundInstructions: getExecutionSnapshot(state.runId)?.run.instructions ?? "",
           capabilityScope: getExecutionSnapshot(state.runId)?.run.configurationSnapshot?.auditorScope ?? ""
         }) : null;
-        if (auditorDecision?.verdict === "auto") {
+        const remembered=toolName==="Bash" && auditorDecision ? observeRememberedInspection(state,agent,projectPath,auditorDecision,auditInput) : null;
+        const persisted=auditorDecision?.verdict!=="auto" && remembered!==null && activeInspection(remembered);
+        if (auditorDecision?.verdict === "auto" || persisted) {
+          if(persisted && remembered) markRememberedInspectionUsed(state,agent,remembered.id);
           addLog(state.runId, "AUDITOR", "success",
-            `Permiso aprobado automáticamente por Auditor (solo esta operación): ${agent.agentId} · ${toolName}. ${auditorDecision.reason}`, agent.id);
+            `Permiso aprobado automáticamente por Auditor (solo esta operación): ${agent.agentId} · ${toolName}. ${persisted ? "Autorización persistente exacta y revalidada: "+remembered!.id : auditorDecision!.reason}`, agent.id);
           return { behavior: "allow", toolUseID: options.toolUseID };
         }
         if (auditorDecision?.verdict === "block") {
@@ -1707,6 +1762,7 @@ async function executeRun(
         const output = agent.engine === "opencode"
           ? await runOpenCodeAgent(state, agent, projectPath, factoryRoot, prompt)
           : await runClaudeAgent(state, agent, projectPath, factoryRoot, prompt, roleInstructions, claudeSkillsPlugin!);
+        if(state.cancelled) throw new Error(state.cancelReason ?? "Ejecución cancelada por el usuario.");
         const finishedAt = new Date().toISOString();
         const snapshot = getExecutionSnapshot(state.runId);
         const sessionId = snapshot?.agents.find((item) => item.id === agent.id)?.sessionId ?? null;
@@ -1754,13 +1810,13 @@ async function executeRun(
         if (state.cancelled) {
           updateExecutionAgent(agent.id, {
             status: "cancelled",
-            error: "Cancelado por el usuario.",
+            error: state.cancelReason ?? "Cancelado por el usuario.",
             finishedAt
           });
           return {
             agentRunId: agent.id, agentId: agent.agentId, engine: agent.engine, modelId: agent.modelId,
             sessionId: getExecutionSnapshot(state.runId)?.agents.find((item) => item.id === agent.id)?.sessionId ?? null,
-            status: "cancelled", startedAt, finishedAt, handoffId, output: "La fase fue cancelada por el usuario."
+            status: "cancelled", startedAt, finishedAt, handoffId, output: state.cancelReason ?? "La fase fue cancelada por el usuario."
           };
         }
         failures.push(agent.agentId);
@@ -1961,7 +2017,7 @@ async function executeRun(
       terminalStatus === "succeeded"
         ? "Ejecución completada. El resumen ejecutivo y el ledger de handoffs están disponibles."
         : terminalStatus === "cancelled"
-          ? "Ejecución cancelada por el usuario."
+          ? state.cancelReason ?? "Ejecución cancelada por el usuario."
           : "Ejecución terminada con una o más fases fallidas. Consulta el resumen ejecutivo y los logs.");
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -2008,6 +2064,7 @@ async function executeRun(
     }
     updateExecutionRun(state.runId, state.cancelled ? "cancelled" : "failed", true);
   } finally {
+    clearHumanWaitDeadlines(state);
     for (const controller of state.claudeControllers.values()) controller.abort();
     if (state.openCode && !state.openCode.closing) {
       state.openCode.closing = true;
@@ -2354,11 +2411,15 @@ function reconcileSecurityAuditRunsAfterRecovery(): void {
   }
 }
 
-export async function cancelExecution(runId: string): Promise<void> {
+export async function cancelExecution(runId: string, timeoutReason?: string): Promise<void> {
   const state = runtimeByRun.get(runId);
   if (!state) throw new Error("La ejecución no está activa en este proceso. Puede haber terminado o el servicio se reinició.");
   if(state.focusedPaths && !["queued","running","waiting"].includes(getExecutionRunStatus(runId)??"")) throw new Error("La ejecución focalizada ya terminó.");
+  if(state.cancelled) return;
   state.cancelled = true;
+  state.cancelReason=timeoutReason;
+  clearHumanWaitDeadlines(state);
+  if(timeoutReason) addLog(runId,"AUDITOR","warning",timeoutReason);
   state.focusedRunController?.abort();
   state.focusedController?.abort();
   for (const controller of state.claudeControllers.values()) controller.abort();
@@ -2372,7 +2433,10 @@ export async function cancelExecution(runId: string): Promise<void> {
     return;
   }
   if (state.openCode) {
-    for (const sessionId of state.openCode.sessions.values()) {
+    if(timeoutReason){
+      const runtime=state.openCode;
+      await Promise.all([...runtime.sessions.values()].map(sessionId=>openCodeRequest(runtime,"POST",`/api/session/${encodeURIComponent(sessionId)}/interrupt`,undefined,3000).catch(()=>undefined)));
+    } else for (const sessionId of state.openCode.sessions.values()) {
       await openCodeRequest(state.openCode, "POST", `/api/session/${encodeURIComponent(sessionId)}/interrupt`).catch(() => undefined);
     }
     state.openCode.child.kill("SIGTERM");
@@ -2382,12 +2446,12 @@ export async function cancelExecution(runId: string): Promise<void> {
   const snapshot = getExecutionSnapshot(runId);
   for (const agent of snapshot?.agents ?? []) {
     if (["queued", "running", "waiting"].includes(agent.status)) {
-      updateExecutionAgent(agent.id, { status: "cancelled", error: "Cancelado por el usuario.", finishedAt: new Date().toISOString() });
+      updateExecutionAgent(agent.id, { status: "cancelled", error: timeoutReason ?? "Cancelado por el usuario.", finishedAt: new Date().toISOString() });
     }
   }
   orphanExecutionDecisions(runId);
   updateExecutionRun(runId, "cancelled", true);
-  addLog(runId, "ORCHESTRATOR", "warning", "Se solicitó cancelar la ejecución.");
+  addLog(runId, "ORCHESTRATOR", "warning", timeoutReason ?? "Se solicitó cancelar la ejecución.");
 }
 
 export async function respondExecutionDecision(
@@ -2400,7 +2464,7 @@ export async function respondExecutionDecision(
     throw new Error("La solicitud ya fue respondida, está siendo procesada o no pertenece a esta ejecución.");
   }
   const state = runtimeByRun.get(runId);
-  if (!state) throw new Error("La sesión del motor ya no está activa. Reanuda la ejecución desde el motor o inicia una nueva.");
+  if (!state || state.cancelled) throw new Error("La sesión del motor ya no está activa. Reanuda la ejecución desde el motor o inicia una nueva.");
   if (decision.kind === "question" && response.action !== "answer") {
     throw new Error("Las solicitudes de aclaración requieren una respuesta escrita; no admiten permisos persistentes.");
   }

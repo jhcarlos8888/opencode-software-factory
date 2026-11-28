@@ -33,6 +33,7 @@ export interface SecurityAuditReportFinding {
   description: string;
   /** Ruta relativa al repo (ubicación de origen). */
   location?: string;
+  traceCoordinates?: readonly {file:string;line:number;kind:string}[];
   /** Frontera/confianza afectada. */
   boundary?: string;
   impact?: string;
@@ -277,10 +278,23 @@ export function buildSecurityAuditReports(
   reportLines.push(
     confirmed.length === 0
       ? "Sin vulnerabilidades confirmadas en esta pasada; la cobertura declarada es la indicada arriba."
-      : `${confirmed.length} hallazgo(s) confirmado(s) tras verificación independiente.`,
+      : `${confirmed.length} registro(s) confirmado(s) tras verificación independiente. El número de registros no equivale necesariamente al número de defectos únicos.`,
     "",
   );
 
+  const sharedPaths=new Map<string,SecurityAuditReportFinding[]>();
+  for(const finding of confirmed){
+    if(!finding.traceCoordinates?.length) continue;
+    const k=JSON.stringify(finding.traceCoordinates.map(t=>[t.file,t.line,t.kind]));
+    const group=sharedPaths.get(k)??[];group.push(finding);sharedPaths.set(k,group);
+  }
+  const related=[...sharedPaths.values()].filter(group=>group.length>1);
+  if(related.length){
+    reportLines.push("### Rutas de evidencia compartidas (revisión conjunta)", "",
+      "Los siguientes registros comparten una traza exacta. No se fusionan ni se descartan: pueden representar causas distintas o factores agravantes. Revisar conjuntamente antes de contar defectos únicos.", "");
+    for(const group of related) reportLines.push("- "+group.map(f=>"`"+f.fingerprint+"`").join(", "));
+    reportLines.push("");
+  }
   reportLines.push("## 3. Tabla de hallazgos confirmados", "");
   if (confirmed.length === 0) {
     reportLines.push("_Sin hallazgos confirmados._", "");

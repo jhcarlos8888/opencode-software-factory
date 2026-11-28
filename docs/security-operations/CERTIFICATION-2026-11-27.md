@@ -154,19 +154,23 @@ Certificado (evidencia en las secciones anteriores):
 No certificado:
 
 - Una auditoría Standard con **cobertura completa** del alcance. Es
-  aritméticamente imposible con 24 invocaciones y 21 unidades: 4 recon +
-  21 hunters + 2 críticos ≥ 27 antes de validar. La causa es la granularidad
-  de unidades, no el presupuesto.
+  no certificada con 24 invocaciones. Las 21 unidades finales incluyen 6
+  candidatas separadas de las 15 unidades de búsqueda. No se cuentan como
+  hunters las unidades candidatas: con las 15 unidades de búsqueda y los
+  6 candidatos observados, el coste orientativo de esa pasada es 4 recon +
+  15 hunters + 2 críticos + 12 verificadores = 33 invocaciones (sin
+  reintentos ni olas adicionales). El trabajo pendiente no se elimina para
+  aparentar cobertura.
 
 ## 5. Limitaciones y defectos residuales
 
 - **Duplicado funcional:** `bola-lectura-getDocument-sin-chequeo-propietario`
   y `documents-getdocument-bola-read` son dos `confirmed` con la misma
   ubicación (`src/documents.js:21-27`) y la misma causa raíz.
-  `consolidateCandidates` produjo 0 clústeres porque la clave exige
-  `attack_class` idéntico y ambos usan etiquetas sinónimas distintas. No se
-  fusionó: haría falta una taxonomía cerrada y aprobada, con pruebas que
-  demuestren equivalencia exacta. El tercer `confirmed`,
+  `consolidateCandidates` produjo 0 clústeres porque las hipótesis completas no son idénticas: en el ledger ambos usan
+  BOLA, pero una unidad candidata heredó la frontera de createDocument,
+  mientras que el candidato describe getDocument. Además las descripciones
+  y evidencias originales difieren. No se fusionó. El tercer `confirmed`,
   `documents-store-sequential-id-enumeration`, describe IDs predecibles que
   agravan el mismo defecto de autorización; no constituye un defecto
   independiente demostrado.
@@ -188,12 +192,11 @@ independientes: 3 `confirmed` y 2 `needs_validation`.
 - Ubicación común: `src/documents.js:21-27`.
 - Causa raíz común: lectura de documento sin comprobar la propiedad del
   solicitante (autorización ausente sobre el recurso).
-- Motivo de no consolidación: la clave de `consolidateCandidates` exige
-  `attack_class` y `missingControl` idénticos; las etiquetas son sinónimas pero
-  distintas y el control ausente difiere (`reference-validation` frente a
-  `owner-check`).
-- Decisión: se conservan separados porque no existe una taxonomía de clases
-  aprobada que acredite la equivalencia exacta. No se alteró ningún artefacto
+- Motivo de no consolidación: la clave de `consolidateCandidates` exige identidad de
+  la hipótesis completa y frontera coherente. Ambos attack_class son BOLA;
+  la frontera heredada y las afirmaciones textuales son diferentes.
+- Decisión: se conservan separados porque compartir una traza no demuestra
+  equivalencia exacta de todas las afirmaciones. No se alteró ningún artefacto
   histórico del run.
 
 ## 6. Evidencia reproducible

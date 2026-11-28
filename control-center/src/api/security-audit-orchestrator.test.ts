@@ -3458,7 +3458,7 @@ test("standard reserves TWO verifiers per candidate: phase 5 keeps a verifier fo
     runId: "orch-reserva-standard",
     profile: "standard",
     scope: { kind: "directory", scopePaths: ["src/api"] },
-    budget: { maxInvocations: 12, maxConcurrency: 1, maxDurationMs: 600_000 },
+    budget: { maxInvocations: 13, maxConcurrency: 1, maxDurationMs: 600_000 },
     priorRuns: [prior],
   }));
   const requestedA = reserveLog(coveredLogs, 2);
@@ -3473,7 +3473,7 @@ test("standard reserves TWO verifiers per candidate: phase 5 keeps a verifier fo
   const coveredPhase5 = covered.requests.filter((request) => request.phase === 5);
   assert.equal(coveredPhase3.length, 2);
   assert.equal(coveredPhase5.length, 2, "la fase 5 verifica cada confirmado con instancia fresca");
-  assert.equal(covered.requests.length, 11, "invocaciones 4+1+2+2+2 = 11 <= 12");
+  assert.equal(covered.requests.length, 11, "invocaciones 4+1+2+2+2 = 11 <= 13; dos slots precautorios quedan sin usar");
   const coveredFindings = readFindings("orch-reserva-standard");
   assert.equal(coveredFindings.length, 2);
   assert.ok(coveredFindings.every((record) => record.verdict === "confirmed"));
@@ -3754,4 +3754,15 @@ test("phase 3 rejects mismatched envelope even when the official record fingerpr
   assert.ok(outcome.unvalidatedFingerprints.includes("fp-1"));
   assert.ok(!readFindings(runId).some(r=>r.fingerprint==="fp-1"));
   assert.ok(readLedgerUnits(runId).some(u=>u.status==="candidate"&&(u.result_fingerprints as string[]).includes("fp-1")));
+});
+
+test("accepts a single final fenced JSON record after source braces without repairing malformed or ambiguous data",()=>{
+ const validator=(v:unknown):v is {candidates:unknown[]}=>Boolean(v&&typeof v==="object"&&Array.isArray((v as {candidates?:unknown}).candidates));
+ const valid=JSON.stringify({unit_id:"u",candidates:[],covered_paths:["src/documents.js"],uncovered:[]});
+ const fenced="Se construye { id, owner, text } antes del retorno.\n\n```json\n"+valid+"\n```";
+ assert.deepEqual(parseStructuredSecurityAuditOutput(fenced,validator),JSON.parse(valid));
+ assert.equal(parseStructuredSecurityAuditOutput(fenced.slice(0,-4),validator),null);
+ assert.equal(parseStructuredSecurityAuditOutput(fenced+"\n"+fenced,validator),null);
+ assert.equal(parseStructuredSecurityAuditOutput('{"candidates":[]',validator),null);
+ assert.equal(parseStructuredSecurityAuditOutput(fenced+"\nTexto final",validator),null);
 });

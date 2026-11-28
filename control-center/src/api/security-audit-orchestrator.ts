@@ -66,6 +66,7 @@ import {
   createSecurityAuditBudget,
   criticReserveFor,
   planSecurityAuditHuntWave,
+  fundedSecurityAuditHunterCount,
   refundSecurityAuditHunters,
   freeSecurityAuditUnits,
   spendSecurityAuditHunter,
@@ -106,6 +107,7 @@ import {
 import * as persistence from "./security-audit-persistence.js";
 // Paquete 2: consolidación conservadora de candidatos duplicados (módulo puro).
 import {
+  normalizeCoverageBoundary,
   consolidateCandidates,
   type CandidateIdentityInput,
   type ConsolidationCluster,
@@ -476,11 +478,17 @@ export function parseStructuredSecurityAuditOutput<T>(
   if (output.length > SECURITY_AUDIT_MAX_OUTPUT_CHARS) return null;
   const trimmed = output.trim();
   if (!trimmed) return null;
-  const start = trimmed.indexOf("{");
-  const end = trimmed.lastIndexOf("}");
-  if (start < 0 || end <= start) return null;
-  const candidate = trimmed.slice(start, end + 1);
-  if (candidate.length > SECURITY_AUDIT_MAX_OUTPUT_CHARS) return null;
+  // A unique, explicitly delimited final JSON block is unambiguous even if
+  // the prose before it contains source-code braces. Never repair, invent
+  // delimiters, parse a partial inner object, or choose between multiple blocks.
+  let candidate=trimmed;
+  const fences=[...trimmed.matchAll(/^\s*```(?:json)?[ \t]*$/gmi)];
+  if(fences.length){
+    if(fences.length!==2) return null;
+    const first=fences[0]!,last=fences[1]!;
+    if(!/^\s*```json[ \t]*$/i.test(first[0])||!/^\s*```[ \t]*$/.test(last[0])||trimmed.slice(last.index!+last[0].length).trim()) return null;
+    candidate=trimmed.slice(first.index!+first[0].length,last.index!).trim();
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(candidate);
@@ -1021,7 +1029,7 @@ function buildHunterPrompt(
     "Compañeros seleccionados: ATTACK-CLASSES.md + los bloques de dominio que apliquen a esta superficie.",
     "Entrega EXCLUSIVAMENTE un objeto JSON:",
     '{"unit_id":"<coverage_id>","candidates":[{"fingerprint":"id-estable","title":"título","description":"descripción con frontera y resultado","location":"ruta:linha","boundary":"frontera","impact":"impacto observado"}],"covered_paths":["ruta"],"uncovered":["ruta no cubierta"]}',
-    "unit_id debe ser EXACTAMENTE el coverage_id de esta unidad. covered_paths solo rutas reales de la unidad que hayas revisado en la fuente (nunca paths de otras unidades, directorios ni nombres inventados); las locations de candidates deben caer en esas rutas; uncovered solo rutas de la unidad que quedaron sin cubrir. Máximo 39900 caracteres.",
+    "unit_id debe ser EXACTAMENTE el coverage_id de esta unidad. covered_paths solo rutas reales de la unidad que hayas revisado en la fuente (nunca paths de otras unidades, directorios ni nombres inventados); las locations de candidates deben caer en esas rutas; uncovered solo rutas de la unidad que quedaron sin cubrir. Máximo 39900 caracteres. Un único objeto JSON válido; no uses fences ni prosa fuera del objeto. Escapa las comillas de código dentro de strings.",
     "Si la unidad queda cubierta sin candidatos, devuelve candidates vacío con covered_paths completo. Máximo 39900 caracteres.",
   ].join("\n");
 }
@@ -1140,7 +1148,7 @@ function buildVerifierPrompt(
     "Traza oficial: una sola ubicación puede ser entrypoint o sink. Con dos o más: primero entrypoint, último sink, TODOS los intermedios propagation. Nunca repitas entrypoint dentro de la misma traza. No combines operaciones distintas en una sola traza. Si no puedes confirmar una hipótesis, devuelve unverified con registro rejected completo del mismo fingerprint y motivo sustentado; si la evidencia es insuficiente, devuelve verified con needs_validation y bloqueadores reales.",
     "CONTRATO OFICIAL DEL OBJETO record (cada registro debe satisfacer UNA variante de items.oneOf):",
     JSON.stringify(JSON.parse(readFileSync(join(SECURITY_AUDIT_SKILL_DIR, "report-schema.json"), "utf8")).items),
-    "Máximo 39900 caracteres. No inventes evidencia.",
+    "Máximo 39900 caracteres. Responde con un único objeto JSON válido, sin fences, sin texto previo o posterior. Mantén descripciones breves y evita repetir evidencia; incluye todos los campos requeridos. No inventes evidencia.",
   );
   if (input.quick) {
     lines.push("Perfil quick: valida el candidato y, si queda confirmed o needs_validation, realiza también la verificación final del registro en esta misma instancia.");
@@ -1169,6 +1177,9 @@ function toReportFinding(record: Record<string, unknown>): SecurityAuditReportFi
       : null;
   }
   if (location) finding.location = location;
+  if(trace.length>0 && trace.every(e=>isRecord(e)&&typeof e.file==="string"&&Number.isSafeInteger(e.line)&&typeof e.kind==="string")) {
+    finding.traceCoordinates=trace.map(e=>{const t=e as Record<string,unknown>;return {file:String(t.file),line:Number(t.line),kind:String(t.kind)};});
+  }
   if (execution && typeof execution.observed_result === "string") {
     finding.observedResult = execution.observed_result;
   }
@@ -1309,9 +1320,17 @@ export function candidateFingerprintsAwaitingVerification(ctx: AuditContext): st
  * `pending × validatorsPerCandidateFor(profile)`: si la fase 3 se comiera la
  * reserva completa, la fase 5 retiraría registros recién validados.
  */
+function committedValidationCalls(ctx: AuditContext): number {
+  const pending=candidateFingerprintsAwaitingVerification(ctx).length*validatorsPerCandidateFor(ctx.config.profile);
+  if(ctx.config.profile==="quick") return pending;
+  const records=[...ctx.findings.values()];
+  const prior=records.some(r=>r.verdict==="rejected")?new Set(loadPriorRuns(ctx.config).filter(r=>r.target===ctx.config.projectPath).flatMap(r=>r.findings.filter(f=>isRecord(f)&&f.verdict==="confirmed").map(f=>String((f as Record<string,unknown>).fingerprint)))):new Set<string>();
+  return pending+records.filter(r=>r.verdict==="confirmed"||r.verdict==="needs_validation"||(r.verdict==="rejected"&&prior.has(String(r.fingerprint)))).length;
+}
+
 function refreshValidationReserve(ctx: AuditContext): void {
   const pending = candidateFingerprintsAwaitingVerification(ctx);
-  const requested = Math.max(1, pending.length * validatorsPerCandidateFor(ctx.config.profile));
+  const requested = Math.max(1, committedValidationCalls(ctx));
   const historicalOnly = pending.length > 0 && pending.every((fingerprint) =>
     ctx.discovererByFingerprint.get(fingerprint)?.source === "prior_run" &&
     !ctx.candidateById.has(fingerprint));
@@ -1646,7 +1665,7 @@ function parseReconSurfaces(
       : "ATTACK-CLASSES.md#Coverage";
     const unit = makeUnit({
       surface: path,
-      boundary,
+      boundary: normalizeCoverageBoundary(boundary),
       subsystem,
       attack_class: attackClass,
       startingPaths,
@@ -1839,7 +1858,7 @@ async function phaseOneRecon(ctx: AuditContext): Promise<void> {
   // reservan su verificación ANTES de planificar la primera ola de caza.
   refreshValidationReserve(ctx);
   const planned = [...ctx.units.values()].filter(unit => unit.status === "planned").length;
-  const allowance = freeSecurityAuditUnits(ctx.budget);
+  const allowance = fundedSecurityAuditHunterCount(ctx.budget,committedValidationCalls(ctx));
   if (Number.isFinite(allowance) && planned > allowance) {
     logAuditWarning(ctx, `Plan de cobertura post-recon: ${planned} unidades requieren caza; ${allowance} invocaciones disponibles, ${ctx.budget.reserved.critics} críticos y ${ctx.budget.reserved.validation} verificadores reservados. El presupuesto no financia la cobertura prevista; reducir alcance o elegir otro perfil antes de ampliar el presupuesto. Esta pasada conserva los pendientes.`);
   }
@@ -1908,6 +1927,7 @@ function planHunterWave(ctx: AuditContext): {
   const gate = planSecurityAuditHuntWave(
     ctx.budget,
     assignable.map((assignment) => assignment.unit.coverage_id),
+    committedValidationCalls(ctx),
   );
   if (!gate.ok) {
     return {
@@ -2045,7 +2065,7 @@ function applyCriticPlan(
     }
     const unit = makeUnit({
       surface,
-      boundary,
+      boundary: normalizeCoverageBoundary(boundary),
       subsystem,
       attack_class: attackClass,
       startingPaths,
@@ -2255,7 +2275,7 @@ function applyHunterOutput(
     });
     const candidateUnit = makeUnit({
       surface: `${unit.surface}#${fingerprint}`,
-      boundary: unit.boundary,
+      boundary: typeof candidate.boundary==="string" && candidate.boundary.trim() && candidate.boundary.length<=500 ? candidate.boundary.trim() : unit.boundary,
       subsystem: unit.subsystem,
       attack_class: unit.attack_class,
       startingPaths: unit.starting_paths,
@@ -2402,7 +2422,7 @@ async function phaseTwoHunting(ctx: AuditContext): Promise<void> {
     const parallelism = Math.max(1, Math.min(ctx.config.budget.maxConcurrency, 2));
     for (let offset = 0; offset < plan.assignments.length;) {
       if (ctx.deps.isCancelled() || deadlineExpired(ctx)) break;
-      const slots = Math.min(parallelism, freeSecurityAuditUnits(ctx.budget), plan.assignments.length - offset);
+      const slots = Math.min(parallelism, fundedSecurityAuditHunterCount(ctx.budget,committedValidationCalls(ctx)), plan.assignments.length - offset);
       if (slots < 1) break;
       const batch = plan.assignments.slice(offset, offset + slots);
       offset += slots;

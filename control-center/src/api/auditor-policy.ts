@@ -256,14 +256,16 @@ export function hasExplicitTesterExecutionRequest(instructions: string): boolean
   // authority. A standalone positive imperative is required.
   if (/[?¿]/.test(text) || /\b(?:ejemplo|simula|simular|hipotetic|no ejec|sin ejec|no quiero que|no debes?|nunca|evita)\b/.test(text)) return false;
   if (/(?:^|[.!;\n])[^.!;\n]{0,150}\b(?:no|sin|prohibido|abstente|evita)\b[^.!;\n]{0,100}\b(?:ejecut\w*|corr\w*|lanz\w*|realiz\w*|hag\w*|hac\w*)\b[^.!;\n]{0,40}\b(?:pruebas?|tests?)\b/.test(text)) return false;
-  return /(?:^|[.!;\n])\s*(?:por favor[, ]+)?(?:ejecuta|ejecute|corre|corra|realiza|realice|lanza|lance|haz|haga)\s+(?:(?:las|los|todas|todos|nuestras|nuestros)\s+){0,3}(?:pruebas?|tests?)\b/.test(text);
+  if (/(?:^|[.!;\n])[^.!;\n]{0,150}\b(?:no|sin|prohibido|abstente|evita)\b[^.!;\n]{0,100}\b(?:ejecut\w*|corr\w*|lanz\w*)\b[^.!;\n]{0,40}(?:node --test|npm test)\b/.test(text)) return false;
+  return /(?:^|[.!;\n])\s*(?:por favor[, ]+)?(?:ejecuta|ejecute|corre|corra|realiza|realice|lanza|lance|haz|haga)\s+(?:(?:las|los|todas|todos|nuestras|nuestros)\s+){0,3}(?:pruebas?|tests?)\b/.test(text) ||
+    /(?:^|[.!;\n])\s*(?:por favor[, ]+)?(?:ejecuta|ejecute|corre|corra|lanza|lance)\s+(?:`(?:node --test|npm test)`|(?:node --test|npm test))(?=\s*(?:[.!;]|$)|\s+y\s+(?:entrega|reporta|informa|muestra)\b)/.test(text);
 }
 
 /** Read-only Git receipts for a task-authorized automatic Tester. Only
  * repository metadata and bounded patches; never a wildcard, arbitrary options,
  * revision expressions, configured diff helpers, pipelines or environment overrides.
  * Git is executed in a trusted repository (not an OS sandbox). */
-function assessAutomaticTesterGitInspection(command: string, input: Record<string, unknown>, root: string): AuditorAssessment | null {
+export function assessAutomaticTesterGitInspection(command: string, input: Record<string, unknown>, root: string): AuditorAssessment | null {
   if (input.workdir !== root || (input.cwd !== undefined && input.cwd !== root) ||
       input.env !== undefined || input.environment !== undefined || requestsSandboxBypass(input)) return null;
   if (command.length > 1200 || /[\r\n\x00-\x1f]/.test(command)) return null;

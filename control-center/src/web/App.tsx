@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { OpenCodeQuestionForm, type OpenCodeFormField } from "./OpenCodeQuestionForm";
 import { InstructionTxtPicker, type SelectedInstructionFile, type InstructionFileMetadata } from "./InstructionTxtPicker";
 import { catalogProviderOptions, modelsForOpenCodeProvider, preferredOpenCodeProvider } from "./model-catalog";
+import { AuditorRegistry } from "./AuditorRegistry";
 import { SecurityOperations } from "./SecurityOperations";
 import { projectEngineActivity } from "./engine-activity";
 import { MAX_WORK_INSTRUCTION_CHARS } from "../api/work-instruction-limit";
@@ -934,6 +935,7 @@ export default function App() {
                 <span><strong>AUTOREPARACIÓN DESACTIVADA</strong></span>
               </div>
             </div>
+            <AuditorRegistry />
             {(!execution || execution.decisions.length === 0) && (
               <div className="decision-empty">
                 <strong>No hay solicitudes pendientes.</strong>

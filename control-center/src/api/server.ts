@@ -1,4 +1,7 @@
 import Fastify from "fastify";
+import { DatabaseSync } from "node:sqlite";
+import { listInspectionGrants, historicalPermissionInventory, changeInspectionGrant } from "./auditor-registry.js";
+import { humanWaitTimeoutMs } from "./human-wait-deadline.js";
 import cors from "@fastify/cors";
 import fastifyStatic from "@fastify/static";
 import { existsSync, readFileSync, statSync } from "node:fs";
@@ -127,6 +130,45 @@ registerSecurityAuditRoutes(app, {
   listSecurityAuditExecutionRunIds,
   validateCapabilityScopeInput,
   workInstructionLimitError
+});
+
+// Only the local control plane administers grants; agents receive no MCP
+// capability for this API. No arbitrary command, SQL or path is accepted.
+app.get("/api/auditor/registry", async () => {
+  const db=getFactoryDatabase();
+  return { grants:listInspectionGrants(db), inventory:historicalPermissionInventory(db),
+    humanWaitTimeoutMs:humanWaitTimeoutMs() };
+});
+app.post<{Params:{id:string};Body:{action?:unknown;confirmed?:unknown}}>("/api/auditor/registry/:id", async (request,reply)=>{
+  const {id}=request.params;
+  const action=request.body?.action;
+  // An explicit same-origin browser action is required, not a CLI grant.
+  // This is not authentication against a malicious same-OS-user process.
+  const origin=request.headers.origin;
+  const validOrigin=origin==="http://127.0.0.1:"+port || origin==="http://localhost:"+port ||
+    origin==="http://127.0.0.1:5173" || origin==="http://localhost:5173";
+  if(!validOrigin || request.headers["sec-fetch-site"]!=="same-origin"){
+    return reply.code(403).send({error:"Las autorizaciones persistentes se administran desde el formulario local."});
+  }
+  if(!/^[a-f0-9]{64}$/.test(id) || (action!=="approve" && action!=="revoke") || request.body?.confirmed!==true)
+    return reply.code(400).send({error:"Confirma una autorización concreta o su revocación."});
+  if(!changeInspectionGrant(getFactoryDatabase(),id,action)) return reply.code(409).send({error:"La autorización no existe o no supera la política actual."});
+  return {grants:listInspectionGrants(getFactoryDatabase())};
+});
+app.get("/api/auditor/integrity", async () => {
+  // This endpoint opens the one factory-owned database read-only, never accepts
+  // SQL or paths, and returns only metadata/counts, not source or credentials.
+  const db=new DatabaseSync(databaseInfo.path,{readOnly:true});
+  try {
+    return {
+      quickCheck:db.prepare("PRAGMA quick_check").all().every(row=>Object.values(row)[0]==="ok")?"ok":"failed",
+      foreignKeyViolations:db.prepare("PRAGMA foreign_key_check").all().length,
+      executions:db.prepare("SELECT count(*) AS n FROM execution_runs").get()?.n,
+      assignments:db.prepare("SELECT count(*) AS n FROM agent_assignments").get()?.n,
+      audits:db.prepare("SELECT count(*) AS n FROM security_audit_runs").get()?.n,
+      verifiedRemediations:db.prepare("SELECT count(*) AS n FROM security_audit_remediations WHERE state='verified_fixed'").get()?.n
+    };
+  } finally {db.close();}
 });
 
 app.get("/api/health", async () => {
