@@ -384,11 +384,11 @@ test("automatic Tester Git inspection admits only concrete native metadata reque
     const check=(command:string,overrides:Record<string,unknown>={},resources=[command],auth=authority)=>
       assessOpenCodePermission({action:"shell",resources,save:["git diff *"],metadata:{input:{command}}},root,"approval-required",auth,{command,workdir:root,...overrides});
     const exact="git diff --stat -- src/documents.js test/documents.test.js";
-    for(const command of ["git status --porcelain","git status --short","git diff --stat",exact,"git diff --check -- src/documents.js","git diff --name-only","git diff -U2 -- src/documents.js","git diff --unified=2 -- test/documents.test.js"]) {
+    for(const command of ["git status --porcelain","git status --short","git diff --stat",exact,"git diff --check -- src/documents.js","git diff --name-only","git diff -U2 -- src/documents.js","git diff -- src/documents.js","git diff --unified=2 -- test/documents.test.js"]) {
       assert.equal(check(command).verdict,"auto",command);
       assert.equal(assessAuditorTool({engine:"claude",toolName:"Bash",input:{command,workdir:root},projectPath:root,permissionProfile:"approval-required",automaticTesterVerification:true}).verdict,"auto",command);
     }
-    for(const command of ["git diff --stat -- ../file","git diff --stat -- src/escape.js","git diff --stat -- .git/config","git diff --stat -- .env","git diff --stat -- /etc/passwd","git diff --stat -- src/missing.js","git diff --stat -- src/*","git diff --ext-diff","git diff --stat --output=/tmp/out","git diff --stat --no-index /etc/passwd src/documents.js","git status; git push","git diff --stat | bash","git diff --stat > output","git diff --stat HEAD~1","git diff -U2","git diff -U999999 -- src/documents.js","git diff -U2 -- src/escape.js","git push","git config --local --list"]) {
+    for(const command of ["git diff --stat -- ../file","git diff --stat -- src/escape.js","git diff --stat -- .git/config","git diff --stat -- .env","git diff --stat -- /etc/passwd","git diff --stat -- src/missing.js","git diff --stat -- src/*","git diff --ext-diff","git diff --stat --output=/tmp/out","git diff --stat --no-index /etc/passwd src/documents.js","git status; git push","git diff --stat | bash","git diff --stat > output","git diff --stat HEAD~1","git diff","git diff --","git diff -- src/escape.js","git diff -- .env","git diff -U2","git diff -U999999 -- src/documents.js","git diff -U2 -- src/escape.js","git push","git config --local --list"]) {
       assert.notEqual(check(command).verdict,"auto",command);
     }
     for(const overrides of [{workdir:"/tmp"},{cwd:"/tmp"},{env:{GIT_DIR:"/tmp"}},{dangerouslyDisableSandbox:true}]) assert.notEqual(check(exact,overrides).verdict,"auto");
@@ -465,4 +465,12 @@ test("explicit native test commands authorize the existing scoped automatic Test
 
 test("explicit full test authority does not follow from a command with extra arguments",()=>{
   for(const input of ["Ejecuta node --test test/unit.test.js.","Ejecuta npm test -- --watch.","Ejecuta node --test && npm install.","Ejecuta `npm test` con argumentos adicionales."]) assert.equal(hasExplicitTesterExecutionRequest(input),false,input);
+});
+
+test("a closed Implementer-only restriction does not revoke separately explicit Tester execution",()=>{
+ assert.equal(hasExplicitTesterExecutionRequest("Ejecuta las pruebas existentes. El Implementador solo modifica src/text.js y no ejecuta pruebas; el Tester ejecuta directamente npm test una sola vez."),true);
+ assert.equal(hasExplicitTesterExecutionRequest("El Implementador no ejecuta pruebas."),false);
+ assert.equal(hasExplicitTesterExecutionRequest("Ejecuta las pruebas existentes. El Implementador no ejecuta pruebas. El Tester no ejecuta pruebas."),false);
+ assert.equal(hasExplicitTesterExecutionRequest("Ejecuta las pruebas existentes. El Implementador y el Tester no ejecutan pruebas."),false);
+ assert.equal(hasExplicitTesterExecutionRequest("Ejecuta las pruebas existentes. El Implementador no ejecuta pruebas. No ejecutes npm test."),false);
 });

@@ -72,3 +72,52 @@
   mediante formulario real, sobre copia sintética privada del estado inicial
   con tests deliberadamente fallidos. Resultado terminal se documentará
   al verificarse, no se presupone.
+
+## Regresión tradicional real y corrección final del Auditor
+
+- Run b41e950f-1caa-4bc1-b1e4-d304aabeabcd: succeeded, seis agentes
+  completaron sus fases; Reverse omitido por el plan. El laboratorio partía
+  de tres pruebas fallidas de cuatro; solo cambió src/text.js y una
+  comprobación independiente confirmó 4/4 PASS.
+- En esa ronda el operador autorizó individualmente npm test, git status
+  --porcelain, git diff --stat y git diff -- src/text.js, tras comprobar
+  comando, raíz, manifiesto y cambio. No se concedieron comodines.
+- Se corrigió la interpretación de una cláusula negativa dirigida solo al
+  Implementador: no anula la autorización positiva independiente del Tester.
+  Las negaciones dirigidas al Tester y las ambiguas continúan sin autorizar.
+- Se admite git diff -- archivo solamente con rutas regulares explícitas
+  dentro de la raíz canónica y las comprobaciones Git existentes.
+- Run de regresión 5cc941a8-7bc4-4cdf-986c-d3e00c056343: Tester completó
+  npm test, git status --porcelain, git diff --stat y git diff -- src/text.js,
+  cada comando nativo con exitCode=0 y autoaprobación registrada; ninguna
+  decisión humana durante QA. No se amplió la política para otros comandos.
+- La clasificación de ese run convocó seis agentes por confundir el nombre
+  «Implementador» con el verbo implementar. La regresión determinista del
+  planificador ahora selecciona únicamente Tester y Build para esa misma
+  instrucción, sin otorgar escritura; una orden positiva de implementación
+  conserva el equipo correspondiente.
+- Verificación final: 607 API + 22 Node + 25 Python = 654 PASS, typecheck,
+  build, validadores Cloudflare, dependencias y self-test del instalador PASS.
+- UI real: aprobación de una propuesta Git del laboratorio, estado activo,
+  revocación y persistencia de la revocación tras reinicio comprobadas.
+  Petición de administración sin metadatos de navegador rechazada (403).
+  No se activaron concesiones persistentes en proyectos reales.
+  El consumo de una concesión persistente y el vencimiento del temporizador
+  se verificaron mediante pruebas automatizadas, no mediante una nueva
+  ejecución facturable que forzara esos casos.
+- La auditoría Standard previa permanece incompleta. Su ledger de 21
+  unidades contiene 15 unidades de búsqueda y 6 candidatos. Con cuatro
+  reconocimientos, 15 hunters, dos críticos y doce verificaciones, la
+  estimación del mismo alcance asciende a 33 invocaciones, sin reintentos
+  ni olas adicionales. No se lanzó otra auditoría con el tope de 24 ni se
+  eliminaron unidades para simular una certificación total. Los dos
+  validadores del resultado histórico pasan, pero no acreditan cobertura
+  completa. Se mantienen separados los registros no idénticos.
+
+## Cierre operativo
+
+- Segunda ronda: succeeded, seis agentes terminados y Reverse omitido, cero decisiones humanas en toda la ejecución. El resumen de los agentes contiene observaciones, no un veredicto de auditoría de seguridad.
+- Respaldo SQLite final: service-backups/control-center.before-planner-final-20261128-114509.sqlite (0600).
+- Salud tras instalar la última corrección: {"status": "ok", "service": "Factory Control Center API", "factoryRoot": "/home/jcherre/.local/share/opencode-software-factory", "database": "SQLite", "build": {"status": "ok", "runtimeMatchesDisk": true, "runtimeBuildId": "sha256:f86834e0078819bfba7b0fe0151eb9eb334ef1d0e067cda4797c02ad729a4a86", "artifactBuildId": "sha256:f86834e0078819bfba7b0fe0151eb9eb334ef1d0e067cda4797c02ad729a4a86", "generatedAt": "2026-11-28T16:42:58.711Z", "verification": "matched"}}
+- Integridad: 60 ejecuciones, siete asignaciones, cinco auditorías, una remediación verified_fixed, quick_check=ok, cero violaciones FK. Sin ejecuciones activas; tablas anteriores preservadas salvo metadata de preferencia o recuento histórico de propuestas.
+- Máximo de doce invocaciones de certificación tradicional respetado (dos rondas de seis). No se cambiaron las asignaciones de modelos ni se fusionó master.

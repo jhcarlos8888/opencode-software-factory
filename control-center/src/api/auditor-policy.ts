@@ -251,7 +251,12 @@ function checkBrowserAction(name: string, input: Record<string, unknown>, projec
  * package scripts, lifecycle hooks, external test roots or shell programs.
  */
 export function hasExplicitTesterExecutionRequest(instructions: string): boolean {
-  const text = instructions.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  const normalized = instructions.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  // A restriction explicitly and exclusively addressed to the Implementer
+  // must not negate a separate positive Tester authorization. Accept only
+  // this closed clause form; other negations and ambiguous subjects remain
+  // fail-closed. Do not remove anything addressed to the Tester.
+  const text = normalized.replace(/(^|[.!;\n])\s*(?:el )?implementador (?:solo modifica [a-z0-9_./-]+ y )?no (?:ejecuta|ejecute) (?:las )?pruebas(?=\s*(?:[.!;\n]|$))/g, "$1");
   // Questions, quoted examples, conditionals and negated execution are not
   // authority. A standalone positive imperative is required.
   if (/[?¿]/.test(text) || /\b(?:ejemplo|simula|simular|hipotetic|no ejec|sin ejec|no quiero que|no debes?|nunca|evita)\b/.test(text)) return false;
@@ -270,10 +275,10 @@ export function assessAutomaticTesterGitInspection(command: string, input: Recor
       input.env !== undefined || input.environment !== undefined || requestsSandboxBypass(input)) return null;
   if (command.length > 1200 || /[\r\n\x00-\x1f]/.test(command)) return null;
   const status = /^git status(?: (?:-sb|-s|--short|--porcelain(?:=v[12])?|--branch|-u(?:all|normal|no)?|--untracked-files(?:=(?:all|normal|no))?))*$/.test(command);
-  const diff = /^git diff (--stat|--numstat|--name-only|--name-status|--check|-U[0-9]|--unified=[0-9])(?: -- ([A-Za-z0-9_.\/-]+(?: [A-Za-z0-9_.\/-]+){0,15}))?$/.exec(command);
+  const diff = /^git diff(?: (--stat|--numstat|--name-only|--name-status|--check|-U[0-9]|--unified=[0-9]))?(?: -- ([A-Za-z0-9_.\/-]+(?: [A-Za-z0-9_.\/-]+){0,15}))?$/.exec(command);
   if (!status && !diff) return null;
   // Patch content requires an explicit list of regular project files.
-  if (diff && /^(?:-U|--unified=)/.test(diff[1]!) && !diff[2]) return null;
+  if (diff && (!diff[1] || /^(?:-U|--unified=)/.test(diff[1])) && !diff[2]) return null;
   try {
     if (realpathSync(root) !== root) return null;
     const gitDir = resolve(root, ".git");

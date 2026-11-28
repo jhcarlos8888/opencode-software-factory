@@ -238,3 +238,11 @@ test("phase G instruction forbidding commit, push and deploy does not grant writ
   assert.equal(planTask("No hagas commit ni push, aumenta la letra en la web.").changesExpected,true);
   assert.equal(planTask("No realices commit, push ni despliegue.").changesExpected,false);
 });
+
+test("mentioning the Implementador in test-only instructions does not select a write-capable team", () => {
+  const plan = planTask("Ejecuta las pruebas existentes. El Implementador no ejecuta pruebas. Tester: ejecuta directamente npm test una vez, luego git status --porcelain, git diff --stat y git diff -- src/text.js, como operaciones separadas en la raíz canónica. Build: comprueba únicamente package.json. Conserva todos los archivos. Entrega código de salida y evidencia breve.");
+  assert.equal(plan.kind, "testing");
+  assert.equal(plan.changesExpected, false);
+  assert.deepEqual(plan.recommendedAgents, ["tester", "build"]);
+  assert.equal(planTask("Implementador: implementa el arreglo y ejecuta las pruebas.").kind, "implementation");
+});

@@ -55,7 +55,10 @@ export function planTask(
   // despliegue" into a positive push/deploy request. Stop at the list end,
   // preserving independent positive clauses ("no hagas commit, aumenta...").
   const negativeOperationLists = /\b(?:no|sin|nunca|evita|prohibido)\s+(?:(?:que|hacer|hagas?|realizar|realices?|ejecutar|ejecutes?|el|un|git)\s+){0,5}(?:commit|commitear|push|despliegue|desplegar|despliegues?|deploy)(?:(?:\s*,\s*|\s+(?:ni|y|e|o)\s+)(?:git\s+)?(?:commit|commitear|push|despliegue|desplegar|despliegues?|deploy)\b)*/g;
-  const actionableText = text.replace(negativeOperationLists, "").replace(negativeActions, "");
+  // Role names are not action verbs. In particular, "el Implementador"
+  // must not grant write access when the request is only to run tests.
+  const actionableText = text.replace(negativeOperationLists, "").replace(negativeActions, "")
+    .replace(/\bimplementador(?:a|es|as)?\b/g, "");
   // Questions about *how* to change something ask for an explanation, not
   // for permission to change the repository. A subsequent explicit order
   // ("y hazlo") must still trigger implementation.
