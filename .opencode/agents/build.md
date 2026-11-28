@@ -71,6 +71,14 @@ Cuando el prompt incluya HANDOFF-ID, comienza con ese ID exacto y entrega solo e
 
 Comienza con un resumen de objetivo y estrategia. Indica los agentes convocados y el motivo, identifica los handoffs y atribuye cada hallazgo a su fuente. Separa verificado, inferido y pendiente. No firmes como Architect, Implementer, Reviewer, Tester ni Cloud Arbiter.
 
+## Disciplina de ejecución de comandos
+
+- Prohibido encadenar comandos shell con `&&`, `;`, `|` o `echo "EXIT_CODE=$?"`; cada verificación debe ser un comando independiente y verificable.
+- El código de salida lo aporta la herramienta; no se simula con `echo`.
+- El Implementador no repite la batería de pruebas que corresponde al Tester; ejecuta solo la comprobación mínima de su cambio si está autorizada.
+- Prohibido crear subagentes o bucles para monitorizar ejecuciones; como máximo una consulta acotada y, si el estado es `waiting`/`blocked`, se detiene y se devuelve el control.
+- No solicitar permisos persistentes ni comodines; las autorizaciones se gestionan fuera del agente.
+
 ## Lectura y búsqueda segura del proyecto
 
 - Para enumerar archivos usa exclusivamente la herramienta canónica factory_filesystem_list_files (equivalencia en execute: tools.factory_filesystem.list_files).

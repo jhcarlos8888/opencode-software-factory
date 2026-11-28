@@ -92,6 +92,14 @@ function isSafeShell(command: string): boolean {
     return true;
   }
   if (/[\$\\*?]/.test(value)) return false;
+  // Diagnósticos de identidad de herramienta: consultas de solo lectura,
+  // exactas y sin efecto sobre el proyecto (`--version` sin argumentos).
+  // Evitan interrupciones humanas por un diagnóstico trivial. El conjunto
+  // es cerrado: sin argumentos adicionales, sin metacaracteres ni rutas;
+  // cualquier variante (flags extra, `-v`, `python` sin 3, archivo de
+  // entrada, cadenas con `;`, `&&`, `|`, `>`, `$` o backticks) no casa y
+  // sigue requiriendo valoración humana.
+  if (/^(?:node|npm|python3|jq) --version$/.test(value)) return true;
   // Inspection-only filter commands: no filenames, shell redirection or scripts.
   if (/^(?:head -(?:[1-9]\d?|c [1-9]\d{0,4})|tail -[1-9]\d{0,2})$/.test(value)) return true;
   // Git inspection: recognize concrete options, not provider wildcard proposals.
@@ -454,7 +462,7 @@ export function assessOpenCodePermission(
         reason: "Todos los segmentos concretos del shell coinciden con comandos de lectura/pruebas autorizados." };
     }
     return { verdict: "human", category: "unknown",
-      reason: "Uno o más segmentos no son operaciones permitidas por la lista conservadora." };
+      reason: "Uno o más segmentos no son operaciones permitidas por la lista conservadora. Divide la operación en comandos independientes y solicita cada uno por separado: no encadenes con `&&`, `;` ni `echo \"EXIT_CODE=$?\"`; el código de salida real lo aporta la herramienta y no se simula con echo. La batería completa de pruebas debe ejecutarse como comando independiente y verificable." };
   }
   if (!tool) return { verdict: "human", category: "unknown", reason: "Acción sin nombre." };
   return assessAuditorTool({ engine: "opencode", toolName: tool,

@@ -8,16 +8,19 @@ import {
   freeSecurityAuditUnits,
   minimumSecurityAuditBudget,
   planSecurityAuditHuntWave,
+  refundSecurityAuditHunters,
   resumeSecurityAuditBudget,
   securityAuditBudgetEvidence,
   securityAuditBudgetOverLimit,
   setSecurityAuditValidationReserve,
   spendSecurityAuditCritic,
+  spendSecurityAuditHunter,
   spendSecurityAuditRecon,
   spendSecurityAuditVerifier,
-  refundSecurityAuditHunters,
   tickSecurityAuditBudget,
+  validatorsPerCandidateFor,
   SecurityAuditBudgetConfigError,
+  type SecurityAuditWaveResult,
 } from "./security-audit-budget.js";
 import { verificationStrategyFor } from "./security-audit-contracts.js";
 
@@ -32,6 +35,51 @@ function ledgerFor(profile: "quick" | "standard" | "deep", maxInvocations: numbe
   assert.equal(created.ok, true, "el presupuesto mínimo debe ser aceptado");
   if (!created.ok) throw new Error("unreachable");
   return created.ledger;
+}
+
+/**
+ * Simulación de solvencia REAL de una ola. Sustituye a la antigua aserción
+ * `launched + perCandidate*launched <= rawFree + reserved.validation`, que era
+ * tautológica: se deducía de la propia fórmula del tope sin ejecutar el flujo.
+ * Reproduce el flujo real del orquestador contra el ledger devuelto por la ola:
+ * (a) los hunters se cobran de verdad (la reserva atómica se devuelve antes,
+ *     igual que hace `planHunterWave`) y cada gasto es `ok`;
+ * (b) los candidatos descubiertos (≤ 1 por unidad lanzada) crecen la reserva a
+ *     `perCandidate*launched` verificadores y con ella la ola ya no lanza nada;
+ * (c) los `perCandidate*launched` verificadores se pagan todos, `ok`;
+ * (d) el ledger final sigue bajo el tope.
+ */
+function assertWaveSolvency(wave: Extract<SecurityAuditWaveResult, { ok: true }>): void {
+  const perCandidate = validatorsPerCandidateFor(wave.ledger.profile);
+  // (a) Devolver la reserva atómica y cobrar cada hunter al lanzar.
+  let running = refundSecurityAuditHunters(wave.ledger, wave.launched);
+  for (let index = 0; index < wave.launched; index += 1) {
+    const hunter = spendSecurityAuditHunter(running);
+    assert.equal(hunter.ok, true, `hunter ${index + 1} se paga del excedente libre`);
+    if (!hunter.ok) throw new Error("unreachable");
+    running = hunter.ledger;
+  }
+  assert.equal(running.spent.hunters, wave.launched);
+  // (b) La reserva cubre los verificadores de los candidatos lanzados y con
+  // ella la caza se agota: sin excedente libre no se lanza nada (jamás por
+  // encima del tope).
+  const grown = setSecurityAuditValidationReserve(running, perCandidate * wave.launched);
+  assert.equal(grown.shortfall, 0, "la reserva alcanza los verificadores de los candidatos");
+  const noLaunch = planSecurityAuditHuntWave(grown.ledger, ["unit-extra"]);
+  assert.equal(noLaunch.ok, false, "con la reserva completa no se lanza ningún hunter");
+  if (!noLaunch.ok) {
+    assert.equal(noLaunch.reason, "budget_cannot_reserve_critics_and_validation");
+  }
+  // (c) Los verificadores de todos los candidatos se pagan (reserva primero).
+  let verifying = grown.ledger;
+  for (let index = 0; index < perCandidate * wave.launched; index += 1) {
+    const verifier = spendSecurityAuditVerifier(verifying);
+    assert.equal(verifier.ok, true, `verificador ${index + 1} se paga`);
+    if (!verifier.ok) throw new Error("unreachable");
+    verifying = verifier.ledger;
+  }
+  // (d) Nunca se supera el tope.
+  assert.equal(securityAuditBudgetOverLimit(verifying), false);
 }
 
 test("official minimums are 6 for quick and 7 for standard/deep", () => {
@@ -127,10 +175,15 @@ test("hunters cannot start before the four baseline reconnaissance calls", () =>
     );
     assert.equal(wave.ok, true);
     if (wave.ok) {
-      // free = 20 - 4 - 7 = 9 → solo 9 unidades caben en la ola.
-      assert.equal(wave.launched, 5);
+      // Contrato de financiación: rawFree = 20 - 4 - (2 + 1) = 13 y con la
+      // reserva de validación (1) caben floor((13 + 1) / 3) = 4 parejas
+      // hunter + verificadores; la 5ª unidad se difiere con el motivo oficial.
+      assert.equal(wave.launched, 4);
       assert.equal(wave.wave, 1);
-      assert.equal(wave.deferred.length, 0);
+      assert.deepEqual(
+        wave.deferred.map((entry) => [entry.unitId, entry.reason]),
+        [["unit-5", "hunt_budget_exhausted"]],
+      );
       // Las reservas de críticos y validación siguen intactas.
       assert.deepEqual(wave.ledger.reserved, { recon: 0, critics: 2, validation: 1 });
       assert.equal(securityAuditBudgetOverLimit(wave.ledger), false);
@@ -163,7 +216,7 @@ test("quick runs exactly one hunter wave with one reserved critic", () => {
   }
 });
 
-test("standard/deep reserve a new post-wave critic before every later wave", () => {
+test("a later wave that cannot finance a hunter rejects and keeps the post-wave critic", () => {
   const ledger = ledgerFor("standard", 10);
   const afterRecon = spendSecurityAuditRecon(ledger, 4);
   assert.equal(afterRecon.ok, true);
@@ -172,7 +225,16 @@ test("standard/deep reserve a new post-wave critic before every later wave", () 
   const first = planSecurityAuditHuntWave(afterRecon.ledger, ["u1", "u2", "u3"]);
   assert.equal(first.ok, true);
   if (!first.ok) throw new Error("ola 1 debía lanzarse");
-  assert.equal(first.launched, 3);
+  // Contrato de financiación: rawFree = 10 - 4 - (2 + 1) = 3 y con la reserva
+  // de validación (1) caben floor((3 + 1) / 3) = 1 pareja hunter + verificadores.
+  assert.equal(first.launched, 1);
+  assert.deepEqual(
+    first.deferred.map((entry) => [entry.unitId, entry.reason]),
+    [
+      ["u2", "hunt_budget_exhausted"],
+      ["u3", "hunt_budget_exhausted"],
+    ],
+  );
   assert.deepEqual(first.ledger.reserved, { recon: 0, critics: 2, validation: 1 });
 
   const critic = spendSecurityAuditCritic(first.ledger, 1);
@@ -181,14 +243,22 @@ test("standard/deep reserve a new post-wave critic before every later wave", () 
   // Queda el crítico final limpio reservado.
   assert.equal(critic.ledger.reserved.critics, 1);
 
-  // free = 10 - (4+3+1) - (1+1) = 0 → no hay saldo para reservar el crítico
-  // de la ola 2 y las unidades quedan diferidas con el motivo oficial.
+  // La ola 2: free = 10 - (4+1) - (2+1+1) = 1, provisional free = 1 y
+  // floor((1 + 1) / 3) = 0, así que NINGUNA unidad es financiable. Con el
+  // contrato nuevo la ola se RECHAZA con el motivo oficial y el ledger de
+  // entrada queda intacto: el crítico post-ola provisional NO se consume
+  // (antes la ola aprobaba `launched: 0` y reservaba el crítico igualmente).
   const second = planSecurityAuditHuntWave(critic.ledger, ["u4", "u5"]);
   assert.equal(second.ok, false);
   if (!second.ok) {
     assert.equal(second.reason, "budget_cannot_reserve_critics_and_validation");
     assert.deepEqual(second.unitIds, ["u4", "u5"]);
   }
+  // El ledger de entrada no muta: reservas, gasto, olas y pendientes intactos.
+  assert.deepEqual(critic.ledger.reserved, { recon: 0, critics: 1, validation: 1 });
+  assert.deepEqual(critic.ledger.spent, { recon: 4, hunters: 1, critics: 1, verifiers: 0 });
+  assert.equal(critic.ledger.wavesStarted, 1);
+  assert.equal(critic.ledger.pendingUnits, 0);
   assert.equal(securityAuditBudgetOverLimit(critic.ledger), false);
 });
 
@@ -201,52 +271,68 @@ test("hunter allowance spend defers the rest instead of exceeding the max", () =
   const wave = planSecurityAuditHuntWave(afterRecon.ledger, ["u1", "u2", "u3", "u4", "u5", "u6"]);
   assert.equal(wave.ok, true);
   if (wave.ok) {
-    assert.equal(wave.launched, 3);
+    // Contrato de financiación: rawFree = 10 - 4 - (2 + 1) = 3 y con la reserva
+    // de validación (1) caben floor((3 + 1) / 3) = 1 pareja hunter +
+    // verificadores; el resto se difiere con el motivo oficial.
+    assert.equal(wave.launched, 1);
     assert.deepEqual(
       wave.deferred.map((entry) => [entry.unitId, entry.reason]),
       [
+        ["u2", "hunt_budget_exhausted"],
+        ["u3", "hunt_budget_exhausted"],
         ["u4", "hunt_budget_exhausted"],
         ["u5", "hunt_budget_exhausted"],
         ["u6", "hunt_budget_exhausted"],
       ],
     );
-    assert.equal(wave.ledger.spent.hunters, 3);
-    assert.equal(wave.ledger.pendingUnits, 0);
-    assert.equal(wave.ledger.deferredUnits.length, 3);
+    assert.equal(wave.ledger.spent.hunters, 1);
+    // Solo la unidad lanzada deja de estar pendiente; las 5 diferidas se
+    // registran en `deferredUnits` (contrato nuevo de `pendingUnits`).
+    assert.equal(wave.ledger.pendingUnits, 5);
+    assert.equal(wave.ledger.deferredUnits.length, 5);
     assert.equal(securityAuditBudgetOverLimit(wave.ledger), false);
-    // free = 10 - 4 - 3 - (2 + 1) = 0
-    assert.equal(freeSecurityAuditUnits(wave.ledger), 0);
-    // En standard/deep la ola 2 primero debe reservar su crítico post-ola.
+    // free = 10 - 4 - 1 - (2 + 1) = 2: queda margen para reservar el crítico
+    // post-ola de la ola 2 (1 hunter + 2 verificadores por unidad no caben ya).
+    assert.equal(freeSecurityAuditUnits(wave.ledger), 2);
+    // En standard/deep la ola 2 con free provisional = 10 - 5 - (3+1) = 1 y
+    // floor((1 + 1) / 3) = 0 no puede financiar NINGUNA unidad: se rechaza con
+    // el motivo oficial y el ledger de la ola 1 queda intacto (el crítico
+    // post-ola provisional no se consume).
     const extraHunters = planSecurityAuditHuntWave(wave.ledger, ["u7"]);
     assert.equal(extraHunters.ok, false);
     if (!extraHunters.ok) {
       assert.equal(extraHunters.reason, "budget_cannot_reserve_critics_and_validation");
       assert.deepEqual(extraHunters.unitIds, ["u7"]);
     }
+    assert.equal(wave.ledger.reserved.critics, 2);
+    assert.equal(wave.ledger.wavesStarted, 1);
+    assert.equal(securityAuditBudgetOverLimit(wave.ledger), false);
   }
 });
 
-test("a first wave with no hunting allowance launches nothing and defers units", () => {
+test("a first wave with no hunting allowance rejects with the official reason", () => {
   // Mínimo oficial: todo el presupuesto queda reservado para recon, críticos
-  // y verificación; la caza no puede gastar nada y las unidades se difieren.
+  // y verificación; la caza no puede financiar NINGUNA unidad y la ola se
+  // rechaza con el motivo oficial (antes devolvía `ok` con 0 y las unidades
+  // quedaban sin marcar ni diferir).
   const ledger = ledgerFor("standard", 7, 2);
   const afterRecon = spendSecurityAuditRecon(ledger, 4);
   assert.equal(afterRecon.ok, true);
   if (!afterRecon.ok) throw new Error("recon debía gastarse");
   const wave = planSecurityAuditHuntWave(afterRecon.ledger, ["u1", "u2"]);
-  assert.equal(wave.ok, true);
-  if (wave.ok) {
-    assert.equal(wave.launched, 0);
-    assert.deepEqual(
-      wave.deferred.map((entry) => [entry.unitId, entry.reason]),
-      [
-        ["u1", "hunt_budget_exhausted"],
-        ["u2", "hunt_budget_exhausted"],
-      ],
-    );
-    assert.deepEqual(wave.ledger.reserved, { recon: 0, critics: 2, validation: 1 });
-    assert.equal(securityAuditBudgetOverLimit(wave.ledger), false);
+  assert.equal(wave.ok, false);
+  if (!wave.ok) {
+    assert.equal(wave.reason, "budget_cannot_reserve_critics_and_validation");
+    assert.deepEqual(wave.unitIds, ["u1", "u2"]);
   }
+  // El ledger de entrada queda intacto: reservas y gasto sin cambios, la
+  // reserva del crítico no aumenta y nada se difiere en silencio.
+  assert.deepEqual(afterRecon.ledger.reserved, { recon: 0, critics: 2, validation: 1 });
+  assert.deepEqual(afterRecon.ledger.spent, { recon: 4, hunters: 0, critics: 0, verifiers: 0 });
+  assert.equal(afterRecon.ledger.wavesStarted, 0);
+  assert.equal(afterRecon.ledger.pendingUnits, 2);
+  assert.deepEqual(afterRecon.ledger.deferredUnits, []);
+  assert.equal(securityAuditBudgetOverLimit(afterRecon.ledger), false);
 });
 
 test("critic and validation exhaustion keep the official incomplete reasons", () => {
@@ -443,16 +529,17 @@ test("the adaptive validation reserve never pushes the ledger over maxInvocation
   assert.equal(securityAuditBudgetOverLimit(capped.ledger), false);
   assert.equal(freeSecurityAuditUnits(capped.ledger), 0);
 
-  // El planificador de olas consume SOLO el excedente real: sin excedente no
-  // lanza hunters ni toca la reserva de validación.
+  // El planificador de olas consume SOLO el excedente real: sin excedente
+  // rechaza la ola con el motivo oficial y no toca la reserva de validación.
   const wave = planSecurityAuditHuntWave(capped.ledger, ["u1", "u2"]);
-  assert.equal(wave.ok, true);
-  if (wave.ok) {
-    assert.equal(wave.launched, 0);
-    assert.equal(wave.deferred.length, 2);
-    assert.deepEqual(wave.ledger.reserved, { recon: 0, critics: 1, validation: 3 });
-    assert.equal(securityAuditBudgetOverLimit(wave.ledger), false);
+  assert.equal(wave.ok, false);
+  if (!wave.ok) {
+    assert.equal(wave.reason, "budget_cannot_reserve_critics_and_validation");
+    assert.deepEqual(wave.unitIds, ["u1", "u2"]);
   }
+  // El ledger de entrada queda intacto: la reserva de validación sigue en 3.
+  assert.deepEqual(capped.ledger.reserved, { recon: 0, critics: 1, validation: 3 });
+  assert.equal(securityAuditBudgetOverLimit(capped.ledger), false);
 });
 
 test("without maxInvocations the validation reserve concedes exactly what is asked", () => {
@@ -490,4 +577,226 @@ test("an invalid minVerifiers is rejected with the budget config error", () => {
   const zero = setSecurityAuditValidationReserve(ledger, 0);
   assert.equal(zero.granted, 1);
   assert.equal(zero.shortfall, 0);
+});
+
+// Contrato de financiación de olas (run real 9ee25cd7, presupuesto 24): en
+// standard/deep con tope finito `planSecurityAuditHuntWave` no debe gastar todo
+// el excedente libre en hunters; el coste agregado de cazar `h` unidades y
+// verificar hasta `h` candidatos (h * (1 + perCandidate)) debe caber en
+// `rawFree + reserved.validation`, para que las fases 3 y 5 no se queden sin
+// presupuesto.
+test("standard caps its hunt wave to fund its own verifiers", () => {
+  const ledger = ledgerFor("standard", 24, 38);
+  const afterRecon = spendSecurityAuditRecon(ledger, 4);
+  assert.equal(afterRecon.ok, true);
+  if (!afterRecon.ok) throw new Error("recon debía gastarse");
+
+  const units = Array.from({ length: 38 }, (_, index) => `unit-${index + 1}`);
+  const wave = planSecurityAuditHuntWave(afterRecon.ledger, units);
+  assert.equal(wave.ok, true);
+  if (!wave.ok) throw new Error("la ola debía planificarse");
+  // rawFree = 24 - 4 - (2 + 1) = 17; con la reserva de validación (1) caben
+  // floor((17 + 1) / 3) = 6 parejas hunter + verificadores, no los 12 hunters
+  // que se lanzaban consumiendo todo el excedente.
+  assert.equal(wave.launched, 6);
+  assert.equal(wave.deferred.length, 32);
+  assert.deepEqual(
+    wave.deferred.map((entry) => entry.reason),
+    Array<string>(32).fill("hunt_budget_exhausted"),
+  );
+  assert.equal(wave.ledger.spent.hunters, 6);
+  // Solo las 6 unidades lanzadas dejan de estar pendientes; las 32 diferidas
+  // se registran en `deferredUnits`.
+  assert.equal(wave.ledger.pendingUnits, 32);
+  assert.equal(wave.ledger.wavesStarted, 1);
+  assert.deepEqual(wave.ledger.reserved, { recon: 0, critics: 2, validation: 1 });
+  assert.equal(securityAuditBudgetOverLimit(wave.ledger), false);
+});
+
+test("standard wave launch pays for its own verification end to end", () => {
+  const ledger = ledgerFor("standard", 24, 38);
+  const afterRecon = spendSecurityAuditRecon(ledger, 4);
+  assert.equal(afterRecon.ok, true);
+  if (!afterRecon.ok) throw new Error("recon debía gastarse");
+  const units = Array.from({ length: 38 }, (_, index) => `unit-${index + 1}`);
+  const wave = planSecurityAuditHuntWave(afterRecon.ledger, units);
+  assert.equal(wave.ok, true);
+  if (!wave.ok) throw new Error("la ola debía planificarse");
+
+  const perCandidate = validatorsPerCandidateFor("standard");
+  assert.equal(perCandidate, 2);
+  const rawFree = freeSecurityAuditUnits(afterRecon.ledger);
+  // El tope liga de verdad: ya no se lanza todo el excedente libre (regresión
+  // del run 9ee25cd7, que lanzó 12 hunters con presupuesto 24).
+  assert.ok(wave.launched < rawFree, "el tope de financiación debe limitar la ola");
+  // Simulación de solvencia real en lugar de la aserción tautológica
+  // `launched + perCandidate*launched <= rawFree + reserved.validation`.
+  assertWaveSolvency(wave);
+});
+
+test("deep caps its hunt wave and pays for its own verification like standard", () => {
+  const deep = ledgerFor("deep", 24, 38);
+  const deepRecon = spendSecurityAuditRecon(deep, 4);
+  assert.equal(deepRecon.ok, true);
+  if (!deepRecon.ok) throw new Error("recon debía gastarse");
+  const units = Array.from({ length: 38 }, (_, index) => `unit-${index + 1}`);
+  const deepWave = planSecurityAuditHuntWave(deepRecon.ledger, units);
+  assert.equal(deepWave.ok, true);
+  if (!deepWave.ok) throw new Error("la ola deep debía planificarse");
+  // rawFree = 24 - 4 - (2 + 1) = 17; con la reserva de validación (1) caben
+  // floor((17 + 1) / 3) = 6 parejas hunter + verificadores.
+  assert.equal(deepWave.launched, 6);
+  assert.equal(deepWave.deferred.length, 32);
+  assert.equal(deepWave.ledger.spent.hunters, 6);
+  assert.equal(securityAuditBudgetOverLimit(deepWave.ledger), false);
+  // Simulación de solvencia equivalente a la de standard (sustituye a la
+  // igualdad trivial deep === standard, que no ejercitaba el flujo real).
+  assertWaveSolvency(deepWave);
+});
+
+// Rechazo seguro (defecto bloqueante): `huntCap` suma `reserved.validation`,
+// pero los hunters solo se pagan del excedente libre (`spendCategory` con
+// `key === null`). Sin `rawFree` en el mínimo, `huntCap > rawFree` lanzaba por
+// encima del excedente y el gasto moría con `SecurityAuditBudgetConfigError`.
+test("a high validation reserve caps the wave to the free surplus without throwing", () => {
+  const ledger = ledgerFor("standard", 20, 10);
+  const afterRecon = spendSecurityAuditRecon(ledger, 4);
+  assert.equal(afterRecon.ok, true);
+  if (!afterRecon.ok) throw new Error("recon debía gastarse");
+  const grown = setSecurityAuditValidationReserve(afterRecon.ledger, 12);
+  assert.equal(grown.granted, 12);
+  // rawFree = 20 - 4 - (2 + 12) = 2 y huntCap = floor((2 + 12) / 3) = 4: sin
+  // el `rawFree` en el mínimo se intentarían 4 hunters con excedente 2.
+  const before = freeSecurityAuditUnits(grown.ledger);
+  const wave = planSecurityAuditHuntWave(
+    grown.ledger,
+    Array.from({ length: 10 }, (_, index) => `unit-${index + 1}`),
+  );
+  assert.equal(wave.ok, true, "la ola planifica sin lanzar SecurityAuditBudgetConfigError");
+  if (wave.ok) {
+    assert.ok(wave.launched <= before, "launched nunca supera el excedente libre");
+    assert.equal(wave.launched, 2);
+    assert.equal(wave.ledger.spent.hunters, 2);
+    assert.equal(wave.ledger.pendingUnits, 8);
+    assert.equal(wave.ledger.deferredUnits.length, 8);
+    assert.deepEqual(wave.ledger.reserved, { recon: 0, critics: 2, validation: 12 });
+    assert.equal(securityAuditBudgetOverLimit(wave.ledger), false);
+  }
+});
+
+// Regresión del caso `launch === 0`: un standard con tope 8 y unidades
+// planificadas no puede financiar ningún hunter (rawFree = 1 y
+// floor((1 + 1) / 3) = 0); la ola se rechaza con el motivo oficial y la
+// reserva de críticos del ledger devuelto/observado no cambia.
+test("a standard budget of 8 with planned units rejects instead of approving a zero wave", () => {
+  const ledger = ledgerFor("standard", 8, 2);
+  const afterRecon = spendSecurityAuditRecon(ledger, 4);
+  assert.equal(afterRecon.ok, true);
+  if (!afterRecon.ok) throw new Error("recon debía gastarse");
+  const wave = planSecurityAuditHuntWave(afterRecon.ledger, ["u1", "u2"]);
+  assert.equal(wave.ok, false);
+  if (!wave.ok) {
+    assert.equal(wave.reason, "budget_cannot_reserve_critics_and_validation");
+    assert.deepEqual(wave.unitIds, ["u1", "u2"]);
+  }
+  // El ledger de entrada queda intacto: `reserved.critics` sin cambios.
+  assert.deepEqual(afterRecon.ledger.reserved, { recon: 0, critics: 2, validation: 1 });
+  assert.deepEqual(afterRecon.ledger.spent, { recon: 4, hunters: 0, critics: 0, verifiers: 0 });
+  assert.equal(afterRecon.ledger.wavesStarted, 0);
+  assert.equal(afterRecon.ledger.pendingUnits, 2);
+  assert.deepEqual(afterRecon.ledger.deferredUnits, []);
+  assert.equal(securityAuditBudgetOverLimit(afterRecon.ledger), false);
+});
+
+// Deduplicación de `deferredUnits`: la misma unidad nunca se acumula dos veces
+// entre olas; se conserva el orden de primera aparición y la razón más reciente.
+test("deferred units are deduplicated by unitId across waves", () => {
+  const ledger = ledgerFor("standard", 24, 38);
+  const afterRecon = spendSecurityAuditRecon(ledger, 4);
+  assert.equal(afterRecon.ok, true);
+  if (!afterRecon.ok) throw new Error("recon debía gastarse");
+  const units = Array.from({ length: 38 }, (_, index) => `unit-${index + 1}`);
+  const first = planSecurityAuditHuntWave(afterRecon.ledger, units);
+  assert.equal(first.ok, true);
+  if (!first.ok) throw new Error("la ola 1 debía planificarse");
+  // La ola 1 difiere unit-7..unit-38 (32 entradas).
+  const second = planSecurityAuditHuntWave(
+    first.ledger,
+    ["unit-7", "unit-8", "unit-39", "unit-40", "unit-41"],
+  );
+  assert.equal(second.ok, true);
+  if (!second.ok) throw new Error("la ola 2 debía planificarse");
+  // huntCap de la ola 2 = floor((free 10 + 1) / 3) = 3 → lanzan unit-7,
+  // unit-8 y unit-39; se difieren de nuevo unit-40 y unit-41 (nuevos) sin
+  // duplicar a unit-8, que ya estaba diferida de la ola 1.
+  const ids = second.ledger.deferredUnits.map((entry) => entry.unitId);
+  assert.equal(new Set(ids).size, ids.length, "sin duplicados por unitId");
+  assert.equal(ids.length, 34);
+  assert.deepEqual(ids, [
+    ...Array.from({ length: 32 }, (_, index) => `unit-${index + 7}`),
+    "unit-40",
+    "unit-41",
+  ]);
+  assert.deepEqual(
+    second.ledger.deferredUnits.map((entry) => entry.reason),
+    Array<string>(34).fill("hunt_budget_exhausted"),
+  );
+  assert.equal(second.ledger.pendingUnits, 29);
+  assert.equal(securityAuditBudgetOverLimit(second.ledger), false);
+});
+
+test("quick still launches the entire free hunting surplus", () => {
+  const ledger = ledgerFor("quick", 12);
+  const afterRecon = spendSecurityAuditRecon(ledger, 4);
+  assert.equal(afterRecon.ok, true);
+  if (!afterRecon.ok) throw new Error("recon debía gastarse");
+  // quick: reservas {recon: 4, critics: 1, validation: 1} → tras gastar recon,
+  // rawFree = 12 - 4 - (1 + 1) = 6 y el comportamiento previo se conserva:
+  // la ola lanza TODO el excedente libre aunque haya más unidades.
+  const rawFree = freeSecurityAuditUnits(afterRecon.ledger);
+  const wave = planSecurityAuditHuntWave(
+    afterRecon.ledger,
+    ["a", "b", "c", "d", "e", "f", "g", "h", "i"],
+  );
+  assert.equal(wave.ok, true);
+  if (!wave.ok) throw new Error("la ola quick debía planificarse");
+  assert.equal(wave.launched, rawFree);
+  assert.equal(wave.deferred.length, 3);
+  assert.deepEqual(
+    wave.deferred.map((entry) => entry.reason),
+    ["hunt_budget_exhausted", "hunt_budget_exhausted", "hunt_budget_exhausted"],
+  );
+  assert.equal(wave.ledger.spent.hunters, rawFree);
+  assert.equal(securityAuditBudgetOverLimit(wave.ledger), false);
+});
+
+test("an unlimited budget launches every planned unit without NaN", () => {
+  const created = createSecurityAuditBudget({
+    profile: "standard",
+    maxInvocations: null,
+    maxConcurrency: 2,
+    maxDurationMs: 60_000,
+    pendingUnits: 5,
+  });
+  assert.equal(created.ok, true);
+  if (!created.ok) throw new Error("el presupuesto ilimitado debía aceptarse");
+  const afterRecon = spendSecurityAuditRecon(created.ledger, 4);
+  assert.equal(afterRecon.ok, true);
+  if (!afterRecon.ok) throw new Error("recon debía gastarse");
+  assert.equal(freeSecurityAuditUnits(afterRecon.ledger), Number.POSITIVE_INFINITY);
+
+  const wave = planSecurityAuditHuntWave(
+    afterRecon.ledger,
+    ["u1", "u2", "u3", "u4", "u5"],
+  );
+  assert.equal(wave.ok, true);
+  if (!wave.ok) throw new Error("la ola debía planificarse");
+  // Con free = Infinity el cociente de financiación es Infinity también:
+  // se lanzan todas las unidades, sin NaN ni excepciones.
+  assert.ok(Number.isInteger(wave.launched), "launched debe ser un entero");
+  assert.equal(wave.launched, 5);
+  assert.equal(wave.deferred.length, 0);
+  assert.equal(wave.ledger.spent.hunters, 5);
+  assert.equal(wave.ledger.pendingUnits, 0);
+  assert.equal(securityAuditBudgetOverLimit(wave.ledger), false);
 });

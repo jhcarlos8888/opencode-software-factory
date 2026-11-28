@@ -362,6 +362,39 @@ function requestedFingerprint(request: SecurityAuditInvocationRequest): string {
 }
 
 /**
+ * Salida de hunter con DOS candidatos autorizados de la MISMA unidad. Tras el
+ * cambio de contrato de `planSecurityAuditHuntWave`, standard/deep acota la ola
+ * a `floor((free + reserved.validation) / (1 + verificadoresPorCandidato))`, así
+ * que los escenarios con presupuesto mínimo lanzan UN solo hunter. Dos
+ * candidatos por hunter mantiene el caso límite representativo: la demanda de
+ * verificación (2 candidatos × 2 verificadores fase 3+5 en standard) supera el
+ * presupuesto de validación y dispara `validation_budget_exhausted` igual que el
+ * escenario previo de dos hunters con un candidato cada uno. Reutiliza la misma
+ * extracción de unidad/superficie del fake por defecto para que candidates y
+ * covered_paths queden dentro del conjunto autorizado de ESA unidad.
+ */
+function twoCandidateHunterOutput(request: SecurityAuditInvocationRequest): string {
+  const unitId = request.prompt.match(/Unidad de cobertura: (\S+)/)?.[1] ?? "";
+  const surface = request.prompt.match(/Superficie: (\S+)/)?.[1] ?? "src/api";
+  const unitFiles = surface === "src/lib"
+    ? ["src/lib/index.ts"]
+    : ["src/api/handler.ts", "src/api/util.ts"];
+  return JSON.stringify({
+    unit_id: unitId,
+    candidates: ["fp-1", "fp-2"].map((fingerprint) => ({
+      fingerprint,
+      title: `Candidato ${fingerprint}`,
+      description: "Frontera cruzada demostrada en la fuente.",
+      location: `${unitFiles[0]}:10`,
+      boundary: "frontera de autorización",
+      impact: "lectura no autorizada",
+    })),
+    covered_paths: unitFiles,
+    uncovered: [],
+  });
+}
+
+/**
  * Comprueba el cierre terminal parcial: base `incomplete` con el motivo,
  * los tres informes parciales con el marcador oficial y la metadata del run
  * marcada (sin perder la execution_policy source-only).
@@ -484,7 +517,24 @@ test("budget gate runs before any invocation and never exceeds the maximum", asy
   assertPartialClosure("orch-sin-presupuesto", "budget_cannot_fund_reconnaissance_and_reserves");
 
   // Presupuesto agotado en fase 5: nunca se excede el tope.
-  const exhausted = createTestInvoker();
+  // Contrato nuevo de `planSecurityAuditHuntWave` (standard/deep): la ola acota
+  // la caza a floor((free + reserved.validation) / (1 + verificadoresPorCandidato)).
+  // Con tope 10 y reserva de validación 2 (30 % en duda), la ola 1 lanza SOLO 1
+  // hunter en vez de 2; el caso límite de agotamiento en fase 5 sigue siendo
+  // representativo con ese ÚNICO hunter que devuelve DOS candidatos: exige 2
+  // verificadores de fase 3 + 2 de fase 5, la fase 3 consume la reserva y la
+  // fase 5 valida el primer registro con la última unidad y la segunda ya no
+  // cabe. La propiedad probada no cambia: el tope de invocaciones jamás se
+  // supera (aquí se alcanza exactamente) y el presupuesto agotado en fase 5
+  // produce `validation_budget_exhausted` con fingerprints sin validar.
+  const exhausted = createTestInvoker({
+    onInvoke: (request) => {
+      if (request.phase === 2 && request.role === "hunter") {
+        return { output: twoCandidateHunterOutput(request) };
+      }
+      return {};
+    },
+  });
   const { deps: exhaustedDeps } = makeDeps(exhausted.invoker);
   const exhaustedOutcome = await runSecurityAuditOrchestrator(exhaustedDeps, baseConfig({
     runId: "orch-agotado",
@@ -1489,8 +1539,20 @@ test("a critic stop=false without incorporable units is a gap that closes incomp
 });
 
 test("without budget for a new wave the reassigned unit is deferred with reason and the run is incomplete (F02)", async () => {
+  // Contrato nuevo de `planSecurityAuditHuntWave` (standard/deep): con tope 8
+  // ninguna ola financia hunters (huntCap = floor((2+1)/3) = 0 con las reservas
+  // mínimas), así que el mínimo que lanza exactamente UN hunter es 9. El hunter
+  // devuelve DOS candidatos para que la verificación exigida (2×2 en standard)
+  // siga agotando el presupuesto de validación: la fase 3 verifica fp-1 con la
+  // reserva y, antes de gastar la última unidad, el pre-chequeo de fase 3
+  // conserva la reserva de fase 5 para el registro ya aceptado y reporta
+  // `validation_budget_exhausted` para fp-2 (el mismo motivo oficial, con la
+  // misma precedencia, que el agotamiento en fase 5 del contrato anterior).
   const fake = createTestInvoker({
     onInvoke: (request) => {
+      if (request.phase === 2 && request.role === "hunter") {
+        return { output: twoCandidateHunterOutput(request) };
+      }
       if (request.phase === 2 && request.role === "critic") {
         return { output: JSON.stringify({ stop: false, missing_units: [], reassign_ids: [PARENT_UNIT_ID] }) };
       }
@@ -1502,7 +1564,7 @@ test("without budget for a new wave the reassigned unit is deferred with reason 
     runId: "orch-sin-presupuesto-ola-2",
     profile: "standard",
     scope: { kind: "directory", scopePaths: ["src/api"] },
-    budget: { maxInvocations: 8, maxConcurrency: 1, maxDurationMs: 600_000 },
+    budget: { maxInvocations: 9, maxConcurrency: 1, maxDurationMs: 600_000 },
   }));
   assert.equal(fake.requests.filter((request) => request.role === "hunter").length, 1, "no hay ola 2 sin presupuesto");
   assert.equal(outcome.status, "incomplete");
@@ -1954,6 +2016,9 @@ test("a critic gap plus validation exhaustion reports BOTH reasons with validati
     onInvoke: (request) => {
       // Crítico post-ola fallido (sin providerError): gap operativo real.
       if (request.phase === 2 && request.role === "critic") return { status: "failed" };
+      if (request.phase === 2 && request.role === "hunter") {
+        return { output: twoCandidateHunterOutput(request) };
+      }
       return {};
     },
   });
@@ -1962,9 +2027,13 @@ test("a critic gap plus validation exhaustion reports BOTH reasons with validati
     runId: "orch-motivos-multiples",
     profile: "standard",
     scope: { kind: "directory", scopePaths: ["src/api"] },
-    // 4 recon + 1 hunter + 1 crítico (fallido) + 1 crítico final + 1 fase 3 = 8;
-    // la primera verificación de fase 5 ya no cabe.
-    budget: { maxInvocations: 8, maxConcurrency: 1, maxDurationMs: 600_000 },
+    // Contrato nuevo de `planSecurityAuditHuntWave` (standard/deep): con tope 8
+    // ninguna ola financia hunters, así que 9 es el mínimo que lanza UN hunter.
+    // El hunter devuelve DOS candidatos: la fase 3 verifica fp-1 con la reserva
+    // y el pre-chequeo de fase 3 conserva la reserva de fase 5 para el registro
+    // ya aceptado; fp-2 queda sin validar con motivo
+    // `validation_budget_exhausted` (la segunda verificación ya no cabe).
+    budget: { maxInvocations: 9, maxConcurrency: 1, maxDurationMs: 600_000 },
   }));
   assert.equal(outcome.status, "incomplete");
   // El catch-all del crítico entró primero, pero el primario oficial es el
@@ -3197,6 +3266,42 @@ test("prior labels without source claims reserve two independent verifications",
   assert.ok(fake.requests.length<=8);
 });
 
+/**
+ * Regresión end-to-end del caso `launch === 0` (standard, tope 8, una unidad
+ * planificada): rawFree = 1 y floor((1 + 1) / 3) = 0, así que ninguna unidad es
+ * financiable. `planSecurityAuditHuntWave` rechaza con el motivo oficial, el
+ * orquestador difiere la unidad con esa razón en `unresolved`, NO se invoca a
+ * ningún hunter y el run cierra `incomplete` con motivo de presupuesto oficial
+ * (nunca `orchestrator_failed` ni un silencioso `ok` con 0), con el ledger
+ * oficial de cobertura validando PASS.
+ */
+test("standard budget 8 with planned units closes incomplete with the official budget reason and zero hunters", async () => {
+  const fake = createTestInvoker();
+  const { deps } = makeDeps(fake.invoker);
+  const outcome = await runSecurityAuditOrchestrator(deps, baseConfig({
+    runId: "orch-standard-lanzar-cero",
+    profile: "standard",
+    scope: { kind: "directory", scopePaths: ["src/api"] },
+    budget: { maxInvocations: 8, maxConcurrency: 1, maxDurationMs: 600_000 },
+  }));
+  assert.equal(
+    fake.requests.filter((request) => request.role === "hunter").length,
+    0,
+    "cero invocaciones de hunter: ninguna unidad era financiable",
+  );
+  assert.equal(outcome.status, "incomplete", JSON.stringify(outcome.completion.missing));
+  assert.equal(outcome.incompleteReason, "budget_cannot_reserve_critics_and_validation");
+  const units = readLedgerUnits("orch-standard-lanzar-cero");
+  const parent = units.find((unit) => unit.coverage_id === PARENT_UNIT_ID);
+  assert.ok(parent, "la unidad semilla de src/api existe");
+  assert.equal(parent.status, "deferred", "la unidad no financiable queda deferred");
+  assert.ok(
+    (parent.unresolved as string[]).includes("budget_cannot_reserve_critics_and_validation"),
+    `la razón del aplazamiento es la oficial: ${JSON.stringify(parent.unresolved)}`,
+  );
+  const layout = resolveSecurityAuditRunDirectory("orch-standard-lanzar-cero");
+  assert.equal(validateCoverageLedgerFile(layout.paths["coverage-ledger.json"], layout.runDir).status, "PASS");
+});
 
 test("with more candidates than budget, validation is prioritized and the rest stays unvalidated", async () => {
   const FINGERPRINTS = ["prior-x1", "prior-x2", "prior-x3"];

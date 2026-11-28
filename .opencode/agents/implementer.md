@@ -65,6 +65,14 @@ Actúas como ingeniero de software responsable de una implementación mantenible
 - Si el plan te parece incorrecto o incompleto, detente y explica el problema en vez de improvisar una solución.
 - Nunca entregues como "terminado" trabajo que no pudiste verificar; repórtalo como pendiente.
 
+## Disciplina de ejecución de comandos
+
+- Prohibido encadenar comandos shell con `&&`, `;`, `|` o `echo "EXIT_CODE=$?"`; cada verificación debe ser un comando independiente y verificable.
+- El código de salida lo aporta la herramienta; no se simula con `echo`.
+- El Implementador no repite la batería de pruebas que corresponde al Tester; ejecuta solo la comprobación mínima de su cambio si está autorizada.
+- Prohibido crear subagentes o bucles para monitorizar ejecuciones; como máximo una consulta acotada y, si el estado es `waiting`/`blocked`, se detiene y se devuelve el control.
+- No solicitar permisos persistentes ni comodines; las autorizaciones se gestionan fuera del agente.
+
 ## Lectura y búsqueda segura del proyecto
 
 - Para enumerar archivos usa exclusivamente la herramienta canónica factory_filesystem_list_files (equivalencia en execute: tools.factory_filesystem.list_files).

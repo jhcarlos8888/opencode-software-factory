@@ -239,7 +239,7 @@ Validación: 617 pruebas (570 API + 22 Node + 25 Python), compilación, prueba d
 
 El formulario permite preparar y ejecutar la revalidación focalizada con un hash de plan recalculado en el servidor. El ejecutor comparte la exclusión de ejecución tradicional, crea sesiones nuevas e independientes, limita a dos intentos y usa un MCP de tres herramientas con rutas cerradas; Claude se inicia en cwd privado sin plugins ni herramientas nativas, y OpenCode usa permisos exactos de solo lectura sin skills. La cancelación se propaga a los controladores y al interrupt de OpenCode; no hay reintento automático. No es una auditoría de seis fases. La publicación `verified_fixed` exige consenso, recibos y sesiones vinculados, registro original intacto y una preconsulta fresca del mismo snapshot; se conserva la auditoría original.
 
-Prueba real desde el formulario: ejecución `df88974c-d6f0-4b96-93df-2e97702933e5`, Revisor Claude DeepSeek Flash y Build OpenCode MiMo Flash, dos invocaciones, cero permisos manuales. Ambos respondieron fixed y leyeron los cuatro archivos autorizados. El primer recibo pasó el validador; el segundo quedó sin recibo por `record_location_not_checked` (referencias de lines 7, 8 y 12 sin cita duplicada en source_checks). El estado histórico queda incomplete y la remediación in_progress. El diagnóstico posterior, de solo lectura, recuperó la salida exacta de la sesión OpenCode y verificó su SHA-256: las tres líneas estaban en los resultados reales read_file y coincidían con la captura actual; el registro pasó el validador oficial sin inferencia adicional. El nuevo contrato registra el origen model_quote o native_read y hash de línea, únicamente de las ubicaciones seleccionadas por el modelo y devueltas por el MCP. Persiste evidencia nativa con hash y exige correspondencia en el cierre; nunca convierte retrospectivamente el run fallido en éxito. El consumo observado para Build fue 7806 tokens de entrada, 1496 de salida, 0 de razonamiento, 6144 de lectura de caché y 0 de escritura; no se capturó aquí el contador Claude.
+Prueba real desde el formulario: ejecución `df88974c-d6f0-4b96-93df-2e97702933e5`, Revisor Claude DeepSeek Flash y Build OpenCode MiMo Flash, dos invocaciones, cero permisos manuales. Ambos respondieron fixed y leyeron los cuatro archivos autorizados. El primer recibo pasó el validador; el segundo quedó sin recibo por `record_location_not_checked` (referencias de lines 7, 8 y 12 sin cita duplicada en source_checks). El estado histórico queda incomplete y la remediación in_progress. El diagnóstico posterior, de solo lectura, recuperó la salida exacta de la sesión OpenCode y verificó su SHA-256: las tres líneas estaban en los resultados reales read_file y coincidían con la captura actual; el registro pasó el validador oficial sin inferencia adicional. El nuevo contrato registra el origen model_quote o native_read y hash de línea, únicamente de las ubicaciones seleccionadas por el modelo y devueltas por el MCP. Persiste evidencia nativa con hash y exige correspondencia en el cierre; nunca convierte retrospectivamente el run fallido en éxito. El consumo observado para Build fue 7806 tokens de entrada, 1496 de salida, 0 de razonamiento, 6144 de lectura de caché y 0 de escritura (contadores de sesión; no hay facturación del proveedor ni coste económico asociado); no se capturó aquí el contador Claude.
 
 Regresión final: 623 pruebas (576 API + 22 Node + 25 Python), compilación, procedencia Cloudflare, migración aditiva sobre copia real de 15 tablas, servicio actualizado, navegador real sin errores y 54 ejecuciones históricas conservadas. No se modificaron asignaciones ni el laboratorio durante esta etapa. El botón está habilitado; todavía falta una nueva ejecución real con la corrección final y una auditoría completa certificada, más el merge a master. No se ejecutó otra llamada de modelo tras la primera corrida de dos invocaciones.
 
@@ -254,3 +254,48 @@ Se probaron los adaptadores productivos con dos servicios temporales independien
 ### Admisión individual de hallazgos y presupuesto Standard (27-11-2026)
 
 La auditoría real `9ee25cd7-8974-4f09-ab8d-19746ad64e06` terminó incomplete/validator_failed tras 23/24 invocaciones. El registro `documents-id-length-unbounded` contenía una segunda entrada `entrypoint` dentro de una traza; no se publicó findings.json. El ledger persistido conserva 38 unidades (10 covered, 5 candidate, 23 planned). Se añadió validación individual mediante el CLI oficial antes de aceptar un registro de fase 3 o propuesta de reemplazo de fase 5: un rechazo conserva el gap y no contamina registros válidos ni provoca otra verificación pagada del reemplazo inválido. Se exige coincidencia del fingerprint del sobre y registro. La proyección se construye desde el artefacto publicado y redactado; el informe parcial toma unidades y hallazgos persistidos. Se precisaron los prompts recon/critic para evitar duplicaciones por sinónimos y reasignaciones de unidades sin dueño, sin fusionar por semejanza ni alterar el esquema oficial. Standard/deep reservan anticipadamente el 30% del saldo tras recon/críticos y preservan capacidad de fase 5 para registros aceptados; se informa si el presupuesto no cubre la caza estimada. La prueba local del registro histórico exacto rechazó la traza inválida sin modificar el artefacto de prueba. Dos nuevas regresiones verifican mezcla de registros válidos/inválidos y huella de sobre inconsistente. Se amplió el aislamiento de continuación ordinaria a auditorías completas; se conserva el vínculo legacy creado en el primer reinicio y el endpoint lo rechaza HTTP 409. Resultado: 627 pruebas (580 API +22 Node +25 Python), build, procedencia upstream e integridad SQLite PASS; 56 ejecuciones, 7 asignaciones, 15 tablas intactas en el último reinicio. Sin inferencias adicionales. La corrida histórica sigue incompleta y su deadline original expiró: no se reanuda ni se reescribe retrospectivamente. Falta certificar una nueva auditoría completa, comprobar la reducción real de duplicación/coste y repetir el flujo ordinario antes de integrar master.
+
+### Acotación de ola por financiación de la verificación (27-11-2026)
+
+Problema medido en el run real `9ee25cd7`: con 24 de presupuesto, la ola 1
+lanzó 12 hunters, produjo 5 candidatos y solo quedaron 6 verificadores
+reservados, de modo que la fase 5 llegó sin presupuesto para sus
+verificaciones.
+
+Cambio aplicado: en `standard`/`deep`, cada ola acota sus hunters a
+`min(unidades_planificadas, excedente_libre, floor((excedente_libre + reserva_validación) / (1 + validadoresPorCandidato)))`,
+de forma que el excedente libre solo se gasta en caza si financia también la
+verificación de lo cazado. Si el tope deja 0 hunters con unidades pendientes,
+la ola se rechaza con `budget_cannot_reserve_critics_and_validation`, las
+unidades quedan `deferred` con esa razón y el run cierra incompleto con ese
+motivo oficial (nunca `orchestrator_failed`). `quick` conserva el
+comportamiento anterior.
+
+Evidencia ejecutada: 589 pruebas API + 22 Node + 25 Python en PASS;
+`npm run build` correcto con buildId
+`sha256:2415773d293bede076d4a1efbf82d7c2c6251ce9ae0b2a81bf97a35d04614222`;
+respaldo `control-center-2026-11-27-pre-budget.sqlite` con permisos 0600;
+servicio reiniciado a las 14:10:39 con `runtimeMatchesDisk=true`;
+`quick_check=ok` y `foreign_key_check` sin violaciones; 56 ejecuciones, 7
+asignaciones y el hallazgo `verified_fixed` intactos.
+
+Revisión independiente: un primer intento fue rechazado por un defecto
+bloqueante —el tope podía exceder el excedente libre y lanzar
+`SecurityAuditBudgetConfigError`—; se corrigió con
+`min(..., rawFree, huntCap)` y prueba de regresión.
+
+Pendiente explícito: certificar una auditoría Standard real con esta
+acotación y repetir la regresión del flujo tradicional. No se atribuyen a
+esta entrada resultados que aún no existen.
+
+## 9. Certificación del 27 de noviembre de 2026
+
+La certificación de esta fecha —admisión individual, consistencia de
+escritura/proyección, acotación de ola por presupuesto y la auditoría Standard
+real `f4c5de62-7295-4f22-a98a-9bb63f1689f4` con sus validadores oficiales en
+PASS— está documentada con su evidencia y sus límites en
+[`CERTIFICATION-2026-11-27.md`](CERTIFICATION-2026-11-27.md). Ese documento
+delimita qué queda certificado y qué no: una auditoría Standard con cobertura
+completa del alcance no está certificada (granularidad de 21 unidades para un
+archivo de 42 líneas), y siguen pendientes la fusión del duplicado funcional,
+la regresión del flujo tradicional y el merge a master.

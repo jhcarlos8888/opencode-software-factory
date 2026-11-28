@@ -73,6 +73,21 @@ Reviewer, Tester, Reverse, Cloud Arbiter) sin cambiar el Auditor de permisos.
   `incomplete_reason: budget_cannot_fund_reconnaissance_and_reserves`.
 - Reserva atómica ANTES de cada invocación; las reservas de críticos y
   validación nunca se gastan en caza; el presupuesto jamás se supera.
+- Acotación de ola por financiación de la verificación (solo `standard`/`deep`):
+  cada ola acota sus hunters a
+  `min(unidades_planificadas, excedente_libre, floor((excedente_libre + reserva_validación) / (1 + validadoresPorCandidato)))`.
+  Motivo: un hunter puede producir un candidato que necesita 2 verificadores
+  frescos (fase 3 y fase 5); el excedente no puede gastarse en caza si luego no
+  financia su verificación. `quick` conserva el comportamiento anterior.
+  Si el tope deja 0 hunters con unidades pendientes, la ola se rechaza con
+  `budget_cannot_reserve_critics_and_validation`, las unidades quedan
+  `deferred` con esa razón y el run cierra incompleto con ese motivo oficial
+  (nunca `orchestrator_failed`). Consecuencia operativa: `standard`/`deep` con
+  presupuesto 7–8 no financian ningún hunter; el mínimo que financia uno es 9.
+  Esta consecuencia no cambia el mínimo oficial del gate (`standard/deep=7`).
+  Hipótesis declarada: como máximo un candidato por unidad lanzada; candidatos
+  adicionales pueden agotar la fase 5 y se reportan como
+  `validation_budget_exhausted`.
 - Concurrencia real limitada por `maxConcurrency` y por el runtime: las
   invocaciones de un mismo motor se serializan (no se promete paralelismo que
   el motor no da).

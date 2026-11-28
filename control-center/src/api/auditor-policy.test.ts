@@ -404,3 +404,56 @@ test("automatic Tester Git inspection admits only concrete native metadata reque
     assert.notEqual(check("git status --porcelain").verdict,"auto");
   } finally { rmSync(root,{recursive:true,force:true}); }
 });
+
+test("Read-only tool identity diagnostics are auto-approved as exact single segments", () => {
+  for (const command of ["node --version", "npm --version", "python3 --version", "jq --version"]) {
+    const request = { action: "shell", resources: [command], save: ["*"] };
+    const native = { command, workdir: projectPath };
+    assert.equal(assessOpenCodePermission(request, projectPath, "workspace-write", undefined, native).verdict, "auto", command);
+    assert.equal(claude("Bash", { command }).verdict, "auto", command);
+  }
+});
+
+test("Version diagnostics admit no short flags, extra arguments, interpreters or file inputs", () => {
+  for (const command of ["node -v", "node --version --json", 'node -e "process.exit(0)"', "python --version", "jq --version archivo.json"]) {
+    const request = { action: "shell", resources: [command], save: ["*"] };
+    const native = { command, workdir: projectPath };
+    assert.notEqual(assessOpenCodePermission(request, projectPath, "workspace-write", undefined, native).verdict, "auto", command);
+    assert.notEqual(claude("Bash", { command }).verdict, "auto", command);
+  }
+});
+
+test("Version flag variants never reach automatic approval", () => {
+  for (const command of ["node --version=x", "python3 --version --help", "npm --version --json"]) {
+    const request = { action: "shell", resources: [command], save: ["*"] };
+    const native = { command, workdir: projectPath };
+    const nativeVerdict = assessOpenCodePermission(request, projectPath, "workspace-write", undefined, native).verdict;
+    const claudeVerdict = claude("Bash", { command }).verdict;
+    assert.ok(nativeVerdict === "human" || nativeVerdict === "block", `${command}: ${nativeVerdict}`);
+    assert.ok(claudeVerdict === "human" || claudeVerdict === "block", `${command}: ${claudeVerdict}`);
+  }
+});
+
+test("A safe prefix with a non-authorized, non-destructive segment stays human instead of blocked", () => {
+  const chain = "node --version && node --test";
+  const verdict = assessOpenCodePermission({ action: "shell", resources: ["node --version", "node --test"], save: ["*"] }, projectPath, "workspace-write", undefined, { command: chain, workdir: projectPath });
+  assert.equal(verdict.verdict, "human");
+  assert.notEqual(verdict.verdict, "block");
+});
+
+test("The 2026-11-28 incident chain stays human and explains how to split commands", () => {
+  const chain = 'node --version && node --test && echo "EXIT_CODE=$?"';
+  const resources = ["node --version", "node --test", 'echo "EXIT_CODE=$?"'];
+  const verdict = assessOpenCodePermission({ action: "shell", resources, save: ["*"] }, projectPath, "workspace-write", undefined, { command: chain, workdir: projectPath });
+  assert.equal(verdict.verdict, "human");
+  assert.match(verdict.reason, /comandos independientes/);
+  assert.doesNotMatch(verdict.reason, /Tester/);
+  assert.match(verdict.reason, /batería completa de pruebas/);
+  assert.match(verdict.reason, /comando independiente y verificable/);
+});
+
+test("A version diagnostic chained to a destructive command remains blocked", () => {
+  const command = "node --version; rm -rf /";
+  assert.equal(assessOpenCodePermission({ action: "shell", resources: [command], save: ["*"] }, projectPath, "workspace-write", undefined, { command, workdir: projectPath }).verdict, "block", command);
+  assert.equal(claude("Bash", { command }).verdict, "block", command);
+});

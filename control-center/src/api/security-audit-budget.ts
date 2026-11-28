@@ -451,13 +451,25 @@ export function spendSecurityAuditVerifier(
 }
 
 /**
- * Reserva el crítico de la ola y lanza hunters con lo que quede libre.
+ * Reserva el crítico de la ola y lanza hunters con el tope de financiación:
+ * cada unidad lanzada debe caber junto con la verificación independiente de su
+ * candidato en el excedente libre más la reserva de validación
+ * (`standard`/`deep`); `quick` usa el excedente libre tal cual.
  *
  * - `quick`: exactamente una ola; una segunda se rechaza con
  *   `quick_profile_single_wave`.
  * - `standard`/`deep`: la ola 1 usa ya reservados; cada ola posterior debe
  *   reservar de nuevo su crítico post-ola o se rechaza con
  *   `budget_cannot_reserve_critics_and_validation`.
+ * - Si hay unidades pendientes y NINGUNA es financiable (`launch === 0`), la
+ *   ola se rechaza con `budget_cannot_reserve_critics_and_validation` y el
+ *   ledger de entrada queda intacto (la reserva provisional del crítico no se
+ *   filtra al llamante); el orquestador difiere las unidades con ese motivo.
+ * - Los hunters SOLO se pagan del excedente libre (`spendCategory` con
+ *   `key === null`); la reserva de validación financia verificación, jamás
+ *   caza. Hipótesis del tope: como máximo UN candidato por unidad lanzada; los
+ *   candidatos adicionales que los hunters descubran pueden agotar la fase 5 y
+ *   eso se reporta como `validation_budget_exhausted`.
  * - La reserva de validación y el crítico final nunca se tocan.
  * - Caza solo tras completar las 4 llamadas baseline de recon.
  */
@@ -486,7 +498,35 @@ export function planSecurityAuditHuntWave(
     reserved = { ...reserved, critics: reserved.critics + 1 };
   }
   const provisional: SecurityAuditBudgetLedger = { ...ledger, reserved };
-  const launch = Math.max(0, Math.min(unitIds.length, Math.floor(freeSecurityAuditUnits(provisional))));
+  // Financiación de la ola: cazar `h` unidades compromete hasta `h` candidatos,
+  // cada uno con `perCandidate` verificadores (fase 3 + fase 5 en
+  // standard/deep). Esos verificadores pueden salir de la reserva de
+  // validación, por eso se suma `provisional.reserved.validation` al excedente
+  // libre antes de dividir entre `1 + perCandidate` (1 hunter + `perCandidate`
+  // verificadores por unidad). Así el coste agregado
+  // `h * (1 + perCandidate)` cabe siempre en `rawFree + validation` y la fase 5
+  // no se queda sin presupuesto. En `quick` las fases 3 y 5 están fusionadas (1
+  // verificador por candidato ya cubierto) y se conserva el comportamiento
+  // previo: cazar todo el excedente libre. Con `maxInvocations === null`
+  // `rawFree` es Infinity y el cociente también, así que se lanza todo sin NaN.
+  const perCandidate = validatorsPerCandidateFor(provisional.profile);
+  const rawFree = Math.max(0, Math.floor(freeSecurityAuditUnits(provisional)));
+  const huntCap = perCandidate === 1
+    ? rawFree
+    : Math.floor((rawFree + provisional.reserved.validation) / (1 + perCandidate));
+  // Los hunters se pagan del excedente libre (`spendCategory` de hunters tiene
+  // `key === null`): `huntCap` solo financia la verificación del candidato, así
+  // que `rawFree` entra SIEMPRE en el mínimo. Sin él, `huntCap > rawFree`
+  // (reserva de validación alta) lanzaba por encima del excedente y el gasto
+  // moría con `SecurityAuditBudgetConfigError`.
+  const launch = Math.max(0, Math.min(unitIds.length, rawFree, huntCap));
+  if (unitIds.length > 0 && launch === 0) {
+    // Ninguna unidad es financiable: rechazo seguro con el motivo oficial y el
+    // ledger de entrada intacto (el `provisional` local —con el crítico
+    // post-ola aún sin consumir— no se filtra al llamante). Con `unitIds`
+    // vacío la ola puede seguir aprobando 0 (no hay nada que diferir).
+    return { ok: false, reason: "budget_cannot_reserve_critics_and_validation", unitIds };
+  }
   const deferred: SecurityAuditDeferredUnit[] = unitIds
     .slice(launch)
     .map((unitId) => ({ unitId, reason: "hunt_budget_exhausted" as const }));
@@ -495,12 +535,21 @@ export function planSecurityAuditHuntWave(
     ...provisional.spent,
     hunters: provisional.spent.hunters + launch,
   };
+  // Acumulación deduplicada por `unitId`: se conserva el orden de primera
+  // aparición y la razón más reciente (un `Map` mantiene la posición de la
+  // primera inserción aunque se sobrescriba el valor).
+  const deferredById = new Map<string, SecurityAuditDeferredReason>();
+  for (const entry of provisional.deferredUnits) deferredById.set(entry.unitId, entry.reason);
+  for (const entry of deferred) deferredById.set(entry.unitId, entry.reason);
   const next: SecurityAuditBudgetLedger = {
     ...provisional,
     spent,
-    pendingUnits: Math.max(0, provisional.pendingUnits - unitIds.length),
+    // Solo las unidades LANZADAS dejan de estar pendientes; las diferidas se
+    // registran en `deferredUnits` y el orquestador las marca en el ledger de
+    // cobertura. Decrementar por toda la ola inflaba el hueco aparente.
+    pendingUnits: Math.max(0, provisional.pendingUnits - launch),
     wavesStarted: provisional.wavesStarted + 1,
-    deferredUnits: [...provisional.deferredUnits, ...deferred],
+    deferredUnits: [...deferredById].map(([unitId, reason]) => ({ unitId, reason })),
   };
   if (securityAuditBudgetOverLimit(next)) {
     throw new SecurityAuditBudgetConfigError("el gasto excedería maxInvocations");
