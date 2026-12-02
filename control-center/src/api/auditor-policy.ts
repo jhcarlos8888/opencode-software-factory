@@ -1,3 +1,4 @@
+import {assessSessionDiagnostic} from "./auditor-session-diagnostics.js";
 import { dependencyAuthorized } from "./auditor-dependencies.js";
 import { assessProjectTest } from "./auditor-project-tests.js";
 import { isSensitiveFilesystemPath } from "./filesystem-guards.js";
@@ -282,8 +283,10 @@ export function assessAutomaticTesterGitInspection(command: string, input: Recor
       input.env !== undefined || input.environment !== undefined || requestsSandboxBypass(input)) return null;
   if (command.length > 1200 || /[\r\n\x00-\x1f]/.test(command)) return null;
   const status = /^git status(?: (?:-sb|-s|--short|--porcelain(?:=v[12])?|--branch|-u(?:all|normal|no)?|--untracked-files(?:=(?:all|normal|no))?))*$/.test(command);
-  const diff = /^git diff(?: (--stat|--numstat|--name-only|--name-status|--check|-U[0-9]|--unified=[0-9]))?(?: -- ([A-Za-z0-9_.\/-]+(?: [A-Za-z0-9_.\/-]+){0,15}))?$/.exec(command);
-  if (!status && !diff && !["git rev-parse --short HEAD","git rev-parse HEAD","git rev-parse --show-toplevel"].includes(command)) return null;
+  const diff = /^git diff(?: (--stat|--numstat|--name-only|--name-status|--check|-U[0-9]|--unified=[0-9]))?(?: (?:-- )?([A-Za-z0-9_.\/-]+(?: [A-Za-z0-9_.\/-]+){0,15}))?$/.exec(command);
+  const show = /^git show (?:--stat --oneline [0-9a-f]{7,40}|-s --format=%H%n%(?:ci|ad)%n%s HEAD)$/.test(command);
+  const ref = /^git rev-parse --verify refs\/heads\/[A-Za-z0-9_][A-Za-z0-9_-]{0,100}$/.test(command);
+  if (!status && !diff && !show && !ref && !["git rev-parse --short HEAD","git rev-parse HEAD","git rev-parse --show-toplevel","git rev-parse --abbrev-ref HEAD"].includes(command)) return null;
   // Patch content requires an explicit list of regular project files.
   if (diff && (!diff[1] || /^(?:-U|--unified=)/.test(diff[1])) && !diff[2]) return null;
   try {
@@ -398,6 +401,8 @@ export function assessAuditorTool(request: AuditorToolRequest): AuditorAssessmen
     const verified=routineInspection(shell,input,request.projectPath);
     if(verified)return verified;
   }
+  if(shell!==null&&(request.permissionProfile==="workspace-write"||request.permissionProfile==="approval-required"&&request.automaticTesterCatalog)&&assessSessionDiagnostic(shell,request.projectPath,input,request.roundInstructions??"",request.capabilityScope??""))
+    return {verdict:"auto",category:"test",reason:"Diagnóstico de sesión/prompt autorizado por la ronda, script auditado por huella y rutas privadas verificadas."};
   if(shell!==null&&(request.permissionProfile==="workspace-write"||request.permissionProfile==="approval-required"&&request.automaticTesterCatalog)&&
     assessProjectTest(shell,request.projectPath,input,request.roundInstructions??"",request.capabilityScope??""))
     return {verdict:"auto",category:"test",reason:"Script concreto del manifiesto autorizado por la ronda o su suite; ejecuta código del proyecto."};
@@ -475,6 +480,8 @@ export function assessOpenCodePermission(
       if(permissionProfile==="workspace-write"||permissionProfile==="approval-required"&&authority?.agentId==="tester"&&authority.automaticTesterInspection===true){
         const verified=routineInspection(command,nativeInput,projectPath);if(verified)return verified;
       }
+      if((permissionProfile==="workspace-write"||permissionProfile==="approval-required"&&authority?.agentId==="tester"&&authority.automaticTesterCatalog===true)&&assessSessionDiagnostic(command,projectPath,nativeInput,authority?.instructions??"",authority?.capabilityScope??""))
+        return {verdict:"auto",category:"test",reason:"Diagnóstico de sesión/prompt autorizado por la ronda, script auditado por huella y rutas privadas verificadas."};
       if((permissionProfile==="workspace-write"||permissionProfile==="approval-required"&&authority?.agentId==="tester"&&authority.automaticTesterCatalog===true)&&
         assessProjectTest(command,projectPath,nativeInput,authority?.instructions??"",authority?.capabilityScope??""))
         return {verdict:"auto",category:"test",reason:"Script concreto del manifiesto autorizado por la ronda o su suite; ejecuta código del proyecto."};

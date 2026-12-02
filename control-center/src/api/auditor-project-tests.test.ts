@@ -149,3 +149,25 @@ test("dependency install requires explicit round authority and verified registry
  assert.notEqual(assessOpenCodePermission(req,root,"workspace-write",auth,native).verdict,"auto");
  assert.throws(()=>validateCapabilityScopeInput(root,dependencyDeclaration));
 }));
+
+// Round 5: concrete historical permission requests, without provider globs.
+test("mandatory verification list authorizes historical npm and Git requests for both roles",()=>fixture(root=>{
+ execFileSync("git",["init","-q",root]);
+ writeFileSync(join(root,"scripts/cli-regression.mjs"),"fixture");writeFileSync(join(root,"scripts/mcp.mjs"),"fixture");
+ put(root,{...scripts,"test:mcp":"node scripts/mcp.mjs","test:cli":"node scripts/cli-regression.mjs",check:scripts.check+" && npm run test:mcp && npm run test:cli"});
+ const instructions="Realiza una certificación funcional focalizada del proyecto examResolve, actualmente en master, commit 95a60ab.\n\nOBJETIVO:\n\nValidar los ajustes de la ronda anterior y comprobar que la aplicación funciona integralmente sobre simuladores locales y evaluaciones de práctica autorizadas.\n\nNo reconstruyas el proyecto, no desconfigures los modelos, no elimines los avances existentes y no modifiques OpenCode Software Factory.\n\nACTIVIDADES:\n\n1. Verifica el estado Git y el commit actual.\n2. Comprueba las correcciones del contrato visual en scripts/resolve.sh y scripts/cli-regression.mjs.\n3. Ejecuta una prueba integral sobre los simuladores locales, incluyendo contenido textual, imágenes, gráficos, canvas, SVG, iframes accesibles y contenido inaccesible.\n4. Verifica que la aplicación no invente resultados cuando la detección devuelva unknown o ambiguous.\n5. Investiga la intermitencia de captura de imágenes de Playwright MCP. Registra la causa si puede reproducirse.\n6. Verifica el aislamiento de las sesiones de Brave sin afectar otros navegadores ni procesos.\n7. Revisa la limpieza y redacción de los registros visuales sin exponer credenciales.\n8. Documenta explícitamente las limitaciones de Wayland y las verificaciones que no puedan realizarse.\n\nVERIFICACIONES OBLIGATORIAS:\n\n- npm run check\n- npm run doctor\n- npm run vision:model\n\nUtiliza el auditor automático y las capacidades existentes de la fábrica. Evita comandos node -e improvisados, instalaciones repetidas y solicitudes innecesarias de permisos. Utiliza factory_filesystem para las inspecciones de archivos.\n\nEl Revisor y el Árbitro técnico deberán contrastar los resultados con evidencia real y declarar cualquier defecto pendiente.\n\nNo declares certificación exitosa si existen fallos funcionales bloqueantes.\n\nNo realices pruebas sobre evaluaciones académicas reales ni eludas mecanismos de integridad. Utiliza exclusivamente entornos de práctica autorizados.";
+ const commands=["git show --stat --oneline 95a60ab", "npm run test:mcp", "npm run test:vision", "npm run test:cli", "git show -s --format=%H%n%ci%n%s HEAD", "npm run check", "git rev-parse --verify refs/heads/__no_existe__", "npm run doctor", "npm run vision:model", "npm run test:mcp", "git diff scripts/cli-regression.mjs", "git show -s --format=%H%n%ad%n%s HEAD", "git rev-parse --abbrev-ref HEAD"];
+ for(const command of commands){
+  const native={command,workdir:root},request={action:"shell",resources:[command],save:["*"]};
+  for(const [agentId,profile] of [["implementer","workspace-write"],["tester","approval-required"]] as const){
+   const authority={agentId,instructions,requireNativeShellEvidence:true,automaticTesterCatalog:true,automaticTesterInspection:true};
+   assert.equal(assessOpenCodePermission(request,root,profile,authority,native).verdict,"auto",command);
+   assert.notEqual(assessOpenCodePermission(request,root,"read-only",authority,native).verdict,"auto",command);
+   assert.notEqual(assessOpenCodePermission(request,root,profile,authority,{...native,workdir:"/tmp"}).verdict,"auto",command);
+  }
+ }
+ for(const bad of ["No ejecutes pruebas.\n"+instructions,"Ejecuta npm run check. No ejecutes pruebas.","```\nVERIFICACIONES OBLIGATORIAS:\n- npm run check\n```"]){
+  assert.equal(assessProjectTest("npm run test:cli",root,{workdir:root},bad),false);
+ }
+ assert.equal(assessProjectTest("npm run deploy",root,{workdir:root},instructions),false);
+}));

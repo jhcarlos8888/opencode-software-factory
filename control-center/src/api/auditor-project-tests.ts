@@ -1,3 +1,4 @@
+import {mandatoryTestCommands,testInstructionsProhibit} from "./auditor-test-recipes.js";
 /** Project-specific test contracts. These execute trusted project code, not
  * a sandbox. A script name alone is NEVER execution authority. */
 import {lstatSync,realpathSync,readFileSync} from "node:fs";
@@ -62,6 +63,7 @@ export function discoverProjectTests(root:string):{command:string;family:string;
 }
 function requested(instructions:string,command:string):boolean{
   const text=instructions.normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase();
+  if(mandatoryTestCommands(instructions).includes(command))return true;
   const esc=command.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
   // Direct imperatives only; unrelated negative instructions should not
   // invalidate a positive test order. Contradictory test prohibitions do.
@@ -71,8 +73,7 @@ export function assessProjectTest(command:string,root:string,input:Record<string
   const name=projectTestName(command);
   if(!name||input.workdir!==root||(input.cwd!==undefined&&input.cwd!==root)||input.env!==undefined||input.environment!==undefined||
     (input.dangerouslyDisableSandbox!==undefined&&input.dangerouslyDisableSandbox!==false))return false;
-  const text=instructions.normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase();
-  if(/\b(?:no|nunca|sin|evita|prohibid\w*)\b[^.!;\n]{0,120}\b(?:ejecut\w*|corr\w*|lanz\w*)\b[^.!;\n]{0,60}\b(?:pruebas?|tests?|npm|build)\b|\bsolo lectura\b/.test(text))return false;
+  if(testInstructionsProhibit(instructions))return false;
   const scripts=discoverProjectTests(root);
   if(!scripts.some(x=>x.command===command))return false;
   const declared=new Set(scope.split(/\r?\n/).map(x=>/^AUDITOR_TEST_COMMAND: (.+)$/.exec(x.trim())?.[1]));

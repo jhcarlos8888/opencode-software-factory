@@ -1,5 +1,5 @@
 import { diagnosticCatalog } from "./auditor-diagnostic-catalog.js";
-import { testCatalog } from "./auditor-test-recipes.js";
+import { testCatalog, mandatoryTestCommands } from "./auditor-test-recipes.js";
 import { validateFocusedOpenCodeEvidence, focusedClaudeTool, focusedNativeReadLines, rememberFocusedNativeRead, selectFocusedNativeSourceChecks, requireFocusedReadEvidence, type FocusedNativeReadMap, type FocusedNativeSourceCheck } from "./security-audit-focused-native.js";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -547,7 +547,7 @@ function automaticTesterCatalog(state: RuntimeState, agent: AgentInput): boolean
   if(!automaticTesterInspection(state,agent))return false;
   const run=getExecutionSnapshot(state.runId)?.run, plan=run?.configurationSnapshot?.taskPlan;
   // This flag only enables the per-command authority check, not execution.
-  return !!run&&!!plan&&(plan.kind==="testing"||plan.changesExpected);
+  return !!run&&!!plan&&(plan.kind==="testing"||plan.changesExpected||mandatoryTestCommands(run.instructions).length>0);
 }
 
 /** Deterministic timer, no model or monitoring agent. The ordinary round is

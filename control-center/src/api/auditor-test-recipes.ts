@@ -10,10 +10,34 @@ export const recipes = [
 export function testCatalog(){return recipes.map(({command,family})=>({command,family}));}
 export function catalogTestCandidate(command:string):boolean{return recipes.some(r=>r.command===command)||/^(?:npm test|npm run (?:test(?::[a-z0-9][a-z0-9_-]{0,39})?|doctor|vision:model))$/.test(command);}
 function normalize(text:string){return text.normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase();}
+/** Explicit mandatory lists in the original user instruction, not handoffs.
+ * A heading must be standalone, followed by exact command-only list items.
+ * Scoped restrictions on real assessments remain restrictions, not a ban on local tests. */
+export function testInstructionsProhibit(instructions:string):boolean {
+ const text=normalize(instructions).replace(/^\s*no realices pruebas sobre evaluaciones academicas reales ni eludas mecanismos de integridad\.\s*/gm, "");
+ return /\b(?:no|nunca|sin|evita|prohibid\w*)\b[^.!;\n]{0,120}\b(?:ejecut\w*|corr\w*|lanz\w*|realiz\w*|pruebas?|tests?|build|compil\w*)\b[^.!;\n]{0,60}\b(?:pruebas?|tests?|npm|build)\b|\bsolo lectura\b|\b(?:no|nunca)\s+(?:ejecut\w*|corr\w*|lanz\w*|realiz\w*)\s+(?:(?:las|los|ninguna|ningun)\s+)?(?:pruebas?|tests?|npm|build)\b/.test(text);
+}
+export function mandatoryTestCommands(instructions:string):string[]{
+ if(testInstructionsProhibit(instructions))return [];
+ let active=false,started=false,fenced=false;const result:string[]=[];
+ for(const raw of instructions.split(/\r?\n/)){
+  const line=raw.trim(), heading=normalize(line).replace(/^#{1,6}\s+/, "").replace(/\*\*/g, "");
+  if(/^(```|~~~)/.test(line)){fenced=!fenced;active=false;continue;}
+  if(fenced)continue;
+  if(/^(?:verificaciones|pruebas|comandos de (?:prueba|verificacion)) obligatori[ao]s\s*:$/.test(heading)){active=true;started=false;continue;}
+  if(!active)continue;
+  if(!line){if(started)active=false;continue;}
+  const m=/^(?:[-*]|\d+\.)\s+(`?)([^`]+)\1$/.exec(line);
+  if(!m||!catalogTestCandidate(m[2]!)){active=false;continue;}
+  started=true;result.push(m[2]!);
+ }
+ return [...new Set(result)];
+}
 export function explicitlyRequestsCatalogTest(instructions:string,command?:string):boolean {
   const text=normalize(instructions);
-  // Fail closed on questions, examples, conditional/negated instructions.
-  // Only complete imperative sentences containing one exact recipe.
+  if(testInstructionsProhibit(instructions))return false;
+  if(mandatoryTestCommands(instructions).some(c=>command===undefined||c===command))return true;
+  // Preserve the conservative legacy rule for free-form imperative requests.
   if(/[?¿]/.test(text)||/\b(?:no|sin|nunca|evita|prohibid\w*|ejemplo|simul\w*|hipotetic\w*|si|cuando|podria|supong\w*)\b/.test(text))return false;
   return recipes.some(r=>{
     if(command!==undefined&&command!==r.command)return false;
@@ -29,9 +53,6 @@ export function declaredTestCommands(scope:string):string[]{
     .filter((command):command is string=>typeof command==="string"&&catalogTestCandidate(command)))];
 }
 export function roundTestAuthority(instructions:string,scope="",command?:string):boolean{
-  const text=normalize(instructions);
-  // Do not resolve contradictory direct instructions by expanding authority.
-  if(/\b(?:no|nunca|sin|evita|prohibid\w*)\b[^.!;\n]{0,120}\b(?:ejecut\w*|corr\w*|lanz\w*|pruebas?|tests?|build|compil\w*)\b|\bsolo lectura\b/.test(text))
-    return false;
+  if(testInstructionsProhibit(instructions))return false;
   return explicitlyRequestsCatalogTest(instructions,command)||declaredTestCommands(scope).some(c=>command===undefined||c===command);
 }
