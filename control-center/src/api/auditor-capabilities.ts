@@ -9,6 +9,8 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, relative, resolve } from "node:path";
 import { isSensitiveFilesystemPath } from "./filesystem-guards.js";
 import { catalogTestCandidate, declaredTestCommands } from "./auditor-test-recipes.js";
+import { NATIVE_RESET_DECLARATION } from "./opencode-native-grants.js";
+import { discoverProjectTests } from "./auditor-project-tests.js";
 import { assessIndependentDiagnostic } from "./diagnostic-policy.js";
 
 export type CapabilityScope = { roots: string[]; metadata: string[]; configs: string[]; markers: string[]; testRoots: string[]; testCommands: string[]; };
@@ -447,9 +449,11 @@ export function validateCapabilityScopeInput(root:string,raw:unknown):{declarati
   if(lines.length>40)throw new Error("El alcance adicional admite hasta 40 declaraciones por ronda.");
   const clean:string[]=[];
   for(const line of lines){
+    if(line===NATIVE_RESET_DECLARATION){clean.push(line);continue;}
     if(line.startsWith("AUDITOR_TEST_COMMAND:")){
       const command=line.slice("AUDITOR_TEST_COMMAND:".length).trim();
-      if(!catalogTestCandidate(command)||!buildCapabilityScope(root).testRoots.includes(root))
+      if(!catalogTestCandidate(command)||!buildCapabilityScope(root).testRoots.includes(root)||
+        /^(?:npm test|npm run (?:test(?::|$)|doctor$|vision:model$))/.test(command)&&!discoverProjectTests(root).some(x=>x.command===command))
         throw new Error("Comando de prueba no admitido en el catálogo o raíz no autorizada.");
       clean.push("AUDITOR_TEST_COMMAND: "+command);
       continue;

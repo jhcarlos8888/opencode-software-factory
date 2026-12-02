@@ -164,7 +164,7 @@ interface ExecutionSummary {
   approvals?: {
     recordedDecisions: number; recordedApprovalEvents: number;
     pending: number; responding: number; approved: number; rejected: number;
-    answered: number; orphaned: number; automaticApprovals: number;
+    answered: number; orphaned: number; automaticApprovals: number; auditorApprovals?:number; reusedApprovals?:number;
   };
   participants: { total: number; succeeded: number; skipped: string[]; failed: string[] };
   collaboration: {
@@ -273,6 +273,7 @@ function canApproveDuringRun(decision: ExecutionData["decisions"][number]): bool
   if (decision.engine === "claude") return typeof details.approvalKey === "string" && details.approvalKey.length > 0;
   const action = details.action ?? details.permission;
   // Use the same concrete resources as the backend. Provider save suggestions are advisory.
+  if(action==="shell")return typeof details.nativeShellApprovalKey==="string"&&/^[a-f0-9]{64}$/.test(details.nativeShellApprovalKey);
   const resources = Array.isArray(details.resources) ? details.resources : [];
   if (typeof action !== "string" || !action.trim()) return false;
   return resources.some((item) =>
@@ -327,6 +328,7 @@ export default function App() {
   const [handoffOutputErrors, setHandoffOutputErrors] = useState<Record<string, string>>({});
   const [continuationText, setContinuationText] = useState("");
   const [auditorScopeText, setAuditorScopeText] = useState("");
+  const [projectTestChoices,setProjectTestChoices]=useState<{command:string;family:string;includes:string[];definition:string}[]>([]);
   const [selectedInstructionFile, setSelectedInstructionFile] = useState<SelectedInstructionFile | null>(null);
   const [reuseInstructionFileId, setReuseInstructionFileId] = useState("");
   const [instructionFileBusy, setInstructionFileBusy] = useState(false);
@@ -364,6 +366,15 @@ export default function App() {
     setAuditorScopeText("");
   }, [projectPath, workThread?.thread.id]);
 
+  useEffect(()=>{
+    let cancelled=false;setProjectTestChoices([]);
+    if(!projectPath.trim())return;
+    const timer=window.setTimeout(()=>{
+      void api<{tests:{command:string;family:string;includes:string[];definition:string}[]}>("/api/auditor/project-tests?projectPath="+encodeURIComponent(projectPath.trim()))
+        .then(r=>{if(!cancelled)setProjectTestChoices(r.tests);}).catch(()=>{});
+    },300);
+    return ()=>{cancelled=true;window.clearTimeout(timer);};
+  },[projectPath,analysis?.path]);
   useEffect(() => {
     const checkRuntimeBuild = () => {
       void api<{
@@ -908,9 +919,16 @@ export default function App() {
         onChange={event => setAuditorScopeText(event.target.value)} rows={4} maxLength={8000}
         disabled={activeExecution || executionStarting || continuationBusy}
         placeholder={"AUDITOR_READ_ROOT: /ruta/otro-proyecto\nAUDITOR_TEST_ROOT: /ruta/otro-proyecto/control-center\nAUDITOR_CONFIG_FILE: /ruta/config.json\nAUDITOR_METADATA_PATH: /ruta/archivo\nAUDITOR_MARKERS: marcador1,marcador2\nAUDITOR_TEST_COMMAND: npm run build"} />
+      <label style={{display:"block",margin:"0.5rem 0"}}>
+        <input type="checkbox" checked={auditorScopeText.split(/\r?\n/).includes("AUDITOR_RESET_NATIVE_PERMISSIONS: yes")}
+          disabled={activeExecution||executionStarting||continuationBusy} onChange={event=>{
+            const checked=event.currentTarget.checked;
+            setAuditorScopeText(previous=>{const lines=previous.split(/\r?\n/).filter(v=>v.trim()&&v.trim()!=="AUDITOR_RESET_NATIVE_PERMISSIONS: yes");if(checked)lines.push("AUDITOR_RESET_NATIVE_PERMISSIONS: yes");return lines.join("\n");});
+          }}/> Revocar permisos nativos guardados de OpenCode de este proyecto, con respaldo (solo si existen; también afecta su CLI).
+      </label>
       <details><summary>Autorizar pruebas concretas en el proyecto seleccionado</summary>
         <p>Estas operaciones ejecutan código del proyecto. Selecciónalas únicamente si forman parte del trabajo solicitado; no se recuerdan para otras rondas.</p>
-        {testCatalog().map(t=>{
+        {[...new Map([...testCatalog().map(t=>({...t,includes:[] as string[],definition:""})),...projectTestChoices].map(t=>[t.command,t])).values()].map(t=>{
           const line="AUDITOR_TEST_COMMAND: "+t.command;
           const selected=auditorScopeText.split(/\r?\n/).some(v=>v.trim()===line);
           return <label key={t.command} style={{display:"block",margin:"0.3rem 0"}}>
@@ -920,7 +938,7 @@ export default function App() {
                 if(checked)lines.push(line);
                 return lines.join("\n");
               });}}/> <code>{t.command}</code> · {t.family}
-          </label>;
+          {t.includes.length>1&&<small> Incluye: {t.includes.slice(1).join(", ")}</small>}{t.definition&&<small> · {t.definition}</small>}</label>;
         })}
       </details>
       <small>Una declaración por línea. Solo rutas canónicas y configuraciones concretas. El servidor valida el alcance antes de iniciar; los agentes no pueden ampliarlo.</small>
@@ -1001,7 +1019,7 @@ export default function App() {
                     </div>
                     <span className="decision-scope-note">
                       {item.engine === "opencode"
-                        ? "La aprobación temporal no modifica permisos globales ni se conserva para futuros análisis. Solo cubre los patrones concretos propuestos por OpenCode."
+                        ? "La aprobación temporal no modifica permisos globales ni se conserva para futuros análisis. Solo cubre la operación nativa completa y su directorio verificados; los patrones sugeridos no se autorizan."
                         : "La aprobación temporal no modifica permisos globales ni se conserva para futuros análisis. Solo permite repetir exactamente esta misma operación de Claude."}
                     </span>
                     </>
@@ -1928,7 +1946,7 @@ export default function App() {
                           <span>{execution.run.summary.approvals.approved} aprobadas</span>
                           <span>{execution.run.summary.approvals.rejected} rechazadas</span>
                           <span>{execution.run.summary.approvals.answered} aclaraciones respondidas</span>
-                          <span>{execution.run.summary.approvals.automaticApprovals} autorizaciones temporales aplicadas automáticamente</span>
+                          {execution.run.summary.approvals.auditorApprovals!==undefined?<><span>{execution.run.summary.approvals.auditorApprovals} autoaprobaciones del Auditor</span><span>{execution.run.summary.approvals.reusedApprovals} reutilizaciones de autorizaciones humanas</span></>:<span>{execution.run.summary.approvals.automaticApprovals} aprobaciones automáticas y reutilizaciones (histórico)</span>}
                         </div>
                         {(execution.run.summary.approvals.pending > 0 || execution.run.summary.approvals.orphaned > 0) && (
                           <p>

@@ -97,6 +97,8 @@ export interface ApprovalAuditSummary {
   answered: number;
   orphaned: number;
   automaticApprovals: number;
+  auditorApprovals: number;
+  reusedApprovals: number;
 }
 
 export interface ApprovalAuditDecision {
@@ -146,9 +148,14 @@ export interface ExecutionSummary {
   generatedAt: string;
 }
 
+function isAuditorApprovalEvent(event:ApprovalAuditEvent):boolean{
+  return event.area==="AUDITOR"&&/^Permiso aprobado automáticamente por Auditor\b/i.test(event.message);
+}
+function isReusedApprovalEvent(event:ApprovalAuditEvent):boolean{
+  return /^(?:autorización temporal aplicada automáticamente durante esta ejecución|autorización temporal reutilizada para la misma operación|autorización temporal reutilizada durante esta ejecución por el mismo agente)/i.test(event.message);
+}
 function isAutomaticApprovalEvent(event: ApprovalAuditEvent): boolean {
-  return /permiso aprobado automáticamente por auditor|autorización temporal aplicada automáticamente durante esta ejecución|autorización temporal reutilizada para la misma operación|autorización temporal reutilizada durante esta ejecución por el mismo agente/i
-    .test(event.message);
+  return isAuditorApprovalEvent(event)||isReusedApprovalEvent(event);
 }
 
 function isApprovalAuditEvent(event: ApprovalAuditEvent): boolean {
@@ -172,7 +179,9 @@ export function buildApprovalAuditSummary(
     rejected: decisions.filter((decision) => decision.status === "rejected").length,
     answered: decisions.filter((decision) => decision.status === "answered").length,
     orphaned: decisions.filter((decision) => decision.status === "orphaned").length,
-    automaticApprovals
+    automaticApprovals,
+    auditorApprovals:events.filter(isAuditorApprovalEvent).length,
+    reusedApprovals:events.filter(isReusedApprovalEvent).length
   };
 }
 
@@ -192,7 +201,7 @@ export function formatApprovalAuditContext(
       " | pendientes: " + counts.pending +
       " | respuestas en curso: " + counts.responding +
       " | huérfanas: " + counts.orphaned +
-      " | autorizaciones temporales aplicadas automáticamente: " + counts.automaticApprovals
+      " | autoaprobaciones explícitas del Auditor: " + counts.auditorApprovals + " | reutilizaciones de permisos humanos: "+counts.reusedApprovals
   ];
 
   if (!decisions.length && !approvalEvents.length) {

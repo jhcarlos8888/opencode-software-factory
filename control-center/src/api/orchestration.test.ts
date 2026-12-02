@@ -258,7 +258,7 @@ test("approval audit summarizes human decisions and automatic run-scoped grants"
   const summary = buildApprovalAuditSummary(decisions, events);
   assert.deepEqual(summary, {
     recordedDecisions: 3, recordedApprovalEvents: 2, pending: 0, responding: 0, approved: 1, rejected: 1,
-    answered: 1, orphaned: 0, automaticApprovals: 1
+    answered: 1, orphaned: 0, automaticApprovals: 1, auditorApprovals:0, reusedApprovals:1
   });
   const context = formatApprovalAuditContext(decisions, events);
   assert.match(context, /Solicitudes registradas: 3/);
@@ -372,7 +372,7 @@ test("approval audit explicitly states when the current round has no approval re
   const summary = buildApprovalAuditSummary([], []);
   assert.deepEqual(summary, {
     recordedDecisions: 0, recordedApprovalEvents: 0, pending: 0, responding: 0, approved: 0, rejected: 0,
-    answered: 0, orphaned: 0, automaticApprovals: 0
+    answered: 0, orphaned: 0, automaticApprovals: 0, auditorApprovals:0, reusedApprovals:0
   });
 });
 

@@ -50,6 +50,16 @@ export function buildOpenCodePermissionRules(
     }
   }
 
+  // Direct destructive/process-control operations must not rely on a
+  // permission event being delivered to the polling auditor. These are
+  // native defense-in-depth patterns, not an OS sandbox.
+  for(const executable of ["rm","rmdir","shred","kill","pkill","killall","fuser","sudo","su","doas","shutdown","reboot","poweroff","halt","mkfs","dd","wipefs","truncate"]){
+    for(const resource of [executable,executable+" *","*/"+executable,"*/"+executable+" *"])
+      rules.push({action:"shell",resource,effect:"deny"});
+  }
+  for(const resource of ["systemctl stop *","systemctl restart *","systemctl --user stop *","systemctl --user restart *","git clean *","git reset --hard *","git push --force *","docker system prune *"])
+    rules.push({action:"shell",resource,effect:"deny"});
+
   if (focused) {
     return [{action:"*",resource:"*",effect:"deny"},
       ...["list_files","read_file","search_text"].map(name=>({action:"factory_filesystem_"+name,resource:"*",effect:"allow" as const}))];

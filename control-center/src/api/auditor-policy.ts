@@ -1,3 +1,5 @@
+import { assessProjectTest } from "./auditor-project-tests.js";
+import { isSensitiveFilesystemPath } from "./filesystem-guards.js";
 /**
  * Auditor de permisos de la fábrica.
  *
@@ -30,6 +32,7 @@ export interface AuditorToolRequest {
   capabilityScope?: string;
   automaticTesterVerification?: boolean;
   automaticTesterCatalog?: boolean;
+  automaticTesterInspection?: boolean;
   permissionProfile: "read-only" | "workspace-write" | "approval-required";
 }
 
@@ -279,7 +282,7 @@ export function assessAutomaticTesterGitInspection(command: string, input: Recor
   if (command.length > 1200 || /[\r\n\x00-\x1f]/.test(command)) return null;
   const status = /^git status(?: (?:-sb|-s|--short|--porcelain(?:=v[12])?|--branch|-u(?:all|normal|no)?|--untracked-files(?:=(?:all|normal|no))?))*$/.test(command);
   const diff = /^git diff(?: (--stat|--numstat|--name-only|--name-status|--check|-U[0-9]|--unified=[0-9]))?(?: -- ([A-Za-z0-9_.\/-]+(?: [A-Za-z0-9_.\/-]+){0,15}))?$/.exec(command);
-  if (!status && !diff) return null;
+  if (!status && !diff && !["git rev-parse --short HEAD","git rev-parse HEAD","git rev-parse --show-toplevel"].includes(command)) return null;
   // Patch content requires an explicit list of regular project files.
   if (diff && (!diff[1] || /^(?:-U|--unified=)/.test(diff[1])) && !diff[2]) return null;
   try {
@@ -327,6 +330,29 @@ function assessAutomaticTesterVerification(command: string, input: Record<string
   return { verdict: "auto", category: "test", reason: "Prueba local del Tester automático: comando nativo exacto, raíz canónica y script node --test comprobados. Solo esta operación." };
 }
 
+/** Narrow diagnostics available to automatic Tester without test execution authority. */
+function routineInspection(command:string,input:Record<string,unknown>,root:string):AuditorAssessment|null{
+  if(input.workdir!==root||(input.cwd!==undefined&&input.cwd!==root)||input.env!==undefined||input.environment!==undefined||requestsSandboxBypass(input))return null;
+  try{if(realpathSync(root)!==root||!lstatSync(root).isDirectory())return null;}catch{return null;}
+  if(assessCatalogDiagnostic(command,root,root)||/^printenv (?:DISPLAY|WAYLAND_DISPLAY|XDG_SESSION_TYPE)$/.test(command)||
+    /^node -e "process\.exit\([0-9]\)"$/.test(command)||
+    assessAutomaticTesterGitInspection(command,input,root))
+    return {verdict:"auto",category:"inspection",reason:"Diagnóstico concreto y raíz canónica verificados; solo esta llamada."};
+  return null;
+}
+function scriptModeChange(command:string,input:Record<string,unknown>,root:string):boolean{
+  if(input.workdir!==root||(input.cwd!==undefined&&input.cwd!==root)||input.env!==undefined||input.environment!==undefined||requestsSandboxBypass(input))return false;
+  const m=/^chmod \+x ((?:scripts|tools)\/[A-Za-z0-9_./-]+\.sh(?: (?:scripts|tools)\/[A-Za-z0-9_./-]+\.sh){0,15})$/.exec(command);
+  if(!m)return false;
+  try{
+    return realpathSync(root)===root&&m[1]!.split(" ").every(path=>{
+      if(path.split("/").some(p=>p.startsWith(".")||p.startsWith("-")||!p)||isSensitiveFilesystemPath(path))return false;
+      const p=resolve(root,path),st=lstatSync(p);
+      return st.isFile()&&st.nlink===1&&realpathSync(p)===p&&st.uid===process.getuid?.()&&(st.mode&0o7022)===0;
+    });
+  }catch{return false;}
+}
+
 /**
  * Called for every permission request, using the engine's *actual* tool input.
  * Do not treat provider-suggested wildcard resources/save globs as authorization.
@@ -346,6 +372,15 @@ export function assessAuditorTool(request: AuditorToolRequest): AuditorAssessmen
     return { verdict: "block", category: "high-risk",
       reason: "La solicitud intenta desactivar el sandbox. Repite la operación sin dangerouslyDisableSandbox; el Auditor no autoriza esta excepción." };
   }
+  if(shell!==null&&(request.permissionProfile==="workspace-write"||request.permissionProfile==="approval-required"&&request.automaticTesterInspection)){
+    const verified=routineInspection(shell,input,request.projectPath);
+    if(verified)return verified;
+  }
+  if(shell!==null&&(request.permissionProfile==="workspace-write"||request.permissionProfile==="approval-required"&&request.automaticTesterCatalog)&&
+    assessProjectTest(shell,request.projectPath,input,request.roundInstructions??"",request.capabilityScope??""))
+    return {verdict:"auto",category:"test",reason:"Script concreto del manifiesto autorizado por la ronda o su suite; ejecuta código del proyecto."};
+  if(shell!==null&&request.permissionProfile==="workspace-write"&&scriptModeChange(shell,input,request.projectPath))
+    return {verdict:"auto",category:"workspace",reason:"Permiso de ejecución de scripts físicos propios dentro del proyecto."};
   if(request.permissionProfile==="approval-required"&&request.automaticTesterCatalog&&shell!==null&&
     assessCatalogTest(shell,request.projectPath,input,request.roundInstructions??"",request.capabilityScope??""))
     return {verdict:"auto",category:"test",reason:"Prueba o build exacto autorizado en esta ronda; manifiesto, raíz y llamada nativa comprobados. Ejecuta código del proyecto."};
@@ -405,6 +440,24 @@ export function assessOpenCodePermission(
   if (requestsSandboxBypass(input) || requestsSandboxBypass(metadata) || requestsSandboxBypass(request) || requestsSandboxBypass(nativeInput)) {
     return { verdict: "block", category: "high-risk", reason: "No se autoriza desactivar el sandbox." };
   }
+  if(tool==="shell"){
+    const command=nativeInput?.command;
+    if([command,input.command,metadata.command,request.command,...(Array.isArray(request.resources)?request.resources:[])].some(v=>typeof v==="string"&&isProtectedShellCommand(v)))
+      return {verdict:"block",category:"high-risk",reason:"Operación destructiva o control crítico: no autorizable automáticamente."};
+    const exact=!!nativeInput&&typeof command==="string"&&Array.isArray(request.resources)&&request.resources.length===1&&request.resources[0]===command&&
+      [request,metadata,input,nativeInput].every(r=>r.env===undefined&&r.environment===undefined&&(r.command===undefined||r.command===command)&&
+        (r.workdir===undefined||r.workdir===projectPath)&&(r.cwd===undefined||r.cwd===projectPath));
+    if(exact&&nativeInput&&typeof command==="string"){
+      if(permissionProfile==="workspace-write"||permissionProfile==="approval-required"&&authority?.agentId==="tester"&&authority.automaticTesterInspection===true){
+        const verified=routineInspection(command,nativeInput,projectPath);if(verified)return verified;
+      }
+      if((permissionProfile==="workspace-write"||permissionProfile==="approval-required"&&authority?.agentId==="tester"&&authority.automaticTesterCatalog===true)&&
+        assessProjectTest(command,projectPath,nativeInput,authority?.instructions??"",authority?.capabilityScope??""))
+        return {verdict:"auto",category:"test",reason:"Script concreto del manifiesto autorizado por la ronda o su suite; ejecuta código del proyecto."};
+      if(permissionProfile==="workspace-write"&&scriptModeChange(command,nativeInput,projectPath))
+        return {verdict:"auto",category:"workspace",reason:"Permiso de ejecución de scripts físicos propios dentro del proyecto."};
+    }
+  }
   // Require full native evidence for this new capability even if a legacy
   // caller does not explicitly request native evidence. Never grant from
   // provider-suggested save globs or metadata alone.
@@ -439,7 +492,7 @@ export function assessOpenCodePermission(
     if(valid) return {verdict:"auto",category:"inspection",reason:"Diagnóstico del catálogo: ejecutable instalado, llamada nativa y raíz comprobadas; solo esta operación."};
     return {verdict:"human",category:"unknown",reason:"El diagnóstico requiere perfil compatible, llamada nativa exacta, ejecutable instalado y raíz canónica."};
   }
-  const newTest=(c:unknown):boolean=>typeof c==="string"&&catalogTestCandidate(c)&&
+  const newTest=(c:unknown):boolean=>typeof c==="string"&&c!=="npm test"&&catalogTestCandidate(c)&&
     (permissionProfile!=="workspace-write"||["npm run build","python3 -m unittest discover","./mvnw -o test"].includes(c));
   if(tool==="shell"&&(newTest(nativeInput?.command)||newTest(input.command)||
       Array.isArray(request.resources)&&request.resources.some(newTest))){

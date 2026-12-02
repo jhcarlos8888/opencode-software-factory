@@ -1,3 +1,7 @@
+import { createHash } from "node:crypto";
+import { realpathSync,lstatSync } from "node:fs";
+import { nativeSegmentResources } from "./auditor-capabilities.js";
+import { matchDiagnosticResources } from "./diagnostic-policy.js";
 export interface PermissionPattern {
   action: string;
   /** Exact resource from the permission request; never a provider-supplied glob. */
@@ -86,4 +90,22 @@ export function matchesAgentRunApproval(
   return resources.every((resource) =>
     grants.some((grant) => grant.action === action && grant.resource === resource)
   );
+}
+
+/** Repeat authority is bound to the entire native operation, not individual
+ * segments, proposed save patterns, or a different working directory. */
+export function nativeShellApprovalKey(request:Record<string,unknown>,native:Record<string,unknown>|null,root:string):string|null{
+  if((request.action??request.permission)!=="shell"||!native||typeof native.command!=="string"||
+    native.workdir!==root||(native.cwd!==undefined&&native.cwd!==root))return null;
+  try{if(realpathSync(root)!==root||!lstatSync(root).isDirectory())return null;}catch{return null;}
+  const meta=request.metadata&&typeof request.metadata==="object"?request.metadata as Record<string,unknown>:{};
+  const input=meta.input&&typeof meta.input==="object"?meta.input as Record<string,unknown>:{};
+  const command=native.command;
+  if([request,meta,input,native].some(r=>r.env!==undefined||r.environment!==undefined||
+    (r.dangerouslyDisableSandbox!==undefined&&r.dangerouslyDisableSandbox!==false)||
+    (r.command!==undefined&&r.command!==command)||(r.workdir!==undefined&&r.workdir!==root)||(r.cwd!==undefined&&r.cwd!==root)))return null;
+  const segments=nativeSegmentResources(command);
+  if(!segments||!Array.isArray(request.resources)||!request.resources.every((r):r is string=>typeof r==="string")||
+    !matchDiagnosticResources(request.resources,segments))return null;
+  return createHash("sha256").update(JSON.stringify([root,command,request.resources])).digest("hex");
 }

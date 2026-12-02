@@ -80,7 +80,7 @@ export function AuditorRegistry({projectPath=""}:{projectPath?:string}) {
         </article>;
       })}
       <details><summary>Catálogo reutilizable de capacidades</summary>
-        <p>Diagnósticos exactos: se comprueba el ejecutable instalado y la raíz en cada uso. El Implementador puede usarlos con su perfil de escritura; el Tester necesita una concesión persistente compatible. Los roles de solo lectura no adquieren shell.</p>
+        <p>Diagnósticos exactos: se comprueba el ejecutable instalado y la raíz en cada uso. El Implementador puede usarlos con su perfil de escritura; el Tester automático puede usar diagnósticos exactos; otros permisos persistentes requieren una concesión compatible. Los roles de solo lectura no adquieren shell.</p>
         <table><thead><tr><th>Herramienta</th><th>Comando exacto</th><th>Disponibilidad</th></tr></thead>
           <tbody>{registry.diagnostics?.map(d=><tr key={d.id}><td>{d.tool}</td><td><code>{d.command??"No disponible"}</code></td><td>{d.available?"Verificada":"No instalada o no verificada"}</td></tr>)}</tbody></table>
         <p>Pruebas y construcción: ejecutan código. Las capacidades nuevas requieren una instrucción explícita, por ejemplo «Ejecuta npm run build.», además de las comprobaciones del proyecto. No se convierten en permisos persistentes.</p>

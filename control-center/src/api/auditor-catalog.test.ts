@@ -13,7 +13,7 @@ function fixture(f:(root:string)=>void) {
   try{f(root);}finally{rmSync(root,{recursive:true,force:true});}
 }
 test("installed catalogue advertises exact verified paths only, without executing a probe",()=>fixture(root=>{
-  const entries=diagnosticCatalog();assert.equal(entries.length,12);
+  const entries=diagnosticCatalog();assert.equal(entries.length,14);
   assert.equal(new Set(entries.map(d=>d.id)).size,entries.length);
   assert.ok(entries.some(d=>d.available));
   for(const d of entries){

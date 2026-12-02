@@ -13,6 +13,8 @@ function definitions():Definition[] {
   const claude=resolve(home,".local/bin/claude");
   return [
     {id:"opencode.help",tool:"OpenCode",entry:opencode,args:["--help"],location:"opencode"},
+    {id:"opencode.run-help",tool:"OpenCode",entry:opencode,args:["run","--help"],location:"opencode"},
+    {id:"opencode.models",tool:"OpenCode",entry:opencode,args:["models"],location:"opencode"},
     {id:"opencode.version",tool:"OpenCode",entry:opencode,args:["--version"],location:"opencode"},
     {id:"claude.help",tool:"Claude Code",entry:claude,args:["--help"],location:"claude"},
     {id:"claude.version",tool:"Claude Code",entry:claude,args:["--version"],location:"claude"},

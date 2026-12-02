@@ -611,9 +611,13 @@ test("exact installed OpenCode help requires native evidence and canonical scope
       assert.notEqual(decide(req,n),"auto");
     for(const r of [{...req,resources:[cli+" *"]},{...req,resources:[command,"pwd"]},{...req,metadata:{input:{command:cli+" run"}}},{...req,metadata:{workdir:base}},{...req,env:{LD_PRELOAD:"bad"}}])
       assert.notEqual(decide(r),"auto");
-    for(const c of [cli+" run --help",cli+" --help; pwd",cli+" --help | head",cli+" --help > output.txt",cli+" --help --auto","opencode --help","env "+command,cli+" --help && "+cli+" --version"]){
+    for(const c of [cli+" run --help --extra",cli+" --help; pwd",cli+" --help | head",cli+" --help > output.txt",cli+" --help --auto","opencode --help","env "+command,cli+" --help && "+cli+" --version"]){
       assert.notEqual(decide({...req,resources:[c]},{command:c,workdir:root}),"auto",c);
       assert.notEqual(claude({command:c,cwd:root}),"auto",c);
+    }
+    for(const c of [cli+" run --help",cli+" models"]){
+      assert.equal(decide({...req,resources:[c]},{command:c,workdir:root}),"auto",c);
+      assert.equal(claude({command:c,cwd:root}),"auto",c);
     }
     chmodSync(cli,0o722);assert.notEqual(decide(),"auto");
     rmSync(cli);symlinkSync("/bin/sh",cli);assert.notEqual(decide(),"auto");

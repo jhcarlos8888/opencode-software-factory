@@ -1,5 +1,5 @@
 import { diagnosticCatalog } from "./auditor-diagnostic-catalog.js";
-import { testCatalog, roundTestAuthority } from "./auditor-test-recipes.js";
+import { testCatalog } from "./auditor-test-recipes.js";
 import { validateFocusedOpenCodeEvidence, focusedClaudeTool, focusedNativeReadLines, rememberFocusedNativeRead, selectFocusedNativeSourceChecks, requireFocusedReadEvidence, type FocusedNativeReadMap, type FocusedNativeSourceCheck } from "./security-audit-focused-native.js";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -12,7 +12,7 @@ import { query as claudeQuery } from "@anthropic-ai/claude-agent-sdk";
 import { readClaudeLocalConfig } from "./models.js";
 import { persistentInspectionKey, observeInspection, activeInspection, recordInspectionUse } from "./auditor-registry.js";
 import { humanWaitTimeoutMs, humanWaitAction } from "./human-wait-deadline.js";
-import { addAgentRunApprovals, matchesAgentRunApproval, buildRunApprovalPatterns } from "./permission-approvals.js";
+import { addAgentRunApprovals, matchesAgentRunApproval, buildRunApprovalPatterns, nativeShellApprovalKey } from "./permission-approvals.js";
 import {
   createExecutionAdmissionGate, grantAgentRunApprovalKey, hasAgentRunApprovalKey
 } from "./execution-guards.js";
@@ -34,7 +34,8 @@ import { validateOpenCodeTurnResult } from "./opencode-turn-result.js";
 import { retryOpenCodeRead } from "./opencode-request-retry.js";
 import { buildOpenCodeChildPath, appendInstalledBunPath } from "./opencode-environment.js";
 import { workInstructionLimitError } from "./work-instruction-limit.js";
-import { validateCapabilityScopeInput } from "./auditor-capabilities.js";
+import { ensureNativeGrantBoundary, listNativeSavedPermissions, nativeResetRequested } from "./opencode-native-grants.js";
+import { nativeSegmentResources, validateCapabilityScopeInput } from "./auditor-capabilities.js";
 import { assessAuditorTool, assessOpenCodePermission, hasExplicitTesterExecutionRequest, isProtectedShellCommand, requestsSandboxBypass } from "./auditor-policy.js";
 import { findNativeGitToolInput } from "./git-workflow-policy.js";
 import { inspectAuditorShellReceipts, appendAuditorOperationalFindings } from "./auditor-operations.js";
@@ -86,6 +87,9 @@ type OpenCodeRuntime = {
   closing: boolean;
   sourceOnly: boolean;
   sessionRoot: string | null;
+  nativeProjects?: Map<string,string>;
+  nativeGrantCheckedAt?: Map<string,number>;
+  nativeBoundaryQueue?: Promise<unknown>;
 };
 type PendingResolver = (answer: DecisionAnswer) => void;
 type RuntimeState = {
@@ -104,6 +108,7 @@ type RuntimeState = {
   pendingCount: number;
   /** Temporary OpenCode grants are isolated to the agent run that received approval. */
   openCodeRunApprovals: Map<string, Array<{ action: string; resource: string }>>;
+  openCodeShellApprovalKeys?: Map<string,Set<string>>;
   seenOpenCodePermissionRequests: Set<string>;
   /** Temporary Claude allow-run grants are isolated to the agent run that received approval. */
   claudeRunApprovalKeys: Map<string, Set<string>>;
@@ -491,8 +496,8 @@ function parseOpenCodeData<T>(payload: unknown): T[] {
   }
   return [];
 }
-function parseTextParts(messages: unknown): Array<{ key: string; text: string; tool: boolean }> {
-  const result: Array<{ key: string; text: string; tool: boolean }> = [];
+function parseTextParts(messages: unknown): Array<{ key: string; text: string; tool: boolean; protectedReceipt?:boolean }> {
+  const result: Array<{ key: string; text: string; tool: boolean; protectedReceipt?:boolean }> = [];
   for (const message of parseOpenCodeData<Record<string, unknown>>(messages)) {
     // OpenCode V1 returned { info: { role, id }, parts }; V2 returns
     // projected messages with { type, id, content }. Support both contracts.
@@ -516,7 +521,9 @@ function parseTextParts(messages: unknown): Array<{ key: string; text: string; t
         const status = String(state.status ?? "en ejecución");
         const input = state.input && typeof state.input === "object" ? JSON.stringify(safeJson(state.input)).slice(0, 700) : "";
         const resultAudit = summarizeOpenCodeToolResult(toolName, state, part.time);
-        result.push({ key: `${messageId}:tool:${String(part.id ?? index)}:${status}`, text: `TOOL ${toolName} · ${status}${input ? " · " + input : ""}${resultAudit}`, tool: true });
+        const native=state.input&&typeof state.input==="object"?state.input as Record<string,unknown>:{};
+        const protectedReceipt=toolName==="shell"&&status==="completed"&&typeof native.command==="string"&&isProtectedShellCommand(native.command)&&/"exitCode":-?\d+/.test(resultAudit);
+        result.push({ key: `${messageId}:tool:${String(part.id ?? index)}:${status}`, text: `TOOL ${toolName} · ${status}${input ? " · " + input : ""}${resultAudit}`, tool: true,protectedReceipt });
       }
     }
   }
@@ -533,12 +540,14 @@ function automaticTesterVerification(state: RuntimeState, agent: AgentInput): bo
   return hasExplicitTesterExecutionRequest(run.instructions);
 }
 
+function automaticTesterInspection(state: RuntimeState,agent:AgentInput):boolean{
+  return !state.securityAuditRunId&&!state.focusedPaths&&agent.agentId==="tester"&&agent.permissionMode==="automatic"&&agent.permissionProfile==="approval-required"&&agent.enabled;
+}
 function automaticTesterCatalog(state: RuntimeState, agent: AgentInput): boolean {
-  if (state.securityAuditRunId || state.focusedPaths || agent.agentId!=="tester" ||
-    agent.permissionMode!=="automatic" || agent.permissionProfile!=="approval-required" || !agent.enabled) return false;
+  if(!automaticTesterInspection(state,agent))return false;
   const run=getExecutionSnapshot(state.runId)?.run, plan=run?.configurationSnapshot?.taskPlan;
-  return !!run&&!!plan&&(plan.kind==="testing"||plan.changesExpected)&&
-    roundTestAuthority(run.instructions,run.configurationSnapshot?.auditorScope??"");
+  // This flag only enables the per-command authority check, not execution.
+  return !!run&&!!plan&&(plan.kind==="testing"||plan.changesExpected);
 }
 
 /** Deterministic timer, no model or monitoring agent. The ordinary round is
@@ -600,7 +609,7 @@ function createOpenCodeDecision(
   const patternText = proposedPatterns.length ? ` Patrones propuestos (elementos separados): ${JSON.stringify(proposedPatterns)}.` : "";
   const assessment = kind === "permission"
     ? assessOpenCodePermission(request, snapshot?.run.projectPath ?? "", agent.permissionProfile,
-        { instructions: snapshot?.run.instructions ?? "", agentId: agent.agentId, requireNativeShellEvidence: true, automaticTesterVerification: automaticTesterVerification(state, agent), automaticTesterCatalog: automaticTesterCatalog(state, agent), capabilityScope: snapshot?.run.configurationSnapshot?.auditorScope ?? "" }, nativeInput)
+        { instructions: snapshot?.run.instructions ?? "", agentId: agent.agentId, requireNativeShellEvidence: true, automaticTesterVerification: automaticTesterVerification(state, agent), automaticTesterCatalog: automaticTesterCatalog(state, agent), automaticTesterInspection: automaticTesterInspection(state,agent), capabilityScope: snapshot?.run.configurationSnapshot?.auditorScope ?? "" }, nativeInput)
     : null;
   const securityPrefix = assessment?.verdict === "block"
     ? "RIESGO ALTO · Revisión humana obligatoria. " : "";
@@ -622,7 +631,7 @@ function createOpenCodeDecision(
     kind,
     title: kind === "permission" ? `${assessment?.verdict === "block" ? "RIESGO ALTO · " : ""}Autorizar acción: ${action}` : "OpenCode necesita una respuesta",
     description,
-    details: safeJson({ ...request, ...(assessment ? { auditor: assessment } : {}) })
+    details: safeJson({ ...request, nativeShellApprovalKey:kind==="permission"&&assessment?.verdict!=="block"?nativeShellApprovalKey(request,nativeInput,snapshot?.run.projectPath??""):null, ...(assessment ? { auditor: assessment } : {}) })
   });
   if (kind === "permission") state.seenOpenCodePermissionRequests.add(requestKey);
   addLog(state.runId, agent.agentId.toUpperCase(), "warning", `Solicitud pendiente: ${description}`, agent.id);
@@ -646,10 +655,25 @@ async function pollOpenCodeAgent(
     openCodeRequest<unknown>(runtime, "GET", `/api/session/${encodeURIComponent(sessionId)}/form`).catch(() => null)
   ]);
   if(state.cancelled) return "";
+  const nativeProject=runtime.nativeProjects?.get(sessionId);
+  if(!nativeProject||Date.now()-(runtime.nativeGrantCheckedAt?.get(nativeProject)??0)>=5000){
+    try{
+      if(!nativeProject||(await listNativeSavedPermissions((method,path)=>openCodeRequest<unknown>(runtime,method,path,undefined,5000),nativeProject)).length)
+        throw new Error("Permisos nativos heredados o no verificables.");
+      (runtime.nativeGrantCheckedAt??=new Map()).set(nativeProject,Date.now());
+    }catch{
+      await cancelExecution(state.runId,"Incidente de seguridad: cambió o no pudo verificarse la frontera de permisos nativos de OpenCode.");
+      return "";
+    }
+  }
   for (const item of parseTextParts(messages)) {
     if (seenParts.has(item.key)) continue;
     seenParts.add(item.key);
     addLog(state.runId, agent.agentId.toUpperCase(), item.tool ? "info" : "success", item.text, agent.id);
+    if(item.protectedReceipt){
+      await cancelExecution(state.runId,"Incidente de seguridad: el motor produjo un recibo de ejecución de una operación shell protegida. Se detuvo la ronda; revisar el recibo y los servicios antes de continuar.");
+      return "";
+    }
   }
   for (const request of parseOpenCodeData<OpenCodePermission>(permissions)) {
     if(state.cancelled) return "";
@@ -693,8 +717,14 @@ async function pollOpenCodeAgent(
     if(state.cancelled) return "";
     const auditorDecision = assessOpenCodePermission(
       request, currentRun?.projectPath ?? "", agent.permissionProfile,
-      { instructions: currentRun?.instructions ?? "", agentId: agent.agentId, requireNativeShellEvidence: true, automaticTesterVerification: automaticTesterVerification(state, agent), automaticTesterCatalog: automaticTesterCatalog(state, agent), capabilityScope: currentRun?.configurationSnapshot?.auditorScope ?? "" }, nativeInput
+      { instructions: currentRun?.instructions ?? "", agentId: agent.agentId, requireNativeShellEvidence: true, automaticTesterVerification: automaticTesterVerification(state, agent), automaticTesterCatalog: automaticTesterCatalog(state, agent), automaticTesterInspection: automaticTesterInspection(state,agent), capabilityScope: currentRun?.configurationSnapshot?.auditorScope ?? "" }, nativeInput
     );
+    if(auditorDecision.verdict==="block" && String(request.action??request.permission)==="shell"){
+      await replyOpenCodePermission(runtime,sessionId,requestId,"reject","El Auditor bloqueó una operación destructiva, de control crítico o de evasión de límites. No la repitas por otra vía.");
+      state.seenOpenCodePermissionRequests.add(requestKey);
+      addLog(state.runId,"AUDITOR","warning","Operación shell denegada automáticamente por Auditor (alto riesgo): "+agent.agentId+". "+auditorDecision.reason,agent.id);
+      continue;
+    }
     const remembered=observeRememberedInspection(state,agent,currentRun?.projectPath??"",auditorDecision,nativeInput,request);
     const persisted=auditorDecision.verdict!=="auto" && remembered!==null && activeInspection(remembered);
     if (auditorDecision.verdict === "auto" || persisted) {
@@ -712,7 +742,9 @@ async function pollOpenCodeAgent(
       }
     }
     if (auditorDecision.verdict !== "block" &&
-        matchesAgentRunApproval(state.openCodeRunApprovals, agent.id, request)) {
+        (String(request.action??request.permission)==="shell"
+          ? (()=>{const key=nativeShellApprovalKey(request,nativeInput,currentRun?.projectPath??"");return !!key&&state.openCodeShellApprovalKeys?.get(agent.id)?.has(key)===true;})()
+          : matchesAgentRunApproval(state.openCodeRunApprovals, agent.id, request))) {
       try {
         await replyOpenCodePermission(runtime, sessionId, requestId, "once");
         state.seenOpenCodePermissionRequests.add(requestKey);
@@ -808,6 +840,23 @@ async function runOpenCodeAgent(
   if (!sessionId) throw new Error("OpenCode creó una sesión sin devolver su identificador.");
   try {
     await waitForFactoryFilesystemMcp(runtime, projectPath, state.runId);
+    const projectID=typeof sessionData.projectID==="string"?sessionData.projectID:"";
+    const nativeRequest=(method:"GET"|"DELETE",path:string)=>openCodeRequest<unknown>(runtime,method,path,undefined,5000);
+    const check=async()=>{
+      if(state.cancelled)throw new Error("Ejecución cancelada antes de verificar permisos nativos.");
+      const scope=getExecutionSnapshot(state.runId)?.run.configurationSnapshot?.auditorScope??"";
+      const reset=!state.securityAuditRunId&&!state.focusedPaths&&!runtime.sessions.size&&nativeResetRequested(scope);
+      const result=await ensureNativeGrantBoundary(nativeRequest,projectID,projectPath,{
+        reset,backupDir:join(process.env.FACTORY_STATE_DIR??join(homedir(),".local","state","opencode-software-factory"),"control-center","native-permission-backups")
+      });
+      if(result.revoked)addLog(state.runId,"AUDITOR","success",`Revocados ${result.revoked} permisos nativos heredados del proyecto con respaldo privado: ${result.backup}`);
+      (runtime.nativeProjects??=new Map()).set(sessionId,projectID);
+      (runtime.nativeGrantCheckedAt??=new Map()).set(projectID,Date.now());
+    };
+    // Parallel agent startup must not race a scoped revocation.
+    const pending=(runtime.nativeBoundaryQueue??Promise.resolve()).then(check);
+    runtime.nativeBoundaryQueue=pending;
+    await pending;
   } catch (error) {
     await openCodeRequest<unknown>(
       runtime, "DELETE", "/api/session/" + encodeURIComponent(sessionId)
@@ -1353,15 +1402,8 @@ async function runClaudeAgent(
             if (toolName === "Bash" && typeof toolInput.command === "string" &&
                 isProtectedShellCommand(toolInput.command)) {
               addLog(state.runId, "AUDITOR", "warning",
-                `Comando de proceso/servicio protegido requiere revisión humana: ${agent.agentId}. No aprobar sin verificar propiedad del PID.`, agent.id);
-              return {
-                continue: true,
-                hookSpecificOutput: {
-                  hookEventName: "PreToolUse" as const,
-                  permissionDecision: "ask" as const,
-                  permissionDecisionReason: "AUDITOR: posible terminación de procesos o servicios persistentes. Se requiere autorización humana explícita."
-                }
-              };
+                `Comando de proceso/servicio protegido denegado: ${agent.agentId}.`, agent.id);
+              return deny("Operación destructiva o de control crítico bloqueada. Usa una capacidad gestionada de proceso propio, no shell directo.");
             }
             if (readTools.has(toolName)) {
               const allowed = await claudeToolPathIsAllowed(projectPath, toolName, toolInput);
@@ -1414,7 +1456,7 @@ async function runClaudeAgent(
             : { ...input, workdir: undefined, cwd: undefined };
         const auditorDecision = !isQuestion ? assessAuditorTool({
           engine: "claude", toolName, input: auditInput, projectPath, permissionProfile: agent.permissionProfile,
-          automaticTesterVerification: automaticTesterVerification(state, agent), automaticTesterCatalog: automaticTesterCatalog(state, agent),
+          automaticTesterVerification: automaticTesterVerification(state, agent), automaticTesterCatalog: automaticTesterCatalog(state, agent), automaticTesterInspection: automaticTesterInspection(state,agent),
           roundInstructions: getExecutionSnapshot(state.runId)?.run.instructions ?? "",
           capabilityScope: getExecutionSnapshot(state.runId)?.run.configurationSnapshot?.auditorScope ?? ""
         }) : null;
@@ -1430,7 +1472,9 @@ async function runClaudeAgent(
           addLog(state.runId, "AUDITOR", "warning",
             `Alerta de alto riesgo: ${agent.agentId} · ${toolName}. ${auditorDecision.reason}`, agent.id);
         }
-        const approvalKey = claudeToolApprovalKey(toolName, input);
+        const approvalKey = toolName==="Bash"
+          ? nativeShellApprovalKey({action:"shell",resources:typeof auditInput.command==="string"?nativeSegmentResources(auditInput.command):null},auditInput,projectPath)??""
+          : claudeToolApprovalKey(toolName,input);
         if (!isQuestion && auditorDecision?.verdict !== "block" &&
             hasAgentRunApprovalKey(state.claudeRunApprovalKeys, agent.id, approvalKey)) {
           addLog(state.runId, agent.agentId.toUpperCase(), "success",
@@ -2088,6 +2132,7 @@ async function executeRun(
     for (const resolver of state.resolvers.values()) resolver({ action: "deny" });
     state.resolvers.clear();
     state.openCodeRunApprovals.clear();
+    state.openCodeShellApprovalKeys?.clear();
     state.seenOpenCodePermissionRequests.clear();
     state.claudeRunApprovalKeys.clear();
     runtimeByRun.delete(state.runId);
@@ -2505,6 +2550,10 @@ export async function respondExecutionDecision(
       auditDetails?.verdict === "block") {
     throw new Error("El Auditor no permite recordar autorizaciones de alto riesgo: requiere aprobación humana puntual cada vez.");
   }
+  const isOpenCodeShell=decision.engine==="opencode"&&(details.action??details.permission)==="shell";
+  const shellKey=typeof details.nativeShellApprovalKey==="string"?details.nativeShellApprovalKey:null;
+  if(isOpenCodeShell&&response.action==="allow-run"&&(!shellKey||!/^[a-f0-9]{64}$/.test(shellKey)))
+    throw new Error("No existe evidencia nativa exacta para recordar esta operación shell. Aprueba una sola vez.");
   const addedRules = decision.engine === "opencode" && decision.kind === "permission" && response.action === "allow-run"
     ? buildRunApprovalPatterns(details)
     : [];
@@ -2567,7 +2616,10 @@ export async function respondExecutionDecision(
         if (!resolved) throw new Error("OpenCode consumió la solicitud, pero no se pudo persistir su decisión; se marcará para revisión.");
         claimHeld = false;
         if (response.action === "allow-run") {
-          addAgentRunApprovals(state.openCodeRunApprovals, decision.agentRunId, addedRules);
+          if(isOpenCodeShell&&shellKey){
+            const map=state.openCodeShellApprovalKeys??=new Map();
+            const keys=map.get(decision.agentRunId)??new Set<string>();keys.add(shellKey);map.set(decision.agentRunId,keys);
+          }else addAgentRunApprovals(state.openCodeRunApprovals, decision.agentRunId, addedRules);
         }
 
         if (response.action === "deny") {

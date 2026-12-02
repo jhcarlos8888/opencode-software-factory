@@ -1,3 +1,4 @@
+import { discoverProjectTests } from "./auditor-project-tests.js";
 import { diagnosticCatalog } from "./auditor-diagnostic-catalog.js";
 import { testCatalog } from "./auditor-test-catalog.js";
 import Fastify from "fastify";
@@ -136,6 +137,11 @@ registerSecurityAuditRoutes(app, {
 
 // Only the local control plane administers grants; agents receive no MCP
 // capability for this API. No arbitrary command, SQL or path is accepted.
+app.get<{Querystring:{projectPath?:string}}>("/api/auditor/project-tests",async(request,reply)=>{
+  const path=request.query.projectPath;
+  if(typeof path!=="string"||path.length>4096)return reply.code(400).send({error:"Ruta de proyecto inválida."});
+  return {tests:discoverProjectTests(path)};
+});
 app.get("/api/auditor/registry", async () => {
   const db=getFactoryDatabase();
   return { grants:listInspectionGrants(db), inventory:historicalPermissionInventory(db),

@@ -8,7 +8,7 @@ export const recipes = [
   {command:"./gradlew test --offline",family:"Gradle"}
 ] as const;
 export function testCatalog(){return recipes.map(({command,family})=>({command,family}));}
-export function catalogTestCandidate(command:string):boolean{return recipes.some(r=>r.command===command);}
+export function catalogTestCandidate(command:string):boolean{return recipes.some(r=>r.command===command)||/^(?:npm test|npm run (?:test(?::[a-z0-9][a-z0-9_-]{0,39})?|doctor|vision:model))$/.test(command);}
 function normalize(text:string){return text.normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase();}
 export function explicitlyRequestsCatalogTest(instructions:string,command?:string):boolean {
   const text=normalize(instructions);
