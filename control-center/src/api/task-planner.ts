@@ -1,3 +1,4 @@
+import { explicitlyRequestsCatalogTest } from "./auditor-test-recipes.js";
 import { detectSecurityAuditIntent, SECURITY_AMBIGUOUS_SIGNAL_IDS } from "./security-audit-intent.js";
 
 /** Vocabulario security que convierte un guidance general en metadata security. */
@@ -87,7 +88,7 @@ export function planTask(
     || /^\s*¿/.test(instructions);
   const asksForChange = (explicitChangeVerb || naturalChangeVerb || followUpChangeRequest || asksForOperations || (requiredOutputBehavior && !asksOnlyToAssess))
     && (!asksHowRatherThanDo || explicitFollowThrough);
-  const asksForTests = /prueba|pruebas|test|testing|validar|valida|verifica|verificacion|cobertura/.test(text);
+  const asksForTests = explicitlyRequestsCatalogTest(instructions) || /prueba|pruebas|test|testing|validar|valida|verifica|verificacion|cobertura/.test(text);
   const asksForDiagnosis = /error|falla|fallo|bug|problema|no funciona|investiga|diagnostica|causa|por que/.test(text);
   const asksForExplanation = /explica|explicame|de que trata|que hace|describe|resumen|resume|en un parrafo|overview/.test(text);
   const asksForReverse = /ingenieria inversa|descompil|desensambl|binario|\.dll|\.exe|\.so|\.class|\bjar\b/.test(text);

@@ -5,6 +5,7 @@ import { catalogProviderOptions, modelsForOpenCodeProvider, preferredOpenCodePro
 import { AuditorRegistry } from "./AuditorRegistry";
 import { SecurityOperations } from "./SecurityOperations";
 import { projectEngineActivity } from "./engine-activity";
+import { testCatalog } from "../api/auditor-test-recipes";
 import { MAX_WORK_INSTRUCTION_CHARS } from "../api/work-instruction-limit";
 
 type EngineId = "opencode" | "claude";
@@ -906,7 +907,22 @@ export default function App() {
       <textarea aria-label="Alcance adicional del Auditor" value={auditorScopeText}
         onChange={event => setAuditorScopeText(event.target.value)} rows={4} maxLength={8000}
         disabled={activeExecution || executionStarting || continuationBusy}
-        placeholder={"AUDITOR_READ_ROOT: /ruta/otro-proyecto\nAUDITOR_TEST_ROOT: /ruta/otro-proyecto/control-center\nAUDITOR_CONFIG_FILE: /ruta/config.json\nAUDITOR_METADATA_PATH: /ruta/archivo\nAUDITOR_MARKERS: marcador1,marcador2"} />
+        placeholder={"AUDITOR_READ_ROOT: /ruta/otro-proyecto\nAUDITOR_TEST_ROOT: /ruta/otro-proyecto/control-center\nAUDITOR_CONFIG_FILE: /ruta/config.json\nAUDITOR_METADATA_PATH: /ruta/archivo\nAUDITOR_MARKERS: marcador1,marcador2\nAUDITOR_TEST_COMMAND: npm run build"} />
+      <details><summary>Autorizar pruebas concretas en el proyecto seleccionado</summary>
+        <p>Estas operaciones ejecutan código del proyecto. Selecciónalas únicamente si forman parte del trabajo solicitado; no se recuerdan para otras rondas.</p>
+        {testCatalog().map(t=>{
+          const line="AUDITOR_TEST_COMMAND: "+t.command;
+          const selected=auditorScopeText.split(/\r?\n/).some(v=>v.trim()===line);
+          return <label key={t.command} style={{display:"block",margin:"0.3rem 0"}}>
+            <input type="checkbox" checked={selected} disabled={activeExecution||executionStarting||continuationBusy}
+              onChange={event=>{const checked=event.currentTarget.checked;setAuditorScopeText(previous=>{
+                const lines=previous.split(/\r?\n/).filter(v=>v.trim()&&v.trim()!==line);
+                if(checked)lines.push(line);
+                return lines.join("\n");
+              });}}/> <code>{t.command}</code> · {t.family}
+          </label>;
+        })}
+      </details>
       <small>Una declaración por línea. Solo rutas canónicas y configuraciones concretas. El servidor valida el alcance antes de iniciar; los agentes no pueden ampliarlo.</small>
     </details>
   );
@@ -935,7 +951,6 @@ export default function App() {
                 <span><strong>AUTOREPARACIÓN DESACTIVADA</strong></span>
               </div>
             </div>
-            <AuditorRegistry />
             {(!execution || execution.decisions.length === 0) && (
               <div className="decision-empty">
                 <strong>No hay solicitudes pendientes.</strong>
@@ -1083,6 +1098,7 @@ export default function App() {
           <a className="nav-item" href="#project"><span>⌘</span> Proyectos</a>
           <a className="nav-item" href="#team"><span>◇</span> Equipo de agentes</a>
           <a className="nav-item" href="#skills"><span>▤</span> Skills</a>
+          <a className="nav-item" href="#auditor-registry"><span>◈</span> Auditor · capacidades</a>
           <a className="nav-item" href="#decisions"><span>⚑</span> Centro de decisiones</a>
           <a className="nav-item" href="#activity"><span>▣</span> Consola de actividad</a>
           <a className="nav-item" href="#roadmap"><span>⌁</span> Orquestación</a>
@@ -1402,6 +1418,15 @@ export default function App() {
                 </div>
               </div>
             )}
+          </section>
+
+          <section className="section-block" id="auditor-registry">
+            <div className="section-title-row"><div>
+              <div className="eyebrow">AUDITOR / CAPACIDADES REUTILIZABLES</div>
+              <h2>Autorizaciones del Auditor</h2>
+              <p>Prepara y administra permisos de diagnóstico para el proyecto seleccionado, incluso antes de iniciar una ronda.</p>
+            </div></div>
+            <AuditorRegistry projectPath={projectPath} />
           </section>
 
           <section className="section-block" id="team">

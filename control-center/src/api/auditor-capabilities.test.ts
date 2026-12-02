@@ -160,3 +160,12 @@ test("Trusted round declarations do not inherit scope from task prose",()=>fixtu
   linkSync(join(other,"README.md"),join(root,"linked.md"));
   assert.equal(assessCapabilityCommand("head -1 linked.md",root,root),null);
 }));
+
+test("independent scope accepts closed test recipe declarations, never arbitrary shell",()=>fixture(root=>{
+  const declaration="AUDITOR_TEST_COMMAND: npm run build";
+  assert.deepEqual(validateCapabilityScopeInput(root,declaration+"\n"+declaration).scope.testCommands,["npm run build"]);
+  assert.equal(validateCapabilityScopeInput(root,declaration).declarations,declaration);
+  assert.deepEqual(validateCapabilityScopeInput(root,"").scope.testCommands,[]);
+  for(const bad of ["npm *","npm run deploy","npm run build; pwd","python3 -c 'print(1)'","./mvnw -o test --extra"])
+    assert.throws(()=>validateCapabilityScopeInput(root,"AUDITOR_TEST_COMMAND: "+bad));
+}));

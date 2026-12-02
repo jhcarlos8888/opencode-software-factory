@@ -8,9 +8,10 @@ import { lstatSync, realpathSync, readFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, relative, resolve } from "node:path";
 import { isSensitiveFilesystemPath } from "./filesystem-guards.js";
+import { catalogTestCandidate, declaredTestCommands } from "./auditor-test-recipes.js";
 import { assessIndependentDiagnostic } from "./diagnostic-policy.js";
 
-export type CapabilityScope = { roots: string[]; metadata: string[]; configs: string[]; markers: string[]; testRoots: string[]; };
+export type CapabilityScope = { roots: string[]; metadata: string[]; configs: string[]; markers: string[]; testRoots: string[]; testCommands: string[]; };
 type Chunk = { text: string; after: string };
 type Word = { raw: string; value: string };
 const aliases = new Set(["A","B","D","F","F1","F2","G","P","BASE","ROOT","PROJECT","FACTORY"]);
@@ -42,7 +43,7 @@ function canonical(path:string, allowMissing=false):boolean {
 /** Each declaration occupies its own line. No model-supplied path can grant
  * authority. No home-wide, root-wide or Documents-wide read roots. */
 export function buildCapabilityScope(root:string,instructions=""):CapabilityScope {
-  const scope:CapabilityScope={roots:[],metadata:[],configs:[],markers:[],testRoots:[]};
+  const scope:CapabilityScope={roots:[],metadata:[],configs:[],markers:[],testRoots:[],testCommands:declaredTestCommands(instructions)};
   const home=homedir();
   const forbidden=new Set(["/",home,dirname(home),resolve(home,"Documents"),"/etc","/usr","/var","/tmp","/proc","/sys","/dev","/run"]);
   if(!forbidden.has(root)&&!isSensitiveFilesystemPath(root)&&canonical(root)&&lstatSync(root).isDirectory()){
@@ -446,8 +447,15 @@ export function validateCapabilityScopeInput(root:string,raw:unknown):{declarati
   if(lines.length>40)throw new Error("El alcance adicional admite hasta 40 declaraciones por ronda.");
   const clean:string[]=[];
   for(const line of lines){
+    if(line.startsWith("AUDITOR_TEST_COMMAND:")){
+      const command=line.slice("AUDITOR_TEST_COMMAND:".length).trim();
+      if(!catalogTestCandidate(command)||!buildCapabilityScope(root).testRoots.includes(root))
+        throw new Error("Comando de prueba no admitido en el catálogo o raíz no autorizada.");
+      clean.push("AUDITOR_TEST_COMMAND: "+command);
+      continue;
+    }
     const match=/^AUDITOR_(READ_ROOT|METADATA_PATH|CONFIG_FILE|TEST_ROOT|MARKERS):\s*(.+)$/.exec(line);
-    if(!match)throw new Error("Declaración de alcance no reconocida: usa AUDITOR_READ_ROOT, AUDITOR_METADATA_PATH, AUDITOR_CONFIG_FILE, AUDITOR_TEST_ROOT o AUDITOR_MARKERS.");
+    if(!match)throw new Error("Declaración de alcance no reconocida: usa AUDITOR_READ_ROOT, AUDITOR_METADATA_PATH, AUDITOR_CONFIG_FILE, AUDITOR_TEST_ROOT, AUDITOR_TEST_COMMAND o AUDITOR_MARKERS.");
     const value=match[2]!.replace(/^~\//,homedir()+"/").replace(/\/$/,"");
     const normalized="AUDITOR_"+match[1]+": "+value;
     const result=buildCapabilityScope(root,normalized);

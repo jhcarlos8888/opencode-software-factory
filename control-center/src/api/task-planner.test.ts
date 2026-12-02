@@ -246,3 +246,12 @@ test("mentioning the Implementador in test-only instructions does not select a w
   assert.deepEqual(plan.recommendedAgents, ["tester", "build"]);
   assert.equal(planTask("Implementador: implementa el arreglo y ejecuta las pruebas.").kind, "implementation");
 });
+
+test("exact build and typecheck catalogue requests select verification rather than a write-capable team",()=>{
+  for(const command of ["npm run typecheck","npm run build","python3 -m unittest discover","./mvnw -o test"]){
+    const plan=planTask("Ejecuta "+command+".");
+    assert.equal(plan.kind,"testing",command);
+    assert.equal(plan.changesExpected,false);
+    assert.ok(plan.recommendedAgents.includes("tester"));
+  }
+});

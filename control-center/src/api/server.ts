@@ -1,6 +1,8 @@
+import { diagnosticCatalog } from "./auditor-diagnostic-catalog.js";
+import { testCatalog } from "./auditor-test-catalog.js";
 import Fastify from "fastify";
 import { DatabaseSync } from "node:sqlite";
-import { listInspectionGrants, historicalPermissionInventory, changeInspectionGrant } from "./auditor-registry.js";
+import { listInspectionGrants, historicalPermissionInventory, changeInspectionGrant, prepareDiagnosticProposals, collectHistoricalInspectionProposals } from "./auditor-registry.js";
 import { humanWaitTimeoutMs } from "./human-wait-deadline.js";
 import cors from "@fastify/cors";
 import fastifyStatic from "@fastify/static";
@@ -137,7 +139,24 @@ registerSecurityAuditRoutes(app, {
 app.get("/api/auditor/registry", async () => {
   const db=getFactoryDatabase();
   return { grants:listInspectionGrants(db), inventory:historicalPermissionInventory(db),
-    humanWaitTimeoutMs:humanWaitTimeoutMs() };
+    humanWaitTimeoutMs:humanWaitTimeoutMs(), diagnostics:diagnosticCatalog(), testCapabilities:testCatalog() };
+});
+app.post<{Body:{projectPath?:unknown;confirmed?:unknown}}>("/api/auditor/registry/prepare",async(request,reply)=>{
+  const origin=request.headers.origin;
+  const validOrigin=origin==="http://127.0.0.1:"+port||origin==="http://localhost:"+port||
+    origin==="http://127.0.0.1:5173"||origin==="http://localhost:5173";
+  if(!validOrigin||request.headers["sec-fetch-site"]!=="same-origin")return reply.code(403).send({error:"Prepara propuestas desde el formulario local."});
+  const projectPath=request.body?.projectPath;
+  if(request.body?.confirmed!==true||typeof projectPath!=="string"||projectPath.length>4096)
+    return reply.code(400).send({error:"Confirma el proyecto seleccionado."});
+  const tester=listAssignments().find(a=>a.agentId==="tester"&&a.enabled&&a.permissionMode==="automatic");
+  if(!tester)return reply.code(409).send({error:"El Tester debe estar habilitado en modo automático."});
+  try{
+    const db=getFactoryDatabase();
+    const prepared=prepareDiagnosticProposals(db,projectPath,tester.engine);
+    collectHistoricalInspectionProposals(db);
+    return {prepared,grants:listInspectionGrants(db)};
+  }catch(e){return reply.code(400).send({error:e instanceof Error?e.message:"No se pudieron preparar las propuestas."});}
 });
 app.post<{Params:{id:string};Body:{action?:unknown;confirmed?:unknown}}>("/api/auditor/registry/:id", async (request,reply)=>{
   const {id}=request.params;

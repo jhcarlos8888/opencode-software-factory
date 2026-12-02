@@ -2,10 +2,11 @@ import { lstatSync, realpathSync, readFileSync, accessSync, constants } from "no
 import { homedir } from "node:os";
 import { basename, isAbsolute, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import { diagnosticCandidate } from "./auditor-diagnostic-catalog.js";
 import { isSensitiveFilesystemPath } from "./filesystem-guards.js";
 
 export function isDiagnosticCandidate(command: string): boolean {
-  if (isInstalledCliHelpCandidate(command)) return true;
+  if (diagnosticCandidate(command)) return true;
   if (/^(?:command -v (?:zen-proxy|zen-claude|claude-zen)|readlink -f [A-Za-z0-9_./-]+)(?: 2>&1)?$/.test(command)) return true;
   if (/^pgrep -c -x (?:bun|node)$/.test(command)) return true;
   if (command==="ps -C bun -o pid= 2>/dev/null | wc -l") return true;
@@ -131,27 +132,6 @@ function installedTool(path:string):boolean{
     return true;
   }catch{return false;}
 }
-/** This narrow capability is separate from compound diagnostic recipes.
- * No PATH search, aliases, shell wrappers, redirection, or subcommands. */
-export function isInstalledCliHelpCandidate(command: string): boolean {
-  return command === resolve(homedir(), ".opencode/bin/opencode") + " --help";
-}
-export function assessInstalledCliHelp(command: string, root: string, cwd: string | undefined): Recipe | null {
-  if (!isInstalledCliHelpCandidate(command) || cwd !== root || !canonicalRoot(root)) return null;
-  const cli=resolve(homedir(),".opencode/bin/opencode");
-  try {
-    if (typeof process.getuid!=="function" || !installedTool(cli)) return null;
-    const st=lstatSync(cli);
-    if(st.uid!==process.getuid() || (st.mode & 0o022)!==0) return null;
-    // Reject symlinked or world-writable installation directories.
-    for (const dir of [resolve(homedir(),".opencode"),resolve(homedir(),".opencode/bin")]){
-      const info=lstatSync(dir);
-      if(!canonicalRoot(dir)||info.uid!==process.getuid()||(info.mode&0o002)!==0) return null;
-    }
-    return {category:"inspection",resources:[command]};
-  } catch { return null; }
-}
-
 export function assessIndependentDiagnostic(command:string,root:string):Recipe|null{
   if(!canonicalRoot(root)||command.length>1800||/[\r\n\x00-\x1f\x60]/.test(command))return null;
   // A finite list of local factory endpoints, status codes only.
