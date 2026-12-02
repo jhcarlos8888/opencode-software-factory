@@ -9,7 +9,7 @@ import { isAbsolute, relative, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { lstatSync, realpathSync, readFileSync } from "node:fs";
 import { assessCapabilityCommand, assessScopedTestCommand, nativeSegmentResources } from "./auditor-capabilities.js";
-import { assessDiagnosticCommand, assessIndependentDiagnostic, matchDiagnosticResources } from "./diagnostic-policy.js";
+import { assessDiagnosticCommand, assessIndependentDiagnostic, matchDiagnosticResources, isInstalledCliHelpCandidate, assessInstalledCliHelp } from "./diagnostic-policy.js";
 import { assessAuthorizedGitWorkflow, isGitWorkflowInspection, isContextualGitInspection, nativeGitCommandMatches, type GitRoundAuthority } from "./git-workflow-policy.js";
 
 export type AuditorVerdict = "auto" | "human" | "block";
@@ -358,6 +358,13 @@ export function assessAuditorTool(request: AuditorToolRequest): AuditorAssessmen
       return { verdict: "human", category: "high-risk", reason: "El comando solicita trabajar fuera del proyecto." };
     }
     if (input.env !== undefined || input.environment !== undefined) return { verdict: "human", category: "high-risk", reason: "El comando solicita alterar el entorno de ejecución." };
+    if(isInstalledCliHelpCandidate(shell)){
+      const help=assessInstalledCliHelp(shell,request.projectPath,typeof workdir==="string"?workdir:undefined);
+      if(help && (input.workdir===undefined||input.workdir===request.projectPath) &&
+          (input.cwd===undefined||input.cwd===request.projectPath))
+        return {verdict:"auto",category:"inspection",reason:"Ayuda exacta de la CLI instalada; ejecutable y raíz comprobados."};
+      return {verdict:"human",category:"unknown",reason:"La ayuda de la CLI exige comprobar el ejecutable instalado y la raíz canónica."};
+    }
     const diagnostic = assessScopedTestCommand(shell, request.projectPath, typeof workdir === "string" ? workdir : undefined, request.capabilityScope ?? request.roundInstructions) ?? assessCapabilityCommand(shell, request.projectPath, typeof workdir === "string" ? workdir : undefined, request.capabilityScope ?? request.roundInstructions) ?? assessDiagnosticCommand(shell, request.projectPath, typeof workdir === "string" ? workdir : undefined, request.roundInstructions) ?? assessIndependentDiagnostic(shell, request.projectPath);
     if (diagnostic) return { verdict: "auto", category: diagnostic.category,
       reason: "Diagnóstico acotado del proyecto con directorio y comando verificados." };
@@ -389,6 +396,29 @@ export function assessOpenCodePermission(
   const input = object(metadata.input);
   if (requestsSandboxBypass(input) || requestsSandboxBypass(metadata) || requestsSandboxBypass(request) || requestsSandboxBypass(nativeInput)) {
     return { verdict: "block", category: "high-risk", reason: "No se autoriza desactivar el sandbox." };
+  }
+  // Require full native evidence for this new capability even if a legacy
+  // caller does not explicitly request native evidence. Never grant from
+  // provider-suggested save globs or metadata alone.
+  if(tool==="shell" && (typeof nativeInput?.command==="string"&&isInstalledCliHelpCandidate(nativeInput.command) ||
+      typeof input.command==="string"&&isInstalledCliHelpCandidate(input.command) ||
+      Array.isArray(request.resources)&&request.resources.some(r=>typeof r==="string"&&isInstalledCliHelpCandidate(r)))){
+    const command=nativeInput?.command;
+    if([command,input.command,metadata.command,request.command,
+        ...(Array.isArray(request.resources)?request.resources:[])].some(
+          value=>typeof value==="string"&&isProtectedShellCommand(value)))
+      return {verdict:"block",category:"high-risk",reason:"La solicitud contiene una operación destructiva o de control crítico."};
+    const valid=permissionProfile==="workspace-write" && typeof command==="string" &&
+      nativeInput!==null && !isProtectedShellCommand(command) &&
+      assessInstalledCliHelp(command,projectPath,typeof nativeInput.workdir==="string"?nativeInput.workdir:undefined)!==null &&
+      Array.isArray(request.resources) && request.resources.length===1 && request.resources[0]===command &&
+      [request,metadata,input,nativeInput].every(r=>
+        r.env===undefined&&r.environment===undefined&&
+        (r.command===undefined||r.command===command)&&
+        (r.workdir===undefined||r.workdir===projectPath)&&
+        (r.cwd===undefined||r.cwd===projectPath));
+    if(valid) return {verdict:"auto",category:"inspection",reason:"Ayuda exacta de la CLI instalada, llamada nativa y raíz comprobadas; solo esta operación."};
+    return {verdict:"human",category:"unknown",reason:"La ayuda de la CLI requiere perfil de escritura, llamada nativa exacta, ejecutable instalado y raíz canónica."};
   }
   if (tool === "shell" && permissionProfile === "approval-required" &&
       authority?.agentId === "tester" && authority.automaticTesterVerification === true &&
@@ -469,7 +499,9 @@ export function assessOpenCodePermission(
         reason: "Todos los segmentos concretos del shell coinciden con comandos de lectura/pruebas autorizados." };
     }
     return { verdict: "human", category: "unknown",
-      reason: "Uno o más segmentos no son operaciones permitidas por la lista conservadora. Divide la operación en comandos independientes y solicita cada uno por separado: no encadenes con `&&`, `;` ni `echo \"EXIT_CODE=$?\"`; el código de salida real lo aporta la herramienta y no se simula con echo. La batería completa de pruebas debe ejecutarse como comando independiente y verificable." };
+      reason: resources.length===1 && !/[;&|]/.test(resources[0]!) ?
+        "Operación concreta no incluida en la política automática. Requiere autorización puntual; no es necesario dividir ni repetir el comando." :
+        "Uno o más segmentos no son operaciones permitidas por la lista conservadora. Divide la operación en comandos independientes y solicita cada uno por separado; utiliza el código de salida nativo de la herramienta. La batería completa de pruebas debe ejecutarse como comando independiente y verificable." };
   }
   if (!tool) return { verdict: "human", category: "unknown", reason: "Acción sin nombre." };
   return assessAuditorTool({ engine: "opencode", toolName: tool,

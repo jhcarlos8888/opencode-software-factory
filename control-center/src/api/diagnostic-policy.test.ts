@@ -580,3 +580,43 @@ test("Local factory health loop is bounded to literal endpoints and HTTP codes",
     rmSync(base,{recursive:true,force:true});
   }
 });
+
+test("exact installed OpenCode help requires native evidence and canonical scope in both engines",()=>{
+  const base=realpathSync(mkdtempSync(join(tmpdir(),"factory-cli-help-")));
+  const previous=process.env.HOME;
+  try{
+    process.env.HOME=base;
+    const root=join(base,"project"), cli=join(base,".opencode/bin/opencode");
+    mkdirSync(root);mkdirSync(join(base,".opencode/bin"),{recursive:true});
+    writeFileSync(cli,"fixture",{mode:0o700});
+    const command=cli+" --help";
+    const native={command,workdir:root};
+    const req={action:"shell",resources:[command],save:[cli+" *"]};
+    const authority={agentId:"implementer",instructions:"Verifica la CLI",requireNativeShellEvidence:true};
+    const decide=(r:Record<string,unknown>=req,n:Record<string,unknown>|null=native,profile:"workspace-write"|"read-only"|"approval-required"="workspace-write")=>
+      assessOpenCodePermission(r,root,profile,authority,n).verdict;
+    const claude=(input:Record<string,unknown>,profile:"workspace-write"|"read-only"|"approval-required"="workspace-write")=>
+      assessAuditorTool({engine:"claude",toolName:"Bash",input,projectPath:root,permissionProfile:profile}).verdict;
+    assert.equal(decide(),"auto");
+    assert.equal(claude({command,cwd:root}),"auto");
+    assert.notEqual(decide(req,null),"auto");
+    assert.equal(decide({...req,resources:[command,"rm -rf /tmp/fixture"]},null),"block");
+    assert.equal(decide({...req,metadata:{input:{command:"rm -rf /tmp/fixture"}}}),"block");
+    assert.notEqual(decide(req,native,"read-only"),"auto");
+    assert.notEqual(decide(req,native,"approval-required"),"auto");
+    assert.notEqual(claude({command,cwd:root},"read-only"),"auto");
+    assert.notEqual(claude({command}),"auto");
+    assert.notEqual(claude({command,cwd:root,workdir:base}),"auto");
+    for(const n of [{command},{...native,workdir:base},{...native,cwd:base},{...native,env:{LD_PRELOAD:"bad"}},{...native,environment:{}},{...native,dangerouslyDisableSandbox:true}])
+      assert.notEqual(decide(req,n),"auto");
+    for(const r of [{...req,resources:[cli+" *"]},{...req,resources:[command,"pwd"]},{...req,metadata:{input:{command:cli+" run"}}},{...req,metadata:{workdir:base}},{...req,env:{LD_PRELOAD:"bad"}}])
+      assert.notEqual(decide(r),"auto");
+    for(const c of [cli+" run --help",cli+" --help; pwd",cli+" --help | head",cli+" --help > output.txt",cli+" --help --auto","opencode --help","env "+command,cli+" --help && "+cli+" --version"]){
+      assert.notEqual(decide({...req,resources:[c]},{command:c,workdir:root}),"auto",c);
+      assert.notEqual(claude({command:c,cwd:root}),"auto",c);
+    }
+    chmodSync(cli,0o722);assert.notEqual(decide(),"auto");
+    rmSync(cli);symlinkSync("/bin/sh",cli);assert.notEqual(decide(),"auto");
+    assert.notEqual(claude({command,cwd:root}),"auto");
+  }finally{if(previous===undefined)delete process.env.HOME;else process.env.HOME=previous;rmSync(base,{recursive:true,force:true});}
+});
