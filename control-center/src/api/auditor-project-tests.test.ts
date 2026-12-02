@@ -1,3 +1,4 @@
+import {dependencyCommand,dependencyDeclaration,verifiedDependencyLock} from "./auditor-dependencies.js";
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {mkdtempSync,realpathSync,mkdirSync,writeFileSync,rmSync,symlinkSync,chmodSync,linkSync} from "node:fs";
@@ -110,3 +111,41 @@ test("separate real Auditor decisions from reused manual grants and ignore prose
  const summary=buildApprovalAuditSummary([],events);
  assert.equal(summary.auditorApprovals,1);assert.equal(summary.reusedApprovals,1);assert.equal(summary.automaticApprovals,2);
 });
+
+ test("routine npm and installed executable diagnostics remain exact and scoped",()=>fixture(root=>{
+ put(root,scripts);
+ const authority={agentId:"tester",instructions:"Revisa",requireNativeShellEvidence:true,automaticTesterInspection:true};
+ const assess=(command:string,native:Record<string,unknown>|null={command,workdir:root},resources=[command])=>assessOpenCodePermission({action:"shell",resources,save:["*"]},root,"approval-required",authority,native).verdict;
+ for(const command of ["npm ls --depth=0","npm config get omit","readlink -f /usr/bin/sh"]){
+  assert.equal(assess(command),"auto",command);
+  assert.notEqual(assess(command,null),"auto");
+  assert.notEqual(assess(command,{command,workdir:"/tmp"}),"auto");
+  assert.notEqual(assess(command,{command,workdir:root,env:{PATH:"/tmp"}}),"auto");
+  assert.notEqual(assess(command,{command,workdir:root},["*"]),"auto");
+ }
+ for(const command of ["npm config get //registry.npmjs.org/:_authToken","npm config get userconfig","npm ls --depth=0 --global","npm install --no-audit --no-fund","npm ls --depth=0; rm -rf tmp","readlink -f /home/user/.ssh/id_rsa","readlink -f /usr/bin/../../etc/passwd"]){
+  assert.notEqual(assess(command),"auto",command);
+ }
+ writeFileSync(join(root,".npmrc"),"script-shell=/tmp/shell");
+ assert.notEqual(assess("npm ls --depth=0"),"auto");
+ assert.notEqual(assess("npm config get omit"),"auto");
+}));
+
+test("dependency install requires explicit round authority and verified registry lock, never wildcard",()=>fixture(root=>{
+ const manifest={dependencies:{demo:"1.0.0"}};put(root,scripts);writeFileSync(join(root,"package.json"),JSON.stringify(manifest));
+ const lock={lockfileVersion:3,packages:{"":manifest,"node_modules/demo":{version:"1.0.0",resolved:"https://registry.npmjs.org/demo/-/demo-1.0.0.tgz",integrity:"sha512-"+"A".repeat(86)+"=="}}};
+ const setLock=()=>writeFileSync(join(root,"package-lock.json"),JSON.stringify(lock));setLock();
+ assert.ok(verifiedDependencyLock(root));assert.equal(validateCapabilityScopeInput(root,dependencyDeclaration).declarations,dependencyDeclaration);
+ const cmd=dependencyCommand, req={action:"shell",resources:[cmd],save:["npm *"]}, native={command:cmd,workdir:root};
+ const auth={agentId:"implementer",instructions:"Instala",requireNativeShellEvidence:true,capabilityScope:dependencyDeclaration};
+ assert.equal(assessOpenCodePermission(req,root,"workspace-write",auth,native).verdict,"auto");
+ assert.equal(assessAuditorTool({engine:"claude",toolName:"Bash",input:native,projectPath:root,permissionProfile:"workspace-write",capabilityScope:dependencyDeclaration}).verdict,"auto");
+ assert.notEqual(assessOpenCodePermission(req,root,"workspace-write",{...auth,capabilityScope:""},native).verdict,"auto");
+ assert.notEqual(assessOpenCodePermission(req,root,"approval-required",{...auth,agentId:"tester"},native).verdict,"auto");
+ assert.notEqual(assessOpenCodePermission(req,root,"workspace-write",auth,{...native,workdir:"/tmp"}).verdict,"auto");
+ assert.notEqual(assessOpenCodePermission({...req,resources:["npm *"]},root,"workspace-write",auth,native).verdict,"auto");
+ assert.notEqual(assessOpenCodePermission({action:"shell",resources:["npm install --no-audit --no-fund"]},root,"workspace-write",auth,{command:"npm install --no-audit --no-fund",workdir:root}).verdict,"auto");
+ lock.packages["node_modules/demo"].resolved="https://example.com/demo.tgz";setLock();assert.ok(!verifiedDependencyLock(root));
+ assert.notEqual(assessOpenCodePermission(req,root,"workspace-write",auth,native).verdict,"auto");
+ assert.throws(()=>validateCapabilityScopeInput(root,dependencyDeclaration));
+}));

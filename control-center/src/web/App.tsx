@@ -926,6 +926,13 @@ export default function App() {
             setAuditorScopeText(previous=>{const lines=previous.split(/\r?\n/).filter(v=>v.trim()&&v.trim()!=="AUDITOR_RESET_NATIVE_PERMISSIONS: yes");if(checked)lines.push("AUDITOR_RESET_NATIVE_PERMISSIONS: yes");return lines.join("\n");});
           }}/> Revocar permisos nativos guardados de OpenCode de este proyecto, con respaldo (solo si existen; también afecta su CLI).
       </label>
+      <label style={{display:"block",margin:"0.5rem 0"}}>
+        <input type="checkbox" checked={auditorScopeText.split(/\r?\n/).includes("AUDITOR_DEPENDENCY_COMMAND: npm ci --include=dev --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org")}
+          disabled={activeExecution||executionStarting||continuationBusy} onChange={event=>{
+            const checked=event.currentTarget.checked;const line="AUDITOR_DEPENDENCY_COMMAND: npm ci --include=dev --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org";
+            setAuditorScopeText(previous=>{const lines=previous.split(/\r?\n/).filter(v=>v.trim()&&v.trim()!==line);if(checked)lines.push(line);return lines.join("\n");});
+          }}/> Autorizar instalación reproducible npm ci desde el lockfile público, sin scripts de instalación (solo esta ronda; reemplaza node_modules).
+      </label>
       <details><summary>Autorizar pruebas concretas en el proyecto seleccionado</summary>
         <p>Estas operaciones ejecutan código del proyecto. Selecciónalas únicamente si forman parte del trabajo solicitado; no se recuerdan para otras rondas.</p>
         {[...new Map([...testCatalog().map(t=>({...t,includes:[] as string[],definition:""})),...projectTestChoices].map(t=>[t.command,t])).values()].map(t=>{

@@ -1,3 +1,4 @@
+import { dependencyAuthorized } from "./auditor-dependencies.js";
 import { assessProjectTest } from "./auditor-project-tests.js";
 import { isSensitiveFilesystemPath } from "./filesystem-guards.js";
 /**
@@ -334,7 +335,28 @@ function assessAutomaticTesterVerification(command: string, input: Record<string
 function routineInspection(command:string,input:Record<string,unknown>,root:string):AuditorAssessment|null{
   if(input.workdir!==root||(input.cwd!==undefined&&input.cwd!==root)||input.env!==undefined||input.environment!==undefined||requestsSandboxBypass(input))return null;
   try{if(realpathSync(root)!==root||!lstatSync(root).isDirectory())return null;}catch{return null;}
-  if(assessCatalogDiagnostic(command,root,root)||/^printenv (?:DISPLAY|WAYLAND_DISPLAY|XDG_SESSION_TYPE)$/.test(command)||
+  // npm diagnostics only: no arbitrary config keys, install, lifecycle scripts,
+  // overrides, workspace selectors or provider-suggested globs.
+  const npmInspection = /^(?:npm ls --depth=0|npm config get omit)$/.test(command) && (()=>{
+    try {
+      const manifest=resolve(root,"package.json"), st=lstatSync(manifest);
+      if(!st.isFile()||realpathSync(manifest)!==manifest||st.size>256*1024)return false;
+      const pkg=JSON.parse(readFileSync(manifest,"utf8"));
+      if(!pkg||typeof pkg!=="object"||Array.isArray(pkg)||pkg.workspaces)return false;
+      try{lstatSync(resolve(root,".npmrc"));return false;}catch(e){return (e as NodeJS.ErrnoException).code==="ENOENT";}
+    }catch{return false;}
+  })();
+  // Resolve a system executable alias, not an arbitrary user file or secret.
+  const executableAlias = /^readlink -f (\/usr\/bin\/[A-Za-z0-9][A-Za-z0-9_.+-]*)$/.exec(command);
+  const systemLink = executableAlias && (()=>{
+    try {
+      const alias=executableAlias[1]!, target=realpathSync(alias), st=lstatSync(target);
+      return lstatSync(alias).uid===0 && /^\/(?:usr|opt)\/[A-Za-z0-9_./+-]+$/.test(target) &&
+        !isSensitiveFilesystemPath(target) && st.uid===0 && st.isFile() &&
+        (st.mode&0o022)===0 && (st.mode&0o111)!==0;
+    }catch{return false;}
+  })();
+  if(npmInspection||systemLink||assessCatalogDiagnostic(command,root,root)||/^printenv (?:DISPLAY|WAYLAND_DISPLAY|XDG_SESSION_TYPE)$/.test(command)||
     /^node -e "process\.exit\([0-9]\)"$/.test(command)||
     assessAutomaticTesterGitInspection(command,input,root))
     return {verdict:"auto",category:"inspection",reason:"Diagnóstico concreto y raíz canónica verificados; solo esta llamada."};
@@ -379,6 +401,8 @@ export function assessAuditorTool(request: AuditorToolRequest): AuditorAssessmen
   if(shell!==null&&(request.permissionProfile==="workspace-write"||request.permissionProfile==="approval-required"&&request.automaticTesterCatalog)&&
     assessProjectTest(shell,request.projectPath,input,request.roundInstructions??"",request.capabilityScope??""))
     return {verdict:"auto",category:"test",reason:"Script concreto del manifiesto autorizado por la ronda o su suite; ejecuta código del proyecto."};
+  if(shell!==null&&request.permissionProfile==="workspace-write"&&dependencyAuthorized(shell,request.projectPath,input,request.capabilityScope??""))
+    return {verdict:"auto",category:"workspace",reason:"Instalación npm ci autorizada expresamente en esta ronda, lockfile verificado y scripts deshabilitados."};
   if(shell!==null&&request.permissionProfile==="workspace-write"&&scriptModeChange(shell,input,request.projectPath))
     return {verdict:"auto",category:"workspace",reason:"Permiso de ejecución de scripts físicos propios dentro del proyecto."};
   if(request.permissionProfile==="approval-required"&&request.automaticTesterCatalog&&shell!==null&&
@@ -454,6 +478,8 @@ export function assessOpenCodePermission(
       if((permissionProfile==="workspace-write"||permissionProfile==="approval-required"&&authority?.agentId==="tester"&&authority.automaticTesterCatalog===true)&&
         assessProjectTest(command,projectPath,nativeInput,authority?.instructions??"",authority?.capabilityScope??""))
         return {verdict:"auto",category:"test",reason:"Script concreto del manifiesto autorizado por la ronda o su suite; ejecuta código del proyecto."};
+      if(permissionProfile==="workspace-write"&&authority?.agentId==="implementer"&&dependencyAuthorized(command,projectPath,nativeInput,authority.capabilityScope??""))
+        return {verdict:"auto",category:"workspace",reason:"Instalación npm ci autorizada expresamente en esta ronda, lockfile verificado y scripts deshabilitados."};
       if(permissionProfile==="workspace-write"&&scriptModeChange(command,nativeInput,projectPath))
         return {verdict:"auto",category:"workspace",reason:"Permiso de ejecución de scripts físicos propios dentro del proyecto."};
     }

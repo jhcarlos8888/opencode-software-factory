@@ -1,3 +1,4 @@
+import { dependencyDeclaration, verifiedDependencyLock } from "./auditor-dependencies.js";
 /**
  * Capability-based audit of a small, non-executable shell grammar.
  * Only native input is classified. The parser does not execute commands,
@@ -450,6 +451,7 @@ export function validateCapabilityScopeInput(root:string,raw:unknown):{declarati
   const clean:string[]=[];
   for(const line of lines){
     if(line===NATIVE_RESET_DECLARATION){clean.push(line);continue;}
+    if(line===dependencyDeclaration){if(!buildCapabilityScope(root).testRoots.includes(root)||!verifiedDependencyLock(root))throw new Error("Instalación reproducible: lockfile público con integridad requerido.");clean.push(line);continue;}
     if(line.startsWith("AUDITOR_TEST_COMMAND:")){
       const command=line.slice("AUDITOR_TEST_COMMAND:".length).trim();
       if(!catalogTestCandidate(command)||!buildCapabilityScope(root).testRoots.includes(root)||
@@ -459,7 +461,7 @@ export function validateCapabilityScopeInput(root:string,raw:unknown):{declarati
       continue;
     }
     const match=/^AUDITOR_(READ_ROOT|METADATA_PATH|CONFIG_FILE|TEST_ROOT|MARKERS):\s*(.+)$/.exec(line);
-    if(!match)throw new Error("Declaración de alcance no reconocida: usa AUDITOR_READ_ROOT, AUDITOR_METADATA_PATH, AUDITOR_CONFIG_FILE, AUDITOR_TEST_ROOT, AUDITOR_TEST_COMMAND o AUDITOR_MARKERS.");
+    if(!match)throw new Error("Declaración de alcance no reconocida: usa AUDITOR_READ_ROOT, AUDITOR_METADATA_PATH, AUDITOR_CONFIG_FILE, AUDITOR_TEST_ROOT, AUDITOR_TEST_COMMAND, AUDITOR_DEPENDENCY_COMMAND o AUDITOR_MARKERS.");
     const value=match[2]!.replace(/^~\//,homedir()+"/").replace(/\/$/,"");
     const normalized="AUDITOR_"+match[1]+": "+value;
     const result=buildCapabilityScope(root,normalized);
