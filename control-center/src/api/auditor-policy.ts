@@ -286,7 +286,7 @@ export function assessAutomaticTesterGitInspection(command: string, input: Recor
   const diff = /^git diff(?: (--stat|--numstat|--name-only|--name-status|--check|-U[0-9]|--unified=[0-9]))?(?: (?:-- )?([A-Za-z0-9_.\/-]+(?: [A-Za-z0-9_.\/-]+){0,15}))?$/.exec(command);
   const show = /^git show (?:--stat --oneline [0-9a-f]{7,40}|-s --format=%H%n%(?:ci|ad)%n%s HEAD)$/.test(command);
   const ref = /^git rev-parse --verify refs\/heads\/[A-Za-z0-9_][A-Za-z0-9_-]{0,100}$/.test(command);
-  if (!status && !diff && !show && !ref && !["git rev-parse --short HEAD","git rev-parse HEAD","git rev-parse --show-toplevel","git rev-parse --abbrev-ref HEAD"].includes(command)) return null;
+  if (!status && !diff && !show && !ref && !["git log -1 --oneline --decorate","git rev-parse --short HEAD","git rev-parse HEAD","git rev-parse --show-toplevel","git rev-parse --abbrev-ref HEAD"].includes(command)) return null;
   // Patch content requires an explicit list of regular project files.
   if (diff && (!diff[1] || /^(?:-U|--unified=)/.test(diff[1])) && !diff[2]) return null;
   try {
