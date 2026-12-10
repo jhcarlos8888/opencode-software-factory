@@ -5,7 +5,7 @@ import {
 } from "./execution-guards.js";
 import assert from "node:assert/strict";
 import {
-  buildApprovalAuditSummary, buildExecutionSummary, createHandoffDescriptor, createHandoffId,
+  buildApprovalAuditSummary, buildExecutionSummary, collectTechnicalDeliverables, formatRoundSummaryMessage, createHandoffDescriptor, createHandoffId,
   selectDeliverableHandoffSources,
   extractCanonicalOpenCodeAssistantText, extractClaudeFinalText, formatApprovalAuditContext,
   hasConcurrentCrossEngineRun, hasHandoffIdAtStart, prepareHandoffOutput, selectOpenCodeHandoffReport, type SummaryAgent
@@ -922,4 +922,42 @@ test("single specialist returns the entire verified answer including late XML an
   assert.ok(summary.overview.includes(xml));
   assert.ok(summary.overview.includes(curl));
   assert.ok(summary.overview.length > 6000);
+});
+
+test("multi-agent answer preserves the full arbiter report and specialist-only technical artifacts", () => {
+  const make = (agentId: string, body: string) => {
+    const handoffId = createHandoffId(agentId, "12345678-test");
+    const handoffOutput = prepareHandoffOutput(handoffId + "\n\n" + body, handoffId);
+    return { agentRunId: agentId, agentId, engine: "claude" as const, modelId: "test", sessionId: agentId,
+      status: "succeeded" as const, startedAt: null, finishedAt: null, handoffId, handoffOutput, output: handoffOutput.content };
+  };
+  const xml = ["```xml", "<Envelope><Body>complete</Body></Envelope>", "```"].join("\n");
+  const curl = ["~~~bash", "curl --data @request.xml https://example.test", "~~~"].join("\n");
+  const arbiter = make("cloud-arbiter", "## RESUMEN EJECUTIVO\nRespuesta principal.\n\n## HALLAZGOS CLAVE\n- Hecho.\n\n" + curl);
+  const architect = make("architect", "## RESUMEN EJECUTIVO\nInvestigado.\n\n## ENTREGABLES\n" + xml + "\n" + curl + "\n```json\n{incompleto");
+  const tester = make("tester", xml);
+  const results = [arbiter, architect, tester];
+  const agents = results.map(result => ({ ...result, handoffIn: [] }));
+  const summary = buildExecutionSummary({ instructions: "Dame los requests completos", agents, results, cloudArbiterOutput: arbiter.output,
+    plannedAgentIds: agents.map(a => a.agentId) });
+  assert.ok(summary.answer?.includes(curl));
+  assert.equal(summary.technicalDeliverables?.length, 1);
+  assert.equal(summary.technicalDeliverables?.[0]?.markdown, xml);
+  assert.equal(summary.deliveryStatus, "available");
+  assert.ok(formatRoundSummaryMessage(1, "Completada", summary).includes(xml));
+  const truncated = { ...architect, handoffOutput: { ...architect.handoffOutput, truncated: true } };
+  assert.deepEqual(collectTechnicalDeliverables([truncated]), []);
+});
+test("planned skips are not failures and invalid reports cannot be published as primary answers", () => {
+  const handoffId = createHandoffId("architect", "12345678-test");
+  const handoffOutput = prepareHandoffOutput(handoffId + "\n\nRespuesta directa.", handoffId);
+  const result = { agentRunId: "a", agentId: "architect", engine: "claude" as const, modelId: "test",
+    sessionId: "s", status: "succeeded" as const, startedAt: null, finishedAt: null, handoffId, output: handoffOutput.content, handoffOutput };
+  const agents = [{ ...result, handoffIn: [] }, { ...result, agentId: "tester", status: "skipped" as const, handoffIn: [] }];
+  const summary = buildExecutionSummary({ instructions: "Consulta", agents, results: [result], plannedAgentIds: ["architect"] });
+  assert.equal(summary.verdict, "completed");
+  assert.equal(summary.answer, "Respuesta directa.");
+  const broken = buildExecutionSummary({ instructions: "Consulta", agents, results: [{ ...result, handoffOutput: { ...handoffOutput, sha256: "0".repeat(64) } }], plannedAgentIds: ["architect"] });
+  assert.equal(broken.answer, undefined);
+  assert.equal(broken.deliveryStatus, "partial");
 });

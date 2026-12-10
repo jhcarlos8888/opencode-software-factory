@@ -474,3 +474,11 @@ test("a closed Implementer-only restriction does not revoke separately explicit 
  assert.equal(hasExplicitTesterExecutionRequest("Ejecuta las pruebas existentes. El Implementador y el Tester no ejecutan pruebas."),false);
  assert.equal(hasExplicitTesterExecutionRequest("Ejecuta las pruebas existentes. El Implementador no ejecuta pruebas. No ejecutes npm test."),false);
 });
+
+test("a narrowly scoped implementer-only test prohibition does not cancel Tester authority", () => {
+  const text = "Ejecuta las pruebas existentes. El Implementador modifica únicamente src/value.js y no ejecuta pruebas. Tester: ejecuta directamente npm test una vez.";
+  assert.equal(hasExplicitTesterExecutionRequest(text), true);
+  assert.equal(hasExplicitTesterExecutionRequest(text + " El Tester no ejecuta pruebas."), false);
+  assert.equal(hasExplicitTesterExecutionRequest("Ejecuta las pruebas existentes. El Implementador y el Tester no ejecutan pruebas."), false);
+  assert.equal(hasExplicitTesterExecutionRequest("El Implementador modifica únicamente src/value.js y no ejecuta pruebas."), false);
+});

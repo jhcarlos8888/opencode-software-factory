@@ -1,0 +1,61 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { directModeAssignments, directModePlan, directResumeSession, validateDirectMode, openCodeMessageIds, onlyNewOpenCodeMessages, verifyDirectOpenCodeSession, openCodeTurnUsage } from "./direct-mode.js";
+import { planTask } from "./task-planner.js";
+import { extractCanonicalOpenCodeAssistantText } from "./orchestration.js";
+import type { AgentAssignment, ExecutionSnapshot, FavoriteModel } from "./database.js";
+
+const mode = { engine: "opencode", modelId: "opencode-go/example" } as const;
+const favorites: FavoriteModel[] = [{ ...mode, provider: "opencode", tier: "economy" }];
+test("direct mode validates the active favorite and never mutates saved assignments", () => {
+  assert.deepEqual(validateDirectMode(mode, favorites, "opencode-go"), mode);
+  assert.throws(() => validateDirectMode({ ...mode, modelId: "wrong" }, favorites, "opencode-go"), /favorito/);
+  assert.throws(() => validateDirectMode("opencode", favorites, "opencode-go"), /inválido/);
+  const assignments: AgentAssignment[] = [{ agentId: "architect", engine: "claude", modelId: "original",
+    enabled: true, permissionProfile: "workspace-write", permissionMode: "manual" }];
+  assert.deepEqual(directModeAssignments(assignments, mode)[0], { ...assignments[0], ...mode, permissionProfile: "read-only", permissionMode: "automatic" });
+  assert.equal(assignments[0]!.engine, "claude");
+  assert.equal(assignments[0]!.permissionProfile, "workspace-write");
+  assert.throws(() => directModeAssignments([{ ...assignments[0]!, enabled: false }], mode), /Habilita/);
+});
+test("direct mode only admits a read-only consultation", () => {
+  assert.deepEqual(directModePlan(planTask("Explícame este servicio")).recommendedAgents, ["architect"]);
+  assert.throws(() => directModePlan(planTask("Implementa un servicio")), /solo lectura/);
+  assert.throws(() => directModePlan(planTask("Ejecuta npm test")), /solo lectura/);
+  assert.throws(() => directModePlan(planTask("Realiza una auditoría de seguridad completa del proyecto")), /solo lectura/);
+});
+test("native resume requires a matching completed direct round, project, provider, scope and actor", () => {
+  const previous = { run: { status: "succeeded", projectPath: "/project", configurationSnapshot: { directMode: mode, claudeProvider: "opencode-go", auditorScope: "" } },
+    agents: [{ agentId: "architect", ...mode, status: "succeeded", permissionProfile: "read-only", sessionId: "native-1" },
+      { agentId: "tester", status: "skipped" }] } as unknown as ExecutionSnapshot;
+  assert.equal(directResumeSession(previous, mode, "/project", "opencode-go", ""), "native-1");
+  assert.equal(directResumeSession(previous, mode, "/different", "opencode-go", ""), undefined);
+  assert.equal(directResumeSession(previous, mode, "/project", "anthropic", ""), undefined);
+  assert.equal(directResumeSession(previous, mode, "/project", "opencode-go", "other"), undefined);
+  assert.equal(directResumeSession({ ...previous, run: { ...previous.run, status: "failed" } }, mode, "/project", "opencode-go", ""), undefined);
+  assert.equal(directResumeSession({ ...previous, run: { ...previous.run, configurationSnapshot: null } }, mode, "/project", "opencode-go", ""), undefined);
+});
+test("native history isolates the new turn and cannot return old final text", () => {
+  const old = { info: { id: "old", role: "assistant", finish: "stop" }, parts: [{ type: "text", text: "old answer" }] };
+  const current = { id: "new", type: "assistant", finish: "stop", content: [{ type: "text", text: "new answer" }] };
+  const ids = openCodeMessageIds({ data: [old] });
+  assert.equal(extractCanonicalOpenCodeAssistantText(onlyNewOpenCodeMessages({ data: [old] }, ids)), null);
+  assert.equal(extractCanonicalOpenCodeAssistantText(onlyNewOpenCodeMessages([old, current], ids)), "new answer");
+  assert.throws(() => openCodeMessageIds({ data: [old, old] }), /identidad/i);
+  assert.throws(() => openCodeMessageIds(null), /no verificable/);
+});
+test("resume verifies native model, location and exact permission rules", () => {
+  const permissions = [{ action: "*", resource: "*", effect: "deny" }];
+  const session = { id: "ses-1", agent: "architect", model: { providerID: "opencode-go", id: "example" }, location: { directory: "/project" }, permissions };
+  assert.equal(verifyDirectOpenCodeSession({ data: session }, "ses-1", "/project", mode, permissions).id, "ses-1");
+  assert.throws(() => verifyDirectOpenCodeSession({ data: session }, "ses-1", "/other", mode, permissions));
+  assert.throws(() => verifyDirectOpenCodeSession({ data: { ...session, permissions: [] } }, "ses-1", "/project", mode, permissions));
+});
+
+test("native token accounting subtracts only the current session baseline", () => {
+  const before = { id: "s", tokens: { input: 100, output: 20, cache: { read: 10, write: 0 } } };
+  const after = { id: "s", tokens: { input: 150, output: 28, cache: { read: 30, write: 2 } } };
+  assert.deepEqual(openCodeTurnUsage(before, after), { source: "opencode-session-delta", input: 50, output: 8, reasoning: null, cacheRead: 20, cacheWrite: 2, partial: false });
+  assert.equal(openCodeTurnUsage(before, { ...after, id: "different" }), null);
+  assert.equal(openCodeTurnUsage(after, before), null);
+});

@@ -56,3 +56,8 @@ test("Git remote URLs redact embedded HTTP credentials before logging", () => {
   assert.match(result, /https:\/\/\[REDACTED\]@github\.com\/example\/repo\.git/);
   assert.match(result, /https:\/\/\[REDACTED\]@dev\.azure\.com\/org\/project\/_git\/repo/);
 });
+
+test("SOAP credentials are redacted without losing copyable request structure or placeholders", () => {
+  const xml = "<urn:password>synthetic-fixture-secret</urn:password><urn:sessionId>session-fixture</urn:sessionId><urn:password>{{sforceKey}}</urn:password>";
+  assert.equal(redactSecrets(xml), "<urn:password>[REDACTED]</urn:password><urn:sessionId>[REDACTED]</urn:sessionId><urn:password>{{sforceKey}}</urn:password>");
+});

@@ -603,6 +603,7 @@ export type ExecutionAgentStatus = ExecutionStatus | "skipped";
 export type ExecutionDecisionStatus = "pending" | "responding" | "approved" | "rejected" | "answered" | "orphaned";
 
 export interface ExecutionConfigurationSnapshot {
+  directMode?: { engine: EngineId; modelId: string };
   capturedAt: string;
   auditorScope?: string;
   auditorCapabilities?: { roots: string[]; metadata: string[]; configs: string[]; testRoots: string[]; markers: string[] };
@@ -1001,7 +1002,7 @@ export function getExecutionSnapshot(runId: string): ExecutionSnapshot | null {
       message LIKE '%Solicitud pendiente:%' OR
       message LIKE '%Solicitud rechazada%' OR
       message LIKE '%rechazó las demás solicitudes%' OR
-      area = 'AUDITOR'
+      area IN ('AUDITOR', 'USAGE', 'CONTINUITY')
     )
     ORDER BY id ASC
   `).all(runId, runId) as unknown as ExecutionEventRecord[];
@@ -1308,6 +1309,12 @@ export function getWorkThreadSnapshot(threadId: string): WorkThreadSnapshot | nu
     (item): item is ExecutionSnapshot => item !== null
   );
   return { thread: row, messages, instructionFiles: listWorkInstructionFiles(threadId), rounds };
+}
+
+export function listWorkThreadHistory(): WorkThreadRecord[] {
+  return db.prepare(`SELECT id, project_path AS projectPath, substr(objective,1,240) AS objective,
+    status, created_at AS createdAt, updated_at AS updatedAt
+    FROM work_threads ORDER BY updated_at DESC, created_at DESC LIMIT 100`).all() as unknown as WorkThreadRecord[];
 }
 
 export function getLatestWorkThreadId(): string | null {

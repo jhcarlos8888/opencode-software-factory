@@ -155,6 +155,9 @@ interface HandoffOutputRecord extends HandoffOutputMetadata {
   content: string;
 }
 interface ExecutionSummary {
+  answer?: string;
+  technicalDeliverables?: Array<{ agentId: string; language: string; markdown: string; sha256: string }>;
+  deliveryStatus?: "available" | "partial" | "unverified";
   verdict: "completed" | "observations" | "failed";
   headline: string; overview: string; findings: string[]; nextSteps: string[];
   integrity?: {
@@ -178,6 +181,7 @@ interface ExecutionSummary {
   generatedBy: "cloud-arbiter" | "orchestrator"; generatedAt: string;
 }
 interface ExecutionConfigurationSnapshot {
+  directMode?: { engine: EngineId; modelId: string };
   capturedAt: string;
   auditorScope?: string;
   auditorCapabilities?: { roots: string[]; metadata: string[]; configs: string[]; testRoots: string[]; markers: string[] };
@@ -325,10 +329,12 @@ export default function App() {
   const [preflightConsumed, setPreflightConsumed] = useState(false);
   const [execution, setExecution] = useState<ExecutionData | null>(null);
   const [workThread, setWorkThread] = useState<WorkThreadSnapshot | null>(null);
+  const [threadHistory, setThreadHistory] = useState<WorkThreadSnapshot["thread"][]>([]);
   const [handoffOutputContents, setHandoffOutputContents] = useState<Record<string, HandoffOutputRecord>>({});
   const [handoffOutputLoading, setHandoffOutputLoading] = useState<Record<string, boolean>>({});
   const [handoffOutputErrors, setHandoffOutputErrors] = useState<Record<string, string>>({});
   const [continuationText, setContinuationText] = useState("");
+  const [directSelection, setDirectSelection] = useState("");
   const [auditorScopeText, setAuditorScopeText] = useState("");
   const [projectTestChoices,setProjectTestChoices]=useState<{command:string;family:string;includes:string[];definition:string}[]>([]);
   const [selectedInstructionFile, setSelectedInstructionFile] = useState<SelectedInstructionFile | null>(null);
@@ -442,6 +448,30 @@ export default function App() {
     }
   }
 
+  async function refreshThreadHistory() {
+    try { setThreadHistory((await api<{ threads: WorkThreadSnapshot["thread"][] }>("/api/work-threads")).threads); }
+    catch { /* Historical records are optional to the active turn. */ }
+  }
+
+  async function openWorkThread(threadId: string) {
+    if (activeExecution || continuationBusy || executionStarting) return;
+    try {
+      const { workflow } = await api<{ workflow: WorkThreadSnapshot }>("/api/work-threads/" + encodeURIComponent(threadId));
+      const last = workflow.rounds.at(-1);
+      if (!last) throw new Error("Este proceso todavía no contiene una ejecución.");
+      const { execution: selected } = await api<{ execution: ExecutionData }>("/api/executions/" + last.run.id);
+      setProjectPath(workflow.thread.projectPath);
+      setWorkThread(workflow);
+      setExecution(selected);
+      setPreflightConsumed(true);
+      setAnalysis(null); setPendingAssignments(null); setRecommendationStatus(null);
+      setContinuationText(""); setAuditorScopeText(""); setSelectedInstructionFile(null); setReuseInstructionFileId("");
+      const mode = selected.run.configurationSnapshot?.directMode;
+      setDirectSelection(mode ? JSON.stringify([mode.engine, mode.modelId]) : "");
+      setNotice("Conversación recuperada. El historial y la configuración original se conservan.");
+    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+  }
+
   async function loadInitialData() {
     setBusy(true);
     setError("");
@@ -489,14 +519,17 @@ export default function App() {
           : null
       );
       setTeamSaved(preflight ? preflight.teamSaved : assignmentResponse.saved);
-      setPreflightConsumed(preflight?.consumed ?? false);
+      setPreflightConsumed((preflight?.consumed ?? false) || Boolean(latestExecution.execution?.run.configurationSnapshot?.directMode));
       setExecution(latestExecution.execution);
+      const lastDirect = latestExecution.execution?.run.configurationSnapshot?.directMode;
+      if (lastDirect) setDirectSelection(JSON.stringify([lastDirect.engine, lastDirect.modelId]));
       if (latestExecution.execution?.run.threadId) {
         const workflowResponse = await api<{ workflow: WorkThreadSnapshot }>(
           `/api/work-threads/${latestExecution.execution.run.threadId}`
         );
         setWorkThread(workflowResponse.workflow);
       }
+      await refreshThreadHistory();
       setApiReady(true);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -682,6 +715,10 @@ export default function App() {
 
     setError("");
     setNotice("");
+    const directMode = directSelection ? (() => {
+      const [engine, modelId] = JSON.parse(directSelection) as [EngineId, string];
+      return { engine, modelId };
+    })() : undefined;
 
     // Once the one-time project preflight has been consumed, continue the
     // existing conversation and evidence thread.
@@ -694,7 +731,7 @@ export default function App() {
         }>("/api/work-threads/" + workThread.thread.id + "/continue", {
           method: "POST",
           body: JSON.stringify({
-            instructions, auditorScope: auditorScopeText.trim(),
+            instructions, auditorScope: auditorScopeText.trim(), directMode,
             ...(selectedInstructionFile
               ? { instructionFile: { name: selectedInstructionFile.name, content: selectedInstructionFile.content } }
               : {}),
@@ -703,6 +740,7 @@ export default function App() {
         });
         setExecution(result.execution);
         setWorkThread(result.workflow);
+        void refreshThreadHistory();
         setContinuationText("");
         setAuditorScopeText("");
         setSelectedInstructionFile(null);
@@ -719,15 +757,15 @@ export default function App() {
 
     // The preflight contains project evidence only. The first user task enters
     // here, after the proposed team has been accepted and saved.
-    if (!analysis || !["accepted", "manual"].includes(recommendationStatus ?? "")) {
+    if (!directMode && (!analysis || !["accepted", "manual"].includes(recommendationStatus ?? ""))) {
       setError("Primero termina la preconsulta y acepta la propuesta o elige la configuración manual.");
       return;
     }
-    if (!teamSaved) {
+    if (!directMode && !teamSaved) {
       setError("Guarda el equipo de agentes después de aceptar o modificar sus asignaciones.");
       return;
     }
-    if (!projectPath.trim() || !configuredCount) {
+    if (!projectPath.trim() || (!directMode && !configuredCount)) {
       setError("Selecciona el proyecto y habilita al menos un agente para comenzar.");
       return;
     }
@@ -741,7 +779,7 @@ export default function App() {
         method: "POST",
         body: JSON.stringify({
           path: projectPath,
-          instructions, auditorScope: auditorScopeText.trim(),
+          instructions, auditorScope: auditorScopeText.trim(), directMode,
           ...(selectedInstructionFile
             ? { instructionFile: { name: selectedInstructionFile.name, content: selectedInstructionFile.content } }
             : {}),
@@ -750,6 +788,7 @@ export default function App() {
       });
       setExecution(result.execution);
       setWorkThread(result.workflow);
+      void refreshThreadHistory();
       setContinuationText("");
       setAuditorScopeText("");
       setSelectedInstructionFile(null);
@@ -883,7 +922,8 @@ export default function App() {
     : [];
   const nativeGrantBlocked = Boolean(execution?.agents.some(agent => agent.engine === "opencode" &&
     agent.status === "failed" && agent.error?.includes("permisos nativos de este proyecto")));
-  const canStartExecution = Boolean(
+  const canStartDirect = Boolean(apiReady && directSelection && projectPath.trim() && !activeExecution && !executionStarting && !preflightConsumed);
+  const canStartExecution = canStartDirect || Boolean(
     apiReady && analysis && ["accepted", "manual"].includes(recommendationStatus ?? "") &&
     teamSaved && projectPath.trim() && configuredCount > 0 &&
     !activeExecution && !executionStarting && !preflightConsumed
@@ -915,6 +955,19 @@ export default function App() {
   const auditorAutoCount = auditorEvents.filter((event) => event.message.startsWith("Permiso aprobado automáticamente")).length;
   const auditorEscalationCount = execution?.decisionHistory.filter(d => d.kind === "permission").length ?? 0;
   const auditorRiskCount = auditorEvents.filter(event => event.kind === "warning").length;
+  const executionModeSelector = (
+    <label className="direct-mode-selector">
+      <strong>Modo de trabajo</strong>
+      <select aria-label="Modo de trabajo" value={directSelection} onChange={event => setDirectSelection(event.target.value)}
+        disabled={activeExecution || executionStarting || continuationBusy}>
+        <option value="">Fábrica · selección automática de especialistas</option>
+        {favorites.filter(f => f.provider === (f.engine === "claude" ? detectedClaudeProvider : "opencode") && availableEngines.has(f.engine)).map(f => (
+          <option key={f.engine + ":" + f.modelId} value={JSON.stringify([f.engine, f.modelId])}>Directo · {f.engine === "claude" ? "Claude Code" : "OpenCode"} · {f.modelId}</option>
+        ))}
+      </select>
+      <small>{directSelection ? "Consulta directa de solo lectura, sin modificar el equipo guardado." : "Implementación, pruebas, coordinación y revisión según la tarea."}</small>
+    </label>
+  );
   const auditorScopeEditor = (
     <details className="work-config-instructions">
       <summary>Alcance adicional del Auditor (opcional · solo esta ronda)</summary>
@@ -928,7 +981,7 @@ export default function App() {
           disabled={activeExecution||executionStarting||continuationBusy} onChange={event=>{
             const checked=event.currentTarget.checked;
             setAuditorScopeText(previous=>{const lines=previous.split(/\r?\n/).filter(v=>v.trim()&&v.trim()!=="AUDITOR_RESET_NATIVE_PERMISSIONS: yes");if(checked)lines.push("AUDITOR_RESET_NATIVE_PERMISSIONS: yes");return lines.join("\n");});
-          }}/> Revocar permisos nativos guardados de OpenCode de este proyecto, con respaldo (solo si existen; también afecta su CLI).
+          }}/> Revocar permisos nativos guardados del perfil aislado de OpenCode, con respaldo (no afecta la CLI personal).
       </label>
       <label style={{display:"block",margin:"0.5rem 0"}}>
         <input type="checkbox" checked={auditorScopeText.split(/\r?\n/).includes("AUDITOR_DEPENDENCY_COMMAND: npm ci --include=dev --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org")}
@@ -1583,6 +1636,19 @@ export default function App() {
                 {activeExecution ? statusLabels[execution?.run.status ?? "running"] : teamSaved ? "EQUIPO GUARDADO" : "CONFIGURACIÓN PENDIENTE"}
               </span>
             </div>
+            <div className="direct-mode-selector">
+              <label htmlFor="saved-work-thread">Conversaciones guardadas</label>
+              <select id="saved-work-thread" value={workThread?.thread.id ?? ""} disabled={activeExecution || continuationBusy || executionStarting}
+                onChange={event => { if (event.target.value) void openWorkThread(event.target.value); }}>
+                <option value="">Selecciona una conversación</option>
+                {threadHistory.map(thread => <option key={thread.id} value={thread.id}>{new Date(thread.updatedAt).toLocaleDateString("es-CO")} · {thread.objective.replace(/\s+/g, " ").slice(0, 110)}</option>)}
+              </select>
+              <button type="button" className="secondary-button" disabled={activeExecution || continuationBusy || executionStarting} onClick={() => {
+                setWorkThread(null); setExecution(null); setPreflightConsumed(false); setAnalysis(null);
+                setPendingAssignments(null); setRecommendationStatus(null); setContinuationText(""); setAuditorScopeText("");
+                setSelectedInstructionFile(null); setReuseInstructionFileId("");
+              }}>Nueva conversación</button>
+            </div>
             {(!canStartExecution && !preflightConsumed && !activeExecution || activeExecution) && (
               <div className="execution-launch-panel">
                 <div className="execution-launch-copy">
@@ -1604,6 +1670,7 @@ export default function App() {
                       {executionCancelling ? "Cancelando..." : "Detener ejecución"} <span>■</span>
                     </button>
                   )}
+                  {!activeExecution && !preflightConsumed && executionModeSelector}
                   <small>{activeExecution
                     ? "La ejecución está en curso."
                     : "Cuando el equipo esté guardado, la entrada de chat aparecerá aquí."}</small>
@@ -1616,13 +1683,14 @@ export default function App() {
               <section className="factory-conversation factory-conversation-ready" aria-label="Primera instrucción de trabajo">
                 <div className="factory-conversation-heading">
                   <div>
-                    <span className="conversation-kicker">PROYECTO PRECONSULTADO · EQUIPO GUARDADO</span>
+                    <span className="conversation-kicker">{canStartDirect ? "CONSULTA DIRECTA · SOLO LECTURA" : "PROYECTO PRECONSULTADO · EQUIPO GUARDADO"}</span>
                     <h3>¿Qué necesitas que hagamos en este proyecto?</h3>
-                    <p>Cuéntale a la fábrica qué quieres conseguir. OpenCode y Claude Code se coordinarán con el equipo que acabas de validar.</p>
+                    <p>{canStartDirect ? "Consulta el proyecto con el motor elegido sin preconsulta ni cambios en el equipo." : "Cuéntale a la fábrica qué quieres conseguir. Los especialistas se coordinarán según el plan."}</p>
                   </div>
                   <span className="conversation-state is-done"><span />LISTO PARA COMENZAR</span>
                 </div>
                 <form className="conversation-composer" onSubmit={(event) => void submitWorkInstruction(event)}>
+                  {executionModeSelector}
                   <label htmlFor="continuation-instructions">Tu primera instrucción</label>
                   <textarea
                     id="continuation-instructions"
@@ -1734,7 +1802,7 @@ export default function App() {
                                     <TechnicalMarkdown value={message.content} />
                                     {(() => {
                                       const round = workThread?.rounds.find(item => item.run.id === message.runId);
-                                      return round ? <AgentReports execution={round} roleNames={roleNames} /> : null;
+                                      return round ? <><RunUsage execution={round} roleNames={roleNames} /><AgentReports execution={round} roleNames={roleNames} /></> : null;
                                     })()}
                                   </> : <p className="conversation-message-copy">{presentConversationalText(message.content)}</p>}
                                 </article>
@@ -1780,7 +1848,7 @@ export default function App() {
                               {currentSummary.verdict === "completed" ? "COMPLETADO" : currentSummary.verdict === "observations" ? "CON OBSERVACIONES" : "REQUIERE ATENCIÓN"}
                             </span>
                           </div>
-                          <TechnicalMarkdown value={currentSummary.overview} />
+                          <ExecutionAnswer summary={currentSummary} roleNames={roleNames} />
                           {currentSummary.findings.length > 0 && (
                             <div className="conversation-answer-section">
                               <strong>Lo importante que encontramos</strong>
@@ -1793,6 +1861,7 @@ export default function App() {
                               <ul>{currentSummary.nextSteps.map((item, index) => <li key={index}>{item}</li>)}</ul>
                             </div>
                           )}
+                          <RunUsage execution={execution} roleNames={roleNames} />
                           <AgentReports execution={execution} roleNames={roleNames} />
                           <details className="conversation-original-answer">
                             <summary>Ver respuesta completa y datos de consolidación</summary>
@@ -1810,9 +1879,10 @@ export default function App() {
                               {currentSummary.verdict === "completed" ? "COMPLETADO" : currentSummary.verdict === "observations" ? "CON OBSERVACIONES" : "REQUIERE ATENCIÓN"}
                             </span>
                           </div>
-                          <TechnicalMarkdown value={currentSummary.overview} />
+                          <ExecutionAnswer summary={currentSummary} roleNames={roleNames} />
                           {currentSummary.findings.length > 0 && <div className="conversation-answer-section"><strong>Lo importante que encontramos</strong><ul>{currentSummary.findings.map((item, index) => <li key={index}>{item}</li>)}</ul></div>}
                           {currentSummary.nextSteps.length > 0 && <div className="conversation-answer-section"><strong>Cómo podemos continuar</strong><ul>{currentSummary.nextSteps.map((item, index) => <li key={index}>{item}</li>)}</ul></div>}
+                          <RunUsage execution={execution} roleNames={roleNames} />
                           <AgentReports execution={execution} roleNames={roleNames} />
                         </article>
                       );
@@ -1829,11 +1899,12 @@ export default function App() {
 
                   {workThread && execution.run.threadId === workThread.thread.id && (
                     <form className="conversation-composer" onSubmit={(event) => void submitWorkInstruction(event)}>
+                      {executionModeSelector}
                       <label htmlFor="continuation-instructions">¿Qué hacemos a continuación?</label>
                       {nativeGrantBlocked && (
                         <div className="notice" role="alert">
                           <strong>OpenCode bloqueado por permisos nativos guardados</strong>
-                          <span>El Auditor no permite iniciar la sesión mientras existan permisos heredados. Si aceptas revocarlos con respaldo, también cambiarán los permisos de la CLI de este proyecto. No se revocan automáticamente.</span>
+                          <span>El Auditor no permite iniciar la sesión mientras existan permisos heredados. Si aceptas revocarlos con respaldo, solo cambiarán los permisos del perfil aislado de la fábrica. No se revocan automáticamente.</span>
                           <label><input type="checkbox" disabled={activeExecution || continuationBusy}
                             checked={auditorScopeText.split(/\r?\n/).includes("AUDITOR_RESET_NATIVE_PERMISSIONS: yes")}
                             onChange={event => {
@@ -2443,6 +2514,27 @@ function EngineActivityPanel({ engine, execution, roleNames, statusLabels }: Eng
 }
 
 
+function ExecutionAnswer({ summary, roleNames }: { summary: ExecutionSummary; roleNames: Record<string, string> }) {
+  return <>
+    {summary.deliveryStatus && <p className="field-hint" role="status">{summary.deliveryStatus === "partial"
+      ? "Entrega parcial: existen fallos o informes incompletos."
+      : summary.deliveryStatus === "available" ? "Entregables disponibles; la finalización de la ronda no equivale a aceptación funcional del objetivo."
+      : "No hay un entregable original verificable."}</p>}
+    <TechnicalMarkdown value={summary.answer ?? summary.overview} />
+    {Boolean(summary.technicalDeliverables?.length) && <div className="conversation-answer-section">
+      <strong>Entregables técnicos adicionales</strong>
+      {summary.technicalDeliverables?.map(item => <div key={item.sha256}>
+        <small>Fuente: {roleNames[item.agentId] ?? item.agentId}{item.language ? " · " + item.language : ""}</small>
+        <TechnicalMarkdown value={item.markdown} />
+      </div>)}
+    </div>}
+    {summary.answer && !summary.overview.includes(summary.answer) && <details className="conversation-original-answer">
+      <summary>Resumen ejecutivo y observaciones de la ejecución</summary>
+      <TechnicalMarkdown value={summary.overview} />
+    </details>}
+  </>;
+}
+
 function TechnicalMarkdown({ value }: { value: string }) {
   return <div className="technical-markdown">
     <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={{
@@ -2489,6 +2581,29 @@ function PersistedAgentReport({ runId, agent, label, initiallyOpen }: {
       catch { button.textContent = "No se pudo copiar"; }
     }}>Copiar informe original</button><TechnicalMarkdown value={report.content} /></>}
   </details>;
+}
+
+function RunUsage({ execution, roleNames }: { execution: ExecutionData; roleNames: Record<string, string> }) {
+  const receipts = execution.events.filter(event => event.area === "USAGE").flatMap(event => {
+    const agent = execution.agents.find(item => item.id === event.agentRunId);
+    if (!agent) return [];
+    try {
+      const usage = JSON.parse(event.message) as Record<string, unknown>;
+      return [{ agent, usage }];
+    } catch { return []; }
+  });
+  const number = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value.toLocaleString("es-CO") : "—";
+  const duration = execution.run.finishedAt ? Math.round((Date.parse(execution.run.finishedAt) - Date.parse(execution.run.startedAt)) / 1000) : null;
+  return <div className="conversation-answer-section">
+    <strong>Tiempo y consumo medido</strong>
+    <p>{duration === null ? "Ronda en curso." : "Duración de la ronda: " + duration.toLocaleString("es-CO") + " s."}
+      {execution.events.some(event => event.area === "CONTINUITY" && event.kind === "success") ? " Sesión nativa reanudada." : ""}</p>
+    {receipts.length ? <div className="technical-markdown"><table><thead><tr><th>Motor / agente</th><th>Entrada</th><th>Salida</th><th>Caché leída</th><th>Caché escrita</th><th>Razonamiento</th></tr></thead>
+      <tbody>{receipts.map(({ agent, usage }) => <tr key={agent.id}><td>{agent.engine} · {roleNames[agent.agentId] ?? agent.agentId}</td>
+        <td>{number(usage.input)}</td><td>{number(usage.output)}</td><td>{number(usage.cacheRead)}</td><td>{number(usage.cacheWrite)}</td><td>{number(usage.reasoning)}</td></tr>)}</tbody></table></div>
+      : <p>El motor no devolvió métricas verificables de tokens para esta ronda.</p>}
+    <small>Datos declarados por cada motor; la entrada y la caché pueden contabilizarse de forma diferente. No equivalen al coste facturado.</small>
+  </div>;
 }
 
 function AgentReports({ execution, roleNames }: { execution: ExecutionData; roleNames: Record<string, string> }) {

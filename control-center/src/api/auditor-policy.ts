@@ -264,7 +264,7 @@ export function hasExplicitTesterExecutionRequest(instructions: string): boolean
   // must not negate a separate positive Tester authorization. Accept only
   // this closed clause form; other negations and ambiguous subjects remain
   // fail-closed. Do not remove anything addressed to the Tester.
-  const text = normalized.replace(/(^|[.!;\n])\s*(?:el )?implementador (?:solo modifica [a-z0-9_./-]+ y )?no (?:ejecuta|ejecute) (?:las )?pruebas(?=\s*(?:[.!;\n]|$))/g, "$1");
+  const text = normalized.replace(/(^|[.!;\n])\s*(?:el )?implementador (?:(?:solo modifica|modifica (?:solo|solamente|unicamente)) [a-z0-9_./-]+ y )?no (?:ejecuta|ejecute) (?:las )?pruebas(?=\s*(?:[.!;\n]|$))/g, "$1");
   // Questions, quoted examples, conditionals and negated execution are not
   // authority. A standalone positive imperative is required.
   if (/[?¿]/.test(text) || /\b(?:ejemplo|simula|simular|hipotetic|no ejec|sin ejec|no quiero que|no debes?|nunca|evita)\b/.test(text)) return false;

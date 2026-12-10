@@ -10,6 +10,11 @@ export function redactSecrets(value: string): string {
   // URLs from Git remotes may contain a token as username or user:password.
   // Redact userinfo before persistent tool receipts, even on manual approvals.
   let result = value.replace(/\b(https?:\/\/)[^/\s"'<>@]+@/gi, "$1[REDACTED]@");
+  result = result.replace(/(<(?:[\w.-]+:)?(?:password|sessionId|accessToken|refreshToken|clientSecret|apiKey)\b[^>]*>)([\s\S]*?)(<\/(?:[\w.-]+:)?(?:password|sessionId|accessToken|refreshToken|clientSecret|apiKey)\s*>)/gi,
+    (_match, open: string, value: string, close: string) => {
+      const trimmed = value.trim();
+      return open + (/^(?:\{\{[\w.-]+\}\}|\$\{[\w.-]+\}|%s|\[REDACTED\]|)$/.test(trimmed) ? value : "[REDACTED]") + close;
+    });
   for (const pattern of SECRET_TEXT_PATTERNS) {
     result = result.replace(pattern, (...matches: unknown[]) => {
       const prefix = typeof matches[1] === "string" ? matches[1] : "";

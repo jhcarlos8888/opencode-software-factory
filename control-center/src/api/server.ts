@@ -1,3 +1,7 @@
+import { redactSecrets } from "./redaction.js";
+import { planTask } from "./task-planner.js";
+import { requireCanonicalProjectRoot } from "./filesystem-guards.js";
+import { validateDirectMode, directModePlan, directModeAssignments } from "./direct-mode.js";
 import { composeWorkContinuity } from "./work-continuity.js";
 import { discoverProjectTests } from "./auditor-project-tests.js";
 import { diagnosticCatalog } from "./auditor-diagnostic-catalog.js";
@@ -17,7 +21,7 @@ import { loadFactoryAssets, mergeAssignments } from "./factory.js";
 import {
   addWorkMessage, consumeProjectPreflight, createWorkThread, databaseInfo, decideProjectPreflight,
   getClaudeProviderPreference, getExecutionAgentHandoffOutput, getProjectPreferences, getProjectPreflight,
-  getWorkThreadSnapshot, getWorkInstructionFile, listAssignments, listFavoriteModels, recordProjectPreflight, saveAssignments, saveWorkInstructionFile,
+  getWorkThreadSnapshot, getWorkInstructionFile, listWorkThreadHistory, listAssignments, listFavoriteModels, recordProjectPreflight, saveAssignments, saveWorkInstructionFile,
   saveClaudeProviderPreference, saveFavoriteModels, saveProjectPreferences, synchronizeConfiguredClaudeModel,
   updateWorkThreadStatus, recoverMetricsOnlySummaries, getFactoryDatabase,
   listSecurityAuditExecutionRunIds,
@@ -723,11 +727,16 @@ function presentWorkThread(workflow: WorkThreadSnapshot): WorkThreadSnapshot {
     rounds: workflow.rounds.map((round) => ({
       ...round,
       run: { ...round.run, continuityContext: "" },
-      events: round.events.slice(-60).map((event) => ({ ...event, message: event.message.slice(0, 2200) })),
+      events: round.events.filter((event, index) => index >= round.events.length - 60 || ["USAGE", "CONTINUITY"].includes(event.area)).map((event) => ({ ...event, message: event.message.slice(0, 2200) })),
       decisions: []
     }))
   };
 }
+
+app.get("/api/work-threads", async (_request, reply) => {
+  reply.header("Cache-Control", "no-store");
+  return { threads: listWorkThreadHistory().map(thread => ({ ...thread, objective: redactSecrets(thread.objective) })) };
+});
 
 app.get<{ Params: { threadId: string } }>("/api/work-threads/:threadId", async (request, reply) => {
   const workflow = getWorkThreadSnapshot(request.params.threadId);
@@ -768,7 +777,7 @@ app.get<{ Params: { runId: string } }>("/api/executions/:runId", async (request,
   return { execution };
 });
 
-app.post<{ Body: { path?: unknown; instructions?: unknown; instructionFile?: unknown; preflightDepth?: unknown; taskDepth?: unknown; auditorScope?: unknown } }>("/api/executions", async (request, reply) => {
+app.post<{ Body: { path?: unknown; instructions?: unknown; instructionFile?: unknown; preflightDepth?: unknown; taskDepth?: unknown; auditorScope?: unknown; directMode?: unknown } }>("/api/executions", async (request, reply) => {
   let instructionFile;
   try {
     instructionFile = validateInstructionFile(request.body?.instructionFile);
@@ -799,46 +808,59 @@ app.post<{ Body: { path?: unknown; instructions?: unknown; instructionFile?: unk
   if (taskDepth !== undefined && !["quick", "focused", "deep"].includes(String(taskDepth))) {
     return reply.code(400).send({ error: "Profundidad de tarea inválida." });
   }
-  const nonFavorite = findNonFavoriteAssignment(listAssignments().filter((item) => item.enabled));
+  let directMode;
+  try { directMode = validateDirectMode(request.body?.directMode, listFavoriteModels(), getClaudeProviderPreference()); }
+  catch (error) { return reply.code(400).send({ error: error instanceof Error ? error.message : String(error) }); }
+  const nonFavorite = directMode ? undefined : findNonFavoriteAssignment(listAssignments().filter((item) => item.enabled));
   if (nonFavorite) {
     return reply.code(409).send({
       error: `No se puede iniciar: el agente ${nonFavorite.agentId} tiene asignado ${nonFavorite.modelId}, que no está marcado como favorito.`
     });
   }
-  const preflightState = getProjectPreflight(projectPath, String(preflightDepth));
-  if (!preflightState) {
-    return reply.code(409).send({
-      error: "La ruta o profundidad no coinciden con una preconsulta vigente. Ejecuta primero la preconsulta del proyecto."
-    });
-  }
-  if (!preflightState.decision) {
-    return reply.code(409).send({
-      error: "Primero acepta la propuesta automática o registra la configuración manual."
-    });
-  }
-  if (!preflightState.teamSaved) {
-    return reply.code(409).send({
-      error: "Guarda el equipo de agentes después de aceptar la propuesta o elegir la configuración manual."
-    });
-  }
-  if (preflightState.consumed) {
-    return reply.code(409).send({
-      error: "Esta preconsulta ya fue utilizada. Ejecuta una nueva preconsulta para iniciar otra ejecución inicial."
-    });
+  if (directMode) {
+    try {
+      if (await requireCanonicalProjectRoot(projectPath) !== projectPath) throw new Error("Selecciona la ruta canónica del proyecto.");
+      directModeAssignments(listAssignments(), directMode);
+      directModePlan(planTask(effectiveInstructions + (instructionFile ? "\n" + instructionFile.content : "")));
+    } catch (error) { return reply.code(400).send({ error: error instanceof Error ? error.message : String(error) }); }
+  } else {
+    const preflightState = getProjectPreflight(projectPath, String(preflightDepth));
+    if (!preflightState) {
+      return reply.code(409).send({
+        error: "La ruta o profundidad no coinciden con una preconsulta vigente. Ejecuta primero la preconsulta del proyecto."
+      });
+    }
+    if (!preflightState.decision) {
+      return reply.code(409).send({
+        error: "Primero acepta la propuesta automática o registra la configuración manual."
+      });
+    }
+    if (!preflightState.teamSaved) {
+      return reply.code(409).send({
+        error: "Guarda el equipo de agentes después de aceptar la propuesta o elegir la configuración manual."
+      });
+    }
+    if (preflightState.consumed) {
+      return reply.code(409).send({
+        error: "Esta preconsulta ya fue utilizada. Ejecuta una nueva preconsulta para iniciar otra ejecución inicial."
+      });
+    }
   }
   let createdThreadId: string | null = null;
   try {
     // Recheck the project structure, then atomically consume the server-side
     // preflight/decision/team snapshot. Client-side button state is not trusted.
-    const revalidatedProject = await analyzeProject(projectPath, preflightDepth as "quick" | "focused" | "deep");
-    if (revalidatedProject.path !== projectPath) {
-      return reply.code(409).send({
-        error: "La ruta real del proyecto cambió desde la preconsulta. Ejecuta nuevamente la preconsulta y confirma la ruta canónica."
-      });
-    }
-    const preflight = consumeProjectPreflight(projectPath, String(preflightDepth));
-    if (!preflight.consumed) {
-      return reply.code(409).send({ error: preflight.reason ?? "Completa el flujo de preconsulta antes de iniciar." });
+    if (!directMode) {
+      const revalidatedProject = await analyzeProject(projectPath, preflightDepth as "quick" | "focused" | "deep");
+      if (revalidatedProject.path !== projectPath) {
+        return reply.code(409).send({
+          error: "La ruta real del proyecto cambió desde la preconsulta. Ejecuta nuevamente la preconsulta y confirma la ruta canónica."
+        });
+      }
+      const preflight = consumeProjectPreflight(projectPath, String(preflightDepth));
+      if (!preflight.consumed) {
+        return reply.code(409).send({ error: preflight.reason ?? "Completa el flujo de preconsulta antes de iniciar." });
+      }
     }
     saveProjectPreferences(projectPath, "");
     const threadId = randomUUID();
@@ -847,7 +869,7 @@ app.post<{ Body: { path?: unknown; instructions?: unknown; instructionFile?: unk
     const savedFile = instructionFile ? saveWorkInstructionFile(threadId, 1, instructionFile) : null;
     addWorkMessage(threadId, null, 1, "user", effectiveInstructions, "initial-instruction");
     const result = await startExecution(projectPath, effectiveInstructions, factoryRoot, taskDepth as "quick" | "focused" | "deep" | undefined, {
-      threadId, roundNumber: 1, auditorScope,
+      threadId, roundNumber: 1, auditorScope, directMode,
       instructionFileContext: savedFile ? formatInstructionFilePrompt([savedFile]) : "",
       instructionFilePlanningText: savedFile?.content ?? "",
       instructionFileMetadata: savedFile
@@ -870,7 +892,7 @@ app.post<{ Body: { path?: unknown; instructions?: unknown; instructionFile?: unk
 
 app.post<{
   Params: { threadId: string };
-  Body: { instructions?: unknown; instructionFile?: unknown; reuseInstructionFileId?: unknown; taskDepth?: unknown; auditorScope?: unknown };
+  Body: { instructions?: unknown; instructionFile?: unknown; reuseInstructionFileId?: unknown; taskDepth?: unknown; auditorScope?: unknown; directMode?: unknown };
 }>("/api/work-threads/:threadId/continue", async (request, reply) => {
   const workflow = getWorkThreadSnapshot(request.params.threadId);
   if (!workflow) return reply.code(404).send({ error: "Proceso de trabajo no encontrado." });
@@ -917,11 +939,20 @@ app.post<{
   if (taskDepth !== undefined && !["quick", "focused", "deep"].includes(String(taskDepth))) {
     return reply.code(400).send({ error: "Profundidad de tarea inválida." });
   }
-  const nonFavorite = findNonFavoriteAssignment(listAssignments().filter((item) => item.enabled));
+  let directMode;
+  try { directMode = validateDirectMode(request.body?.directMode, listFavoriteModels(), getClaudeProviderPreference()); }
+  catch (error) { return reply.code(400).send({ error: error instanceof Error ? error.message : String(error) }); }
+  const nonFavorite = directMode ? undefined : findNonFavoriteAssignment(listAssignments().filter((item) => item.enabled));
   if (nonFavorite) {
     return reply.code(409).send({
       error: `No se puede continuar: el agente ${nonFavorite.agentId} tiene asignado ${nonFavorite.modelId}, que no está marcado como favorito.`
     });
+  }
+  if (directMode) {
+    try {
+      directModeAssignments(listAssignments(), directMode);
+      directModePlan(planTask(effectiveInstructions + "\n" + (instructionFile?.content ?? reusedFile?.content ?? "")));
+    } catch (error) { return reply.code(400).send({ error: error instanceof Error ? error.message : String(error) }); }
   }
   const latestRecordedNumber = Math.max(
     latestRound?.run.roundNumber ?? 0,
@@ -944,7 +975,7 @@ app.post<{
       factoryRoot,
       taskDepth as "quick" | "focused" | "deep" | undefined,
       {
-        threadId: request.params.threadId, roundNumber, continuityContext, auditorScope,
+        threadId: request.params.threadId, roundNumber, continuityContext, auditorScope, directMode,
         instructionFileContext: savedFile ? formatInstructionFilePrompt([savedFile]) : "",
         instructionFilePlanningText: savedFile?.content ?? "",
         instructionFileMetadata: savedFile

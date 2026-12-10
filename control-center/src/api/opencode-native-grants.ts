@@ -26,7 +26,7 @@ export function nativeResetRequested(scope:string):boolean{return scope.split(/\
 export async function ensureNativeGrantBoundary(request:Request,projectID:string,root:string,options:{reset:boolean;backupDir:string}):Promise<{revoked:number;backup?:string}>{
   const grants=await listNativeSavedPermissions(request,projectID);
   if(!grants.length)return {revoked:0};
-  if(!options.reset)throw new Error("OpenCode conserva "+grants.length+" permisos nativos de este proyecto. Para evitar que eludan al Auditor, activa la revocación respaldada de permisos nativos en el alcance adicional e inicia otra ronda.");
+  if(!options.reset)throw new Error("OpenCode conserva "+grants.length+" permisos nativos de este proyecto en el perfil de la fábrica. Para evitar que eludan al Auditor, activa la revocación respaldada de permisos nativos en el alcance adicional e inicia otra ronda.");
   // No reset for a shared/global native project or a worktree other than the
   // exact, canonical project selected by the operator.
   if(!/^[0-9a-f]{40}$/.test(projectID)||await realpath(root)!==root)

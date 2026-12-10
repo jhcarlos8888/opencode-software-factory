@@ -1,3 +1,4 @@
+import { factoryOpenCodeDatabasePath } from "./opencode-environment.js";
 /** Internal durable evidence ledger. Separate from full audit and remediation
  * closure. Only the server-owned publication gate can certify a fix. */
 import {createHash} from "node:crypto";
@@ -220,7 +221,7 @@ function focusedUsage(db:DatabaseSync,runId:string,entries:AttemptRow[],database
   }finally{try{local?.close();}catch{}}
   return result;
 }
-export function getFocusedVerificationLedger(db:DatabaseSync,runId:string,databasePath=join(process.env.XDG_DATA_HOME||join(homedir(),".local","share"),"opencode","opencode.db")){
+export function getFocusedVerificationLedger(db:DatabaseSync,runId:string,databasePath=factoryOpenCodeDatabasePath()){
   const row=getRun(db,runId),entries=attempts(db,runId),usage=focusedUsage(db,runId,entries,databasePath);
   return {executionRunId:row.execution_run_id,plan:getPlan(row),status:row.status,reason:row.reason,createdAt:row.created_at,finishedAt:row.finished_at,
     attempts:entries.map(a=>({instanceId:a.instance_id,ordinal:a.ordinal,agentId:a.agent_id,engine:a.engine,modelId:a.model_id,status:a.status,

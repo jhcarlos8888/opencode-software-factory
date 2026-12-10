@@ -2681,3 +2681,6 @@ textarea::placeholder { color: #777f8b; }
 .technical-code > button { margin-bottom: .25em; }
 .technical-markdown .technical-code pre { max-height: none; overflow-x: auto; white-space: pre; overflow-wrap: normal; padding: 12px; font-size: 12px; background: #80808012; color: inherit; }
 .technical-markdown code { font-family: ui-monospace, monospace; }
+
+.direct-mode-selector { display: flex; flex-direction: column; gap: 6px; margin: 0 0 12px; }
+.direct-mode-selector select { max-width: 100%; padding: 8px; border-radius: 6px; }

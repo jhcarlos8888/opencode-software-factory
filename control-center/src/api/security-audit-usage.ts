@@ -1,3 +1,4 @@
+import { factoryOpenCodeDatabasePath } from "./opencode-environment.js";
 import { DatabaseSync } from "node:sqlite";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -64,7 +65,7 @@ export function openCodeSessionUsage(db: DatabaseSync, invocation: Pick<Security
     partial:invocation.outcome !== "succeeded"};
 }
 export function auditInvocationUsage(factoryDb: DatabaseSync, invocations: readonly SecurityAuditInvocationRow[],
-    databasePath = join(process.env.XDG_DATA_HOME || join(homedir(),".local","share"),"opencode","opencode.db")): Map<string,AuditTokenUsage> {
+    databasePath = factoryOpenCodeDatabasePath()): Map<string,AuditTokenUsage> {
   const output = new Map<string,AuditTokenUsage>();
   let local: DatabaseSync | null = null;
   const counts = new Map<string,number>();

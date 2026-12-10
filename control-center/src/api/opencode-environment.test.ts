@@ -40,3 +40,25 @@ test("Bun is appended only from the installed executable and does not override i
     assert.equal(appendInstalledBunPath("/usr/bin",home,":"),"/usr/bin");
   } finally {rmSync(home,{recursive:true,force:true});}
 });
+
+
+test("isolated XDG state is private and refuses symlinks", async () => {
+  const { mkdtemp, stat, rm, symlink, mkdir, realpath } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { prepareFactoryOpenCodeEnvironment } = await import("./opencode-environment.js");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "factory-oc-profile-")));
+  try {
+    const env = await prepareFactoryOpenCodeEnvironment(root);
+    for (const path of Object.values(env)) {
+      assert.ok(path.startsWith(root + "/control-center/opencode-profile/"));
+      assert.equal((await stat(path)).mode & 0o777, 0o700);
+    }
+    assert.deepEqual(await prepareFactoryOpenCodeEnvironment(root), env);
+    await rm(env.XDG_DATA_HOME!, { recursive: true });
+    const external = join(root, "external");
+    await mkdir(external);
+    await symlink(external, env.XDG_DATA_HOME!);
+    await assert.rejects(prepareFactoryOpenCodeEnvironment(root), /no seguro/);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

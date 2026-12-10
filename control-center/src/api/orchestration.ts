@@ -121,7 +121,17 @@ export interface ApprovalAuditEvent {
   agentRunId: string | null;
 }
 
+export interface TechnicalDeliverable {
+  agentId: string;
+  language: string;
+  markdown: string;
+  sha256: string;
+}
 export interface ExecutionSummary {
+  /** Full verified response, distinct from the bounded executive summary. */
+  answer?: string;
+  technicalDeliverables?: TechnicalDeliverable[];
+  deliveryStatus?: "available" | "partial" | "unverified";
   verdict: "completed" | "observations" | "failed";
   headline: string;
   overview: string;
@@ -711,11 +721,58 @@ export function consolidateSpecialistReports(results: AgentResult[], integrity: 
   };
 }
 
+/** Extract only complete Markdown fences, keeping their original bytes.
+ * Never reconstruct a cut code block or treat a truncated report as complete. */
+export function collectTechnicalDeliverables(reports: AgentResult[], primaryAnswer = ""): TechnicalDeliverable[] {
+  const collected: TechnicalDeliverable[] = [], seen = new Set<string>();
+  for (const result of reports) {
+    if (result.status !== "succeeded" || !result.handoffOutput || result.handoffOutput.truncated) continue;
+    const lines = result.handoffOutput.content.split("\n");
+    let start = -1, fence = "", language = "";
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!.replace(/\r$/, "");
+      if (start < 0) {
+        const opener = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/.exec(line);
+        if (!opener) continue;
+        fence = opener[1]!;
+        language = opener[2]!.trim().split(/\s+/)[0] ?? "";
+        start = i;
+      } else {
+        const closer = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+        if (!closer || closer[1]![0] !== fence[0] || closer[1]!.length < fence.length) continue;
+        const markdown = lines.slice(start, i + 1).join("\n");
+        const body = lines.slice(start + 1, i).join("\n");
+        const digest = createHash("sha256").update(language + "\0" + body, "utf8").digest("hex");
+        if (body.trim() && !seen.has(digest) && !primaryAnswer.includes(markdown)) {
+          collected.push({ agentId: result.agentId, language, markdown, sha256: digest });
+          seen.add(digest);
+        }
+        start = -1;
+      }
+    }
+  }
+  return collected;
+}
+
+function reportBody(report: AgentResult): string {
+  const content = report.handoffOutput!.content;
+  // Remove only the canonical envelope lines; preserve technical contents.
+  const lines = content.split(/\r?\n/);
+  if (lines[0]?.trim() === report.handoffId) lines.shift();
+  while (lines[0]?.trim() === "") lines.shift();
+  if (lines[0]?.startsWith("[Identificador añadido por el orquestador:")) lines.shift();
+  return lines.join("\n").trim();
+}
+
 /** One formatter for both live completion and historical summary recovery. */
 export function formatRoundSummaryMessage(roundNumber: number, status: string, summary: ExecutionSummary): string {
   return [
     "Ronda " + roundNumber + " · " + status,
-    summary.headline, summary.overview,
+    summary.headline, summary.answer ?? summary.overview,
+    summary.answer && summary.deliveryStatus === "partial" ? "Entrega parcial: existen fallos o limitaciones; consulta el registro y el resumen." : "",
+    summary.technicalDeliverables?.length ? "Entregables técnicos adicionales:\n\n" + summary.technicalDeliverables.map(item =>
+      "Fuente: " + (REPORT_ROLE_LABELS[item.agentId] ?? item.agentId) + "\n\n" + item.markdown).join("\n\n") : "",
+    summary.answer && summary.overview && !summary.overview.includes(summary.answer) ? "Resumen de ejecución:\n" + summary.overview : "",
     summary.findings.length ? "Hallazgos:\n" + summary.findings.map(x => "- " + x).join("\n") : "",
     summary.nextSteps.length ? "Siguientes pasos:\n" + summary.nextSteps.map(x => "- " + x).join("\n") : ""
   ].filter(Boolean).join("\n\n");
@@ -729,6 +786,7 @@ export function buildExecutionSummary(input: {
   decisions?: ApprovalAuditDecision[];
   approvalEvents?: ApprovalAuditEvent[];
   generatedAt?: string;
+  plannedAgentIds?: readonly string[];
   /**
    * Campo ADITIVO de la modalidad security-audit: el outcome real del run.
    * Un outcome no `complete` fuerza un veredicto fallido con mensaje
@@ -796,6 +854,7 @@ export function buildExecutionSummary(input: {
   const arbiterNextSteps = extractNextSteps(nextStepsSection);
   const findings = arbiterFindings.length ? arbiterFindings : specialistSummary.findings;
   const nextSteps = arbiterNextSteps.length ? arbiterNextSteps : specialistSummary.nextSteps;
+  const unexpectedSkipped = input.plannedAgentIds ? skipped.filter(id => input.plannedAgentIds!.includes(id)) : skipped;
   const failedPipeline = failed.length > 0;
   const collaborationIncomplete = collaborationExpected && (!collaborationVerified || !concurrentCrossEngineVerified);
   const approvalAuditIncomplete = approvals.pending > 0 || approvals.responding > 0 || approvals.orphaned > 0;
@@ -810,7 +869,7 @@ export function buildExecutionSummary(input: {
         ": la pasada quedó parcial, la cobertura NO está declarada y los resultados son parciales.";
   const verdict: ExecutionSummary["verdict"] =
     auditNotComplete || failedPipeline || mandatoryUnavailable ? "failed" :
-      skipped.length > 0 || collaborationIncomplete || integrity.status === "observations" || approvalAuditIncomplete ? "observations" : "completed";
+      unexpectedSkipped.length > 0 || collaborationIncomplete || integrity.status === "observations" || approvalAuditIncomplete ? "observations" : "completed";
   const skippedText = skipped.length ? ` Agentes deshabilitados u omitidos: ${skipped.join(", ")}.` : "";
   const missingText = missingExpected.length ? ` No hay registro de: ${missingExpected.join(", ")}.` : "";
   const collaborationDescription = collaborationExpected
@@ -828,7 +887,18 @@ export function buildExecutionSummary(input: {
       verdict === "observations" ? "Ejecución completada con observaciones" : "Objetivo de integración no cumplido";
   const baseOverview = executive || specialistSummary.overview || (fallback + " No se dispone de un informe de contenido válido para resumir; estas métricas no acreditan el cumplimiento funcional.");
   const overview = auditNote ? auditNote + (baseOverview ? "\n\n" + baseOverview : "") : baseOverview;
+  const validReports = input.securityAudit ? [] : input.results.filter(result =>
+    agents.some(agent => agent.agentId === result.agentId && agent.status === "succeeded") &&
+    result.status === "succeeded" && result.handoffOutput && !result.handoffOutput.truncated &&
+    !integrity.invalidReports.includes(result.agentId) && !integrity.missingReports.includes(result.agentId));
+  const primary = validReports.find(report => report.agentId === "cloud-arbiter") ??
+    (validReports.length === 1 ? validReports[0] : undefined);
+  const answer = primary ? reportBody(primary) : undefined;
+  const technicalDeliverables = collectTechnicalDeliverables(validReports, answer ?? overview);
+  const deliveryStatus = verdict === "failed" || integrity.truncatedReports.length || integrity.invalidReports.length || integrity.missingReports.length
+    ? "partial" : validReports.length ? "available" : "unverified";
   return {
+    ...(input.securityAudit ? {} : { answer, technicalDeliverables, deliveryStatus }),
     verdict,
     headline,
     overview,

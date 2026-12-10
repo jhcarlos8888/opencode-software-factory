@@ -1,3 +1,4 @@
+import { validateDirectMode, directModePlan, directModeAssignments, directResumeSession, openCodeMessageIds, onlyNewOpenCodeMessages, verifyDirectOpenCodeSession, openCodeTurnUsage, type DirectMode } from "./direct-mode.js";
 import { diagnosticCatalog } from "./auditor-diagnostic-catalog.js";
 import { testCatalog, mandatoryTestCommands } from "./auditor-test-recipes.js";
 import { validateFocusedOpenCodeEvidence, focusedClaudeTool, focusedNativeReadLines, rememberFocusedNativeRead, selectFocusedNativeSourceChecks, requireFocusedReadEvidence, type FocusedNativeReadMap, type FocusedNativeSourceCheck } from "./security-audit-focused-native.js";
@@ -32,7 +33,7 @@ import { classifyClaudeSdkLog } from "./claude-log-classifier.js";
 import { classifyOpenCodeServerLog } from "./opencode-log-classifier.js";
 import { validateOpenCodeTurnResult } from "./opencode-turn-result.js";
 import { retryOpenCodeRead } from "./opencode-request-retry.js";
-import { buildOpenCodeChildPath, appendInstalledBunPath } from "./opencode-environment.js";
+import { buildOpenCodeChildPath, appendInstalledBunPath, prepareFactoryOpenCodeEnvironment } from "./opencode-environment.js";
 import { workInstructionLimitError } from "./work-instruction-limit.js";
 import { ensureNativeGrantBoundary, listNativeSavedPermissions, nativeResetRequested } from "./opencode-native-grants.js";
 import { nativeSegmentResources, validateCapabilityScopeInput } from "./auditor-capabilities.js";
@@ -46,7 +47,7 @@ import {
 } from "./orchestration.js";
 import {
   addExecutionEvent, addWorkMessage, createExecutionDecision, createExecutionRecords, getClaudeProviderPreference,
-  getExecutionApprovalEvents, getExecutionShellToolEvents, getExecutionDecision, getExecutionRunStatus, getExecutionSnapshot, getLatestExecutionId, listAssignments, listFavoriteModels,
+  getExecutionApprovalEvents, getExecutionShellToolEvents, getExecutionDecision, getExecutionRunStatus, getExecutionSnapshot, getLatestExecutionId, getWorkThreadSnapshot, listAssignments, listFavoriteModels,
   listSecurityAuditExecutionRunIds,
   claimExecutionDecision, markUnfinishedExecutionsInterrupted, orphanExecutionDecisions, orphanExecutionDecisionsForAgent,
   releaseExecutionDecisionClaim, resolveExecutionDecision, updateExecutionAgent, updateExecutionRun, updateExecutionSummary,
@@ -54,7 +55,7 @@ import {
   type AgentAssignment, type EngineId, type ExecutionAgentRecord, type ExecutionDecisionRecord,
   type ExecutionSnapshot, type ExecutionStatus
 } from "./database.js";
-import { storeClaudeAuditUsage } from "./security-audit-usage.js";
+import { storeClaudeAuditUsage, claudeResultUsage } from "./security-audit-usage.js";
 import { recoverFocusedVerificationLedgers,beginFocusedVerificationLedger,chargeFocusedVerificationAttempt,recordFocusedEngineResult,acceptFocusedVerificationReceipt,finishFocusedVerificationLedger,publishFocusedVerification,storeFocusedClaudeUsage } from "./security-audit-focused-ledger.js";
 import { prepareFocusedRevalidation,type FocusedRevalidationPlan } from "./security-audit-focused-revalidation.js";
 import { runFocusedVerification,type FocusedVerificationResult } from "./security-audit-focused-runner.js";
@@ -94,6 +95,7 @@ type OpenCodeRuntime = {
 type PendingResolver = (answer: DecisionAnswer) => void;
 type RuntimeState = {
   runId: string;
+  resumeSessionId?: string;
   cancelled: boolean;
   cancelReason?: string;
   decisionTimers?: Map<string, ReturnType<typeof setTimeout>>;
@@ -185,6 +187,7 @@ async function freePort(): Promise<number> {
 }
 
 async function startOpenCodeRuntime(projectPath: string, factoryRoot: string, runId: string, sourceOnly = false, focusedPaths?: readonly string[]): Promise<OpenCodeRuntime> {
+  const isolatedEnv = await prepareFactoryOpenCodeEnvironment(process.env.FACTORY_STATE_DIR ?? join(homedir(), ".local", "state", "opencode-software-factory"));
   let configPath = join(factoryRoot, "opencode.json");
   let privateConfigDir: string | null = null;
   if (sourceOnly) {
@@ -226,6 +229,7 @@ async function startOpenCodeRuntime(projectPath: string, factoryRoot: string, ru
     cwd: privateConfigDir ?? factoryRoot,
     env: {
       ...process.env,
+      ...isolatedEnv,
       PATH: childPath,
       OPENCODE_CONFIG: configPath,
       OPENCODE_CONFIG_DIR: join(privateConfigDir ?? factoryRoot, ".opencode"),
@@ -268,7 +272,7 @@ async function startOpenCodeRuntime(projectPath: string, factoryRoot: string, ru
       try {
         const response = await fetch(baseUrl + "/api/info", { headers: { Authorization: auth }, signal: AbortSignal.timeout(1500) });
         if (response.ok) {
-          addLog(runId, "OPENCODE-SERVER", "success", "Servidor local aislado de OpenCode disponible en localhost.");
+          addLog(runId, "OPENCODE-SERVER", "success", "Servidor local aislado de OpenCode disponible en localhost; perfil XDG propio de la fábrica.");
           const runtime: OpenCodeRuntime = {
             child, baseUrl, password, sessions: new Map(), filesystemReadyProjects: new Set(), closing: false, sourceOnly, sessionRoot: privateConfigDir
           };
@@ -645,15 +649,17 @@ async function pollOpenCodeAgent(
   agent: AgentInput,
   sessionId: string,
   seenParts: Set<string>,
-  seenForms: Set<string>
+  seenForms: Set<string>,
+  previousMessages?: ReadonlySet<string>
 ): Promise<string> {
   const runtime = state.openCode;
   if (!runtime) throw new Error("El servidor OpenCode de esta ejecución no está disponible.");
-  const [messages, permissions, forms] = await Promise.all([
+  const [rawMessages, permissions, forms] = await Promise.all([
     openCodeRequest<unknown>(runtime, "GET", `/api/session/${encodeURIComponent(sessionId)}/message`).catch(() => null),
     openCodeRequest<unknown>(runtime, "GET", `/api/session/${encodeURIComponent(sessionId)}/permission`).catch(() => null),
     openCodeRequest<unknown>(runtime, "GET", `/api/session/${encodeURIComponent(sessionId)}/form`).catch(() => null)
   ]);
+  const messages = previousMessages ? onlyNewOpenCodeMessages(rawMessages, previousMessages) : rawMessages;
   if(state.cancelled) return "";
   const nativeProject=runtime.nativeProjects?.get(sessionId);
   if(!nativeProject||Date.now()-(runtime.nativeGrantCheckedAt?.get(nativeProject)??0)>=5000){
@@ -690,7 +696,7 @@ async function pollOpenCodeAgent(
       if (retry) await new Promise(resolve => setTimeout(resolve, 150 * retry));
       const refreshedMessages = await openCodeRequest<unknown>(runtime, "GET",
         "/api/session/" + encodeURIComponent(sessionId) + "/message", undefined, 3000).catch(() => null);
-      nativeInput = findNativeGitToolInput(refreshedMessages, request);
+      nativeInput = findNativeGitToolInput(previousMessages ? onlyNewOpenCodeMessages(refreshedMessages, previousMessages) : refreshedMessages, request);
     }
     if (state.securityAuditRunId || state.focusedPaths) {
       const action = String(request.action ?? request.permission ?? "");
@@ -832,11 +838,15 @@ async function runOpenCodeAgent(
   // Do not silently fall back to OpenCode's default agent. The runtime startup
   // gate has already verified this custom agent and its mode. If it disappears
   // between startup and session creation, fail closed with the provider error.
-  const session = await openCodeRequest<Record<string, unknown>>(
-    runtime, "POST", "/api/session", sessionPayload
-  );
-  const sessionData = session.data && typeof session.data === "object" ? session.data as Record<string, unknown> : session;
+  const resumeId = state.resumeSessionId;
+  const session = resumeId
+    ? await openCodeRequest<Record<string, unknown>>(runtime, "GET", "/api/session/" + encodeURIComponent(resumeId))
+    : await openCodeRequest<Record<string, unknown>>(runtime, "POST", "/api/session", sessionPayload);
+  const sessionData = resumeId
+    ? verifyDirectOpenCodeSession(session, resumeId, projectPath, { engine: "opencode", modelId: agent.modelId }, sessionPayload.permissions)
+    : session.data && typeof session.data === "object" ? session.data as Record<string, unknown> : session;
   const sessionId = String(sessionData.id ?? "");
+  let previousMessages: Set<string> | undefined;
   if (!sessionId) throw new Error("OpenCode creó una sesión sin devolver su identificador.");
   try {
     await waitForFactoryFilesystemMcp(runtime, projectPath, state.runId);
@@ -857,8 +867,19 @@ async function runOpenCodeAgent(
     const pending=(runtime.nativeBoundaryQueue??Promise.resolve()).catch(() => undefined).then(check);
     runtime.nativeBoundaryQueue=pending;
     await pending;
+    if (resumeId) {
+      const [history, grants, forms] = await Promise.all(["message", "permission", "form"].map(resource =>
+        openCodeRequest<unknown>(runtime, "GET", "/api/session/" + encodeURIComponent(sessionId) + "/" + resource)));
+      if (!Array.isArray(grants) && !Array.isArray((grants as { data?: unknown } | null)?.data) ||
+          !Array.isArray(forms) && !Array.isArray((forms as { data?: unknown } | null)?.data) ||
+          parseOpenCodeData(grants).length || parseOpenCodeData(forms).length)
+        throw new Error("La sesión anterior tiene solicitudes pendientes o no verificables; no se reanuda.");
+      previousMessages = openCodeMessageIds(history);
+      if (!previousMessages.size) throw new Error("La sesión anterior no contiene historial verificable.");
+      addLog(state.runId, "CONTINUITY", "success", "Sesión nativa OpenCode reanudada; solo los mensajes nuevos pertenecen a esta ronda.", agent.id);
+    }
   } catch (error) {
-    await openCodeRequest<unknown>(
+    if (!resumeId) await openCodeRequest<unknown>(
       runtime, "DELETE", "/api/session/" + encodeURIComponent(sessionId)
     ).catch(() => undefined);
     throw error;
@@ -890,7 +911,7 @@ async function runOpenCodeAgent(
   // permission requests remain visible in the Control Center.
   while (!waitDone && !state.cancelled && !state.focusedController?.signal.aborted) {
     try {
-      lastText = await pollOpenCodeAgent(state, agent, sessionId, seenParts, seenForms) || lastText;
+      lastText = await pollOpenCodeAgent(state, agent, sessionId, seenParts, seenForms, previousMessages) || lastText;
     } catch (error) {
       addLog(state.runId, agent.agentId.toUpperCase(), "warning", `No fue posible actualizar el flujo de eventos: ${error instanceof Error ? error.message : String(error)}`, agent.id);
     }
@@ -903,7 +924,7 @@ async function runOpenCodeAgent(
   }
   await waitPromise;
   if (waitError) throw waitError;
-  lastText = await pollOpenCodeAgent(state, agent, sessionId, seenParts, seenForms) || lastText;
+  lastText = await pollOpenCodeAgent(state, agent, sessionId, seenParts, seenForms, previousMessages) || lastText;
   // Server-wide diagnostics are not scoped to this agent session. A models.dev
   // refresh timeout may occur while the assistant finishes successfully. Do not
   // convert arbitrary ERROR logs into a failed handoff: the session wait result
@@ -914,7 +935,12 @@ async function runOpenCodeAgent(
   const rejectedPermission = getExecutionSnapshot(state.runId)?.decisionHistory.some(item =>
     item.kind === "permission" && item.status === "rejected" &&
     item.engine === "opencode" && item.agentRunId === agent.id && item.engineSessionId === sessionId) ?? false;
-  validateOpenCodeTurnResult(lastText, sessionMessages, { rejectedPermission });
+  validateOpenCodeTurnResult(lastText, previousMessages ? onlyNewOpenCodeMessages(sessionMessages, previousMessages) : sessionMessages, { rejectedPermission });
+  try {
+    const after = await openCodeRequest<Record<string, unknown>>(runtime, "GET", "/api/session/" + encodeURIComponent(sessionId), undefined, 5000);
+    const usage = openCodeTurnUsage(sessionData, after.data ?? after);
+    if (usage) addLog(state.runId, "USAGE", "info", JSON.stringify(usage), agent.id);
+  } catch { /* Optional token metrics must never fail an otherwise valid turn. */ }
   if(state.focusedPaths) state.focusedNativeSourceChecks=validateFocusedOpenCodeEvidence(sessionMessages,state.focusedPaths,lastText);
   return lastText;
 }
@@ -1140,6 +1166,20 @@ function makeAgentPrompt(
   instructionFileContext = ""
 ): string {
   const nl = String.fromCharCode(10);
+  if (getExecutionSnapshot(agent.runId)?.run.configurationSnapshot?.directMode) {
+    return [
+      "Consulta directa de solo lectura de la fábrica. Responde en español.",
+      "Identidad de esta ronda: " + handoffId + " · ejecución " + agent.runId + " · agente " + agent.agentId,
+      "Escribe exactamente " + handoffId + " en la primera línea de tu respuesta final. Después responde directamente a la consulta, sin informe burocrático ni secciones obligatorias.",
+      "Lee únicamente las fuentes necesarias con factory_filesystem. No ejecutes comandos, no escribas, no delegues ni solicites ampliar permisos. No leas secretos ni los incluyas en la respuesta. Distingue evidencia comprobada de hipótesis.",
+      "Entrega todos los artefactos solicitados completos, con bloques Markdown para XML, JSON, SQL o cURL; no sustituyas un entregable por un resumen. Si falta un valor sensible, utiliza un marcador explícito. Si no hace falta leer archivos, responde sin herramientas.",
+      "CONTEXTO DEL PROYECTO Y CONVERSACIÓN:",
+      projectContext,
+      instructionFileContext,
+      "INSTRUCCIÓN ACTUAL DEL USUARIO:",
+      instructions
+    ].filter(Boolean).join(nl);
+  }
   const roleNames: Record<string, string> = {
     architect: "Architect / arquitectura y planificación",
     build: "Build / configuración de construcción, dependencias y empaquetado",
@@ -1225,6 +1265,8 @@ function makeAgentPrompt(
     "VERIFICACIÓN: usa el wrapper ./gradlew test, build o check con --console=plain y --rerun-tasks cuando corresponda, desde la raíz del proyecto, sin exportar variables si el entorno ya está configurado. Para contar resultados JUnit usa el MCP factory_filesystem summarize_junit con la lista de módulos relativos (incluye . si procede); no ejecutes Python, JShell ni pipelines ls/sed para contar informes. Distingue informes existentes de pruebas recién ejecutadas. Si limitas la salida Gradle con tail, usa inmediatamente echo \"EXIT_CODE=${PIPESTATUS[0]}\" y verifica los informes JUnit; sin ese dato no declares éxito por el código del filtro.",
     "",
     "PROTOCOLO DE ENTREGA:",
+    ...(getExecutionSnapshot(agent.runId)?.run.configurationSnapshot?.directMode
+      ? ["MODO DIRECTO: responde primero al usuario, no construyas un informe de arquitectura innecesario. Entrega completos los ejemplos, XML, JSON, SQL, cURL u otros artefactos que solicite; usa bloques Markdown con su lenguaje. Si la petición implica cambios o ejecución, explica que este modo es solo lectura. Conserva el identificador canónico obligatorio."] : []),
     "PRIMERA LÍNEA CANÓNICA: escribe exactamente " + handoffId + " (sin #, prefijos, espacios ni texto previo). Después indica agente, motor, modelo, INBOUND con los IDs exactos recibidos (" + expectedInbound + "), herramientas, hallazgos, discrepancias y recomendaciones.",
     "Después del identificador incluye secciones Markdown ## RESUMEN EJECUTIVO, ## HALLAZGOS CLAVE, ## VERIFICACIONES EJECUTADAS y ## PRÓXIMOS PASOS. En el resumen responde directamente al objetivo de esta ronda: qué se hizo, qué no se hizo, qué cambió realmente y qué queda pendiente. Si solo analizaste, dilo. No confundas pruebas verdes de un contrato anterior con cumplimiento del nuevo requisito.",
     "Para verificar Git usa consultas de metadatos acotadas del proyecto (status, rev-parse, show --stat, ls-remote de origin). No consultes configuraciones --global/--system, credenciales ni reglas URL generales; si el remoto no confirma la rama, informa la discrepancia con la evidencia disponible en vez de repetir consultas equivalentes. Para Git usa git add con rutas individuales, git commit -m con mensaje literal o heredoc EOF citado y git push sin opciones solo si el usuario lo solicita expresamente; no uses git add . ni cambies de destino. No incluyas frases de progreso antes de la primera línea de la respuesta final. No solicites dangerouslyDisableSandbox; usa el entorno permitido. No inventes handoffs. Usa solamente los IDs enumerados aquí. No declares ausentes agentes basándote solo en informes anteriores: los registros de ejecución son la fuente de verdad.",
@@ -1315,6 +1357,7 @@ async function runClaudeAgent(
     prompt,
     options: {
       cwd: projectPath,
+      ...(state.resumeSessionId ? { resume: state.resumeSessionId } : {}),
       env: { ...process.env, ...(localClaudeConfig?.env ?? {}), PATH: appendInstalledBunPath(localClaudeConfig?.env?.PATH ?? process.env.PATH) },
       model: agent.modelId,
       // Read-only is enforced by disallowedTools and the PreToolUse path guard.
@@ -1522,7 +1565,12 @@ async function runClaudeAgent(
       const record = message as unknown as Record<string, unknown>;
       const messageSessionId = typeof record.session_id === "string" ? record.session_id : null;
       if (messageSessionId && messageSessionId !== sessionId) {
+        if (state.resumeSessionId && messageSessionId !== state.resumeSessionId) {
+          controller.abort();
+          throw new Error("Claude Code no reanudó la sesión nativa esperada.");
+        }
         sessionId = messageSessionId;
+        if (state.resumeSessionId) addLog(state.runId, "CONTINUITY", "success", "Sesión nativa Claude Code reanudada.", agent.id);
         if (state.securityAuditRunId) setSecurityAuditInvocationSession(getFactoryDatabase(), agent.id, sessionId);
         updateExecutionAgent(agent.id, { sessionId });
         addLog(state.runId, agent.agentId.toUpperCase(), "info", `Sesión Claude Code: ${sessionId}.`, agent.id);
@@ -1544,6 +1592,8 @@ async function runClaudeAgent(
           }
         }
       } else if (record.type === "result") {
+        const usage = claudeResultUsage(record);
+        if (usage && sessionId) addLog(state.runId, "USAGE", "info", JSON.stringify(usage), agent.id);
         if (state.securityAuditRunId && sessionId) {
           try { storeClaudeAuditUsage(getFactoryDatabase(), agent.id, sessionId, record); }
           catch { /* Optional SDK usage never changes the invocation outcome. */ }
@@ -1683,21 +1733,22 @@ async function executeRun(
       : taskPlan.depth === "focused"
         ? "INVESTIGACIÓN FOCALIZADA: identifica el módulo relacionado y sigue sus dependencias directas. Evita explorar áreas no relacionadas."
         : "INVESTIGACIÓN PROFUNDA: realiza un análisis sistemático del alcance solicitado y respalda conclusiones con rutas y archivos.";
+    const direct = Boolean(getExecutionSnapshot(state.runId)?.run.configurationSnapshot?.directMode);
     const structuralContext = [
       workflow.threadId
         ? "PROCESO PERSISTENTE: " + workflow.threadId + " · RONDA: " + workflow.roundNumber +
           ". Conserva el objetivo original; trata la instrucción actual como el siguiente paso del mismo trabajo."
         : "Ejecución independiente sin hilo conversacional persistente.",
-      workflow.continuityContext
+      state.resumeSessionId ? "La sesión nativa contiene los turnos previos; usa la instrucción actual y su contexto existente sin repetir informes." : workflow.continuityContext
         ? "HISTORIAL Y CONTEXTO RECUPERADO DEL PROCESO:\n" + workflow.continuityContext
         : "No hay rondas anteriores para recuperar.",
-      workflow.skillContent ? "SKILL COMPARTIDA — CONTINUIDAD DE TRABAJO:\n" + workflow.skillContent : "",
+      !direct && workflow.skillContent ? "SKILL COMPARTIDA — CONTINUIDAD DE TRABAJO:\n" + workflow.skillContent : "",
       "Planificador: " + taskPlan.kind + "; complejidad " + taskPlan.complexity + "; profundidad " + taskPlan.depth + ".",
       depthGuidance,
       "Repositorio: " + projectPath,
-      "OpenCode CLI: " + opencodeBinary + ". Usa su ruta absoluta si el shell no la encuentra. No leas /proc/*/environ ni variables sensibles para descubrir ejecutables. Ante un rechazo de permiso, continúa con alternativas permitidas o informa del bloqueo.",
+      direct ? "" : "OpenCode CLI: " + opencodeBinary + ". Usa su ruta absoluta si el shell no la encuentra. No leas /proc/*/environ ni variables sensibles para descubrir ejecutables. Ante un rechazo de permiso, continúa con alternativas permitidas o informa del bloqueo.",
       "Cambios esperados por el planificador: " + (taskPlan.changesExpected ? "sí" : "no"),
-      "Cada agente recibe los handoffs de las olas anteriores, con identidad, motor, modelo, sesión e intervalo temporal."
+      direct ? "" : "Cada agente recibe los handoffs de las olas anteriores, con identidad, motor, modelo, sesión e intervalo temporal."
     ].join(String.fromCharCode(10));
 
     const eligible = activeAgents.filter((agent) =>
@@ -2019,6 +2070,7 @@ async function executeRun(
       agents: securityAudit ? snapshot.agents.filter((agent) =>
         !agents.some((base) => base.id === agent.id && !base.enabled)) : snapshot.agents,
       results: allResults,
+      plannedAgentIds: securityAudit ? undefined : taskPlan.recommendedAgents,
       cloudArbiterOutput,
       decisions: snapshot.decisionHistory.map((decision) => ({
         id: decision.id,
@@ -2056,7 +2108,7 @@ async function executeRun(
     updateExecutionSummary(state.runId, auditedSummary);
     addLog(state.runId, "EXECUTIVE-SUMMARY",
       auditedSummary.verdict === "failed" || operationalFindings.length > 0 ? "warning" : "success",
-      JSON.stringify(auditedSummary));
+      JSON.stringify({ ...auditedSummary, answer: undefined, technicalDeliverables: auditedSummary.technicalDeliverables?.map(({ markdown, ...metadata }) => metadata) }));
 
     const hasFailed = snapshot.agents.some((agent) => agent.status === "failed") || failures.length > 0 ||
       // Un outcome de auditoría no complete (incluido cancelado) nunca deja la
@@ -2150,6 +2202,7 @@ export interface SecurityAuditRemediationLink {
 
 export interface StartExecutionOptions {
   auditorScope?: string;
+  directMode?: DirectMode;
   threadId?: string | null;
   roundNumber?: number;
   continuityContext?: string;
@@ -2189,7 +2242,9 @@ export async function startExecution(
     if (!instructions.trim()) throw new Error("Escribe las instrucciones que deben ejecutar los agentes.");
     const instructionLimitError = workInstructionLimitError(instructions);
     if (instructionLimitError) throw new RangeError(instructionLimitError);
-    const assignments = listAssignments();
+    const directMode = validateDirectMode(options.directMode, listFavoriteModels(), getClaudeProviderPreference());
+    if (directMode && (options.securityAudit || options.securityRemediation)) throw new Error("El modo directo no admite auditorías completas ni remediaciones.");
+    const assignments = directMode ? directModeAssignments(listAssignments(), directMode) : listAssignments();
     // Modalidad security-audit: opciones explícitas validadas con los contratos
     // (scope, presupuesto, política) antes de crear cualquier registro.
     const securityAudit = options.securityAudit
@@ -2203,11 +2258,12 @@ export async function startExecution(
         throw new Error("La remediación requiere al menos un fingerprint confirmado.");
       }
     }
-    const taskPlan = planTask(
+    let taskPlan = planTask(
       instructions + (options.instructionFilePlanningText ? "\n" + options.instructionFilePlanningText : ""),
       depthOverride,
       { securityRemediation: Boolean(options.securityRemediation) }
     );
+    if (directMode) taskPlan = directModePlan(taskPlan);
     const selection = securityAudit
       ? {
           selectedAgentIds: [] as string[],
@@ -2316,6 +2372,7 @@ export async function startExecution(
       continuityContext,
       configurationSnapshot: {
         capturedAt: now,
+        ...(directMode ? { directMode } : {}),
         auditorScope: auditorAuthority.declarations,
         auditorCapabilities: auditorAuthority.scope,
         claudeProvider: getClaudeProviderPreference(),
@@ -2363,8 +2420,12 @@ export async function startExecution(
       error: agent.enabled ? null : agent.skipReason ?? "No seleccionado para esta tarea; se registra explícitamente como skipped.",
       finishedAt: null
     })));
+    const previous = options.threadId && directMode ? getWorkThreadSnapshot(options.threadId)?.rounds
+      .filter(round => round.run.id !== id).at(-1) : undefined;
+    const resumeSessionId = directMode ? directResumeSession(previous, directMode, resolvedProjectPath,
+      getClaudeProviderPreference(), auditorAuthority.declarations) : undefined;
     const state: RuntimeState = {
-      runId: id, cancelled: false, claudeControllers: new Map(),
+      runId: id, resumeSessionId, cancelled: false, claudeControllers: new Map(),
       resolvers: new Map(), pendingCount: 0,
       openCodeRunApprovals: new Map(), seenOpenCodePermissionRequests: new Set(), claudeRunApprovalKeys: new Map()
     };
