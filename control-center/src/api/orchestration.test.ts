@@ -907,3 +907,19 @@ test("a complete security-audit outcome leaves the summary logic untouched", () 
   assert.equal(summary.verdict, "completed");
   assert.equal(summary.headline, "Ejecución completada");
 });
+
+test("single specialist returns the entire verified answer including late XML and cURL", () => {
+  const handoffId = createHandoffId("architect", "12345678-test");
+  const xml = ["```xml", "<Envelope><Body>example</Body></Envelope>", "```"].join("\n");
+  const curl = ["```bash", "curl --data @request.xml https://example.test", "```"].join("\n");
+  const report = prepareHandoffOutput(handoffId + "\n## Resumen ejecutivo\nDiagnóstico.\n\n## Hallazgos\n" +
+    "Evidencia verificada. ".repeat(450) + "\n## Entregables\n" + xml + "\n" + curl, handoffId);
+  const result = { agentRunId: "a", agentId: "architect", engine: "claude" as const, modelId: "test",
+    sessionId: "s", status: "succeeded" as const, startedAt: null, finishedAt: null,
+    handoffId, output: report.content, handoffOutput: report };
+  const summary = buildExecutionSummary({ instructions: "Dame el SOAP listo", agents: [{ ...result, handoffIn: [] }], results: [result] });
+  assert.ok(summary.overview.includes(report.content));
+  assert.ok(summary.overview.includes(xml));
+  assert.ok(summary.overview.includes(curl));
+  assert.ok(summary.overview.length > 6000);
+});

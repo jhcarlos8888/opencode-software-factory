@@ -692,12 +692,12 @@ export function consolidateSpecialistReports(results: AgentResult[], integrity: 
     const body = source.split(/\r?\n/).filter((line) =>
       !/^\s*(?:[#*]+\s*)?HANDOFF-[A-Z0-9-]+(?:\*+)?\s*$/.test(line) &&
       !line.startsWith("[Identificador añadido por el orquestador:")).join("\n").trim();
-    const conclusion = executive || boundedReportExcerpt(body, reports.length === 1 ? 6000 : 1800);
+    const conclusion = reports.length === 1 ? source : executive || boundedReportExcerpt(body, 1800);
     if (!conclusion) continue;
     const terminalNote = source.split(/\r?\n/).map(line => line.trim()).filter(line =>
       /^(?:BLOQUEADO|NO APROBADO|RECHAZADO|APROBADO CON OBSERVACIONES)\b/i.test(line)).at(-1);
     overview.push(label + limitation + " — informe de esta ronda:\n" +
-      boundedReportExcerpt(conclusion, reports.length === 1 ? 6000 : 2200) +
+      (reports.length === 1 ? conclusion : boundedReportExcerpt(conclusion, 2200)) +
       (checks && !conclusion.includes(checks) ? "\n\nVerificaciones reportadas:\n" + boundedReportExcerpt(checks, 1400) : "") +
       (terminalNote ? "\n\nVeredicto del especialista: " + terminalNote : ""));
     findings.push(...specialistFindings(findingSection).map(item => label + ": " + item));

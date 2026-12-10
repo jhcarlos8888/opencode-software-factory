@@ -2670,3 +2670,14 @@ textarea::placeholder { color: #777f8b; }
 .security-ops .notice span { min-width: 0; overflow-wrap: anywhere; }
 .security-ops-panel textarea, .security-ops-panel select { min-width: 0; max-width: 100%; }
 .security-ops-remediation label input { flex-shrink: 0; }
+
+/* Preserve technical Markdown as structured, selectable content. */
+.technical-markdown { color: inherit; font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; min-width: 0; }
+.technical-markdown h1, .technical-markdown h2, .technical-markdown h3 { margin: 1em 0 .45em; font-size: 1.12em; }
+.technical-markdown p { margin: .6em 0; white-space: normal; }
+.technical-markdown table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
+.technical-markdown td, .technical-markdown th { border: 1px solid #a0a0a055; padding: .4em .65em; text-align: left; }
+.technical-code { margin: .8em 0; min-width: 0; }
+.technical-code > button { margin-bottom: .25em; }
+.technical-markdown .technical-code pre { max-height: none; overflow-x: auto; white-space: pre; overflow-wrap: normal; padding: 12px; font-size: 12px; background: #80808012; color: inherit; }
+.technical-markdown code { font-family: ui-monospace, monospace; }

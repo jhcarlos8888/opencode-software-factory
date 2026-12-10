@@ -1,3 +1,5 @@
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { useEffect, useMemo, useState } from "react";
 import { OpenCodeQuestionForm, type OpenCodeFormField } from "./OpenCodeQuestionForm";
 import { InstructionTxtPicker, type SelectedInstructionFile, type InstructionFileMetadata } from "./InstructionTxtPicker";
@@ -879,6 +881,8 @@ export default function App() {
       execution.decisionHistory.some(decision => decision.agentRunId === agent.id && decision.kind === "permission" &&
         decision.engineSessionId === agent.sessionId && decision.status === "rejected"))
     : [];
+  const nativeGrantBlocked = Boolean(execution?.agents.some(agent => agent.engine === "opencode" &&
+    agent.status === "failed" && agent.error?.includes("permisos nativos de este proyecto")));
   const canStartExecution = Boolean(
     apiReady && analysis && ["accepted", "manual"].includes(recommendationStatus ?? "") &&
     teamSaved && projectPath.trim() && configuredCount > 0 &&
@@ -1726,7 +1730,13 @@ export default function App() {
                                     <strong>{message.role === "user" ? "TÚ" : message.role === "assistant" ? "FÁBRICA" : "ACTUALIZACIÓN"}</strong>
                                     <span>RONDA {message.roundNumber} · {new Date(message.createdAt).toLocaleString("es-CO")}</span>
                                   </div>
-                                  <p className="conversation-message-copy">{presentConversationalText(message.content)}</p>
+                                  {message.role === "assistant" ? <>
+                                    <TechnicalMarkdown value={message.content} />
+                                    {(() => {
+                                      const round = workThread?.rounds.find(item => item.run.id === message.runId);
+                                      return round ? <AgentReports execution={round} roleNames={roleNames} /> : null;
+                                    })()}
+                                  </> : <p className="conversation-message-copy">{presentConversationalText(message.content)}</p>}
                                 </article>
                               ))}
                             </div>
@@ -1770,7 +1780,7 @@ export default function App() {
                               {currentSummary.verdict === "completed" ? "COMPLETADO" : currentSummary.verdict === "observations" ? "CON OBSERVACIONES" : "REQUIERE ATENCIÓN"}
                             </span>
                           </div>
-                          <p className="conversation-result-overview">{presentConversationalText(currentSummary.overview)}</p>
+                          <TechnicalMarkdown value={currentSummary.overview} />
                           {currentSummary.findings.length > 0 && (
                             <div className="conversation-answer-section">
                               <strong>Lo importante que encontramos</strong>
@@ -1783,6 +1793,7 @@ export default function App() {
                               <ul>{currentSummary.nextSteps.map((item, index) => <li key={index}>{item}</li>)}</ul>
                             </div>
                           )}
+                          <AgentReports execution={execution} roleNames={roleNames} />
                           <details className="conversation-original-answer">
                             <summary>Ver respuesta completa y datos de consolidación</summary>
                             <pre>{currentAssistantMessage.content}</pre>
@@ -1799,9 +1810,10 @@ export default function App() {
                               {currentSummary.verdict === "completed" ? "COMPLETADO" : currentSummary.verdict === "observations" ? "CON OBSERVACIONES" : "REQUIERE ATENCIÓN"}
                             </span>
                           </div>
-                          <p className="conversation-result-overview">{presentConversationalText(currentSummary.overview)}</p>
+                          <TechnicalMarkdown value={currentSummary.overview} />
                           {currentSummary.findings.length > 0 && <div className="conversation-answer-section"><strong>Lo importante que encontramos</strong><ul>{currentSummary.findings.map((item, index) => <li key={index}>{item}</li>)}</ul></div>}
                           {currentSummary.nextSteps.length > 0 && <div className="conversation-answer-section"><strong>Cómo podemos continuar</strong><ul>{currentSummary.nextSteps.map((item, index) => <li key={index}>{item}</li>)}</ul></div>}
+                          <AgentReports execution={execution} roleNames={roleNames} />
                         </article>
                       );
                     }
@@ -1818,6 +1830,21 @@ export default function App() {
                   {workThread && execution.run.threadId === workThread.thread.id && (
                     <form className="conversation-composer" onSubmit={(event) => void submitWorkInstruction(event)}>
                       <label htmlFor="continuation-instructions">¿Qué hacemos a continuación?</label>
+                      {nativeGrantBlocked && (
+                        <div className="notice" role="alert">
+                          <strong>OpenCode bloqueado por permisos nativos guardados</strong>
+                          <span>El Auditor no permite iniciar la sesión mientras existan permisos heredados. Si aceptas revocarlos con respaldo, también cambiarán los permisos de la CLI de este proyecto. No se revocan automáticamente.</span>
+                          <label><input type="checkbox" disabled={activeExecution || continuationBusy}
+                            checked={auditorScopeText.split(/\r?\n/).includes("AUDITOR_RESET_NATIVE_PERMISSIONS: yes")}
+                            onChange={event => {
+                              const checked = event.currentTarget.checked;
+                              setAuditorScopeText(previous => {
+                                const lines = previous.split(/\r?\n/).filter(line => line.trim() && line.trim() !== "AUDITOR_RESET_NATIVE_PERMISSIONS: yes");
+                                return [...lines, ...(checked ? ["AUDITOR_RESET_NATIVE_PERMISSIONS: yes"] : [])].join("\n");
+                              });
+                            }} /> Autorizar revocación respaldada para la próxima ronda</label>
+                        </div>
+                      )}
                       {recoverableDeniedRoles.length > 0 && (
                         <div className="notice">
                           <strong>Continuación segura disponible</strong>
@@ -2024,7 +2051,7 @@ export default function App() {
                               <strong>{message.role === "user" ? "TÚ" : message.role === "assistant" ? "FÁBRICA · RESULTADO DE RONDA" : "SISTEMA"}</strong>
                               <span>RONDA {message.roundNumber} · {new Date(message.createdAt).toLocaleString("es-CO")}</span>
                             </div>
-                            <p>{message.content}</p>
+                            {message.role === "assistant" ? <TechnicalMarkdown value={message.content} /> : <p>{message.content}</p>}
                             {message.role === "assistant" && matchingRound && (
                               <details className="work-round-evidence">
                                 <summary>Ver evidencia de la ronda · {matchingRound.agents.length} agentes · {matchingRound.events.length} eventos recientes</summary>
@@ -2066,7 +2093,7 @@ export default function App() {
                                                       ? "identidad del agente verificada (formato histórico)"
                                                       : "autoría no disponible (formato histórico)"}
                                               </small>
-                                              <pre>{handoffOutputContents[matchingRound.run.id + ":" + agentRun.id]?.content}</pre>
+                                              <TechnicalMarkdown value={handoffOutputContents[matchingRound.run.id + ":" + agentRun.id]?.content ?? ""} />
                                             </>
                                           )}
                                           {!handoffOutputLoading[matchingRound.run.id + ":" + agentRun.id] &&
@@ -2415,6 +2442,66 @@ function EngineActivityPanel({ engine, execution, roleNames, statusLabels }: Eng
   );
 }
 
+
+function TechnicalMarkdown({ value }: { value: string }) {
+  return <div className="technical-markdown">
+    <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={{
+      img: ({ alt }) => <span>{alt ?? "Imagen externa omitida"}</span>,
+      pre: ({ children }) => <div className="technical-code">
+        <button type="button" className="secondary-button" onClick={async event => {
+          const button = event.currentTarget;
+          const code = button.parentElement?.querySelector("pre");
+          if (!code) return;
+          try { await navigator.clipboard.writeText(code.textContent ?? ""); button.textContent = "Copiado"; }
+          catch { button.textContent = "No se pudo copiar"; }
+        }}>Copiar código</button>
+        <pre>{children}</pre>
+      </div>
+    }}>{value}</ReactMarkdown>
+  </div>;
+}
+
+function PersistedAgentReport({ runId, agent, label, initiallyOpen }: {
+  runId: string; agent: ExecutionData["agents"][number]; label: string; initiallyOpen: boolean;
+}) {
+  const [report, setReport] = useState<HandoffOutputRecord | null>(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [open, setOpen] = useState(initiallyOpen);
+  async function load() {
+    if (report || loading) return;
+    setLoading(true); setError("");
+    try {
+      const result = await api<{ handoffOutput: HandoffOutputRecord }>(
+        "/api/executions/" + runId + "/agents/" + agent.id + "/handoff-output");
+      setReport(result.handoffOutput);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+    finally { setLoading(false); }
+  }
+  useEffect(() => { if (open) void load(); }, [open, runId, agent.id]);
+  return <details className="conversation-original-answer" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>{label} · {agent.handoffOutput?.truncated ? "Informe incompleto" : "Informe original"} · {agent.handoffOutput?.contentLength.toLocaleString("es-CO")} caracteres</summary>
+    {loading && <p>Cargando informe persistido…</p>}
+    {error && <p role="alert">{error} <button type="button" onClick={() => void load()}>Reintentar</button></p>}
+    {report && <><button type="button" className="secondary-button" onClick={async event => {
+      const button = event.currentTarget;
+      try { await navigator.clipboard.writeText(report.content); button.textContent = "Copiado"; }
+      catch { button.textContent = "No se pudo copiar"; }
+    }}>Copiar informe original</button><TechnicalMarkdown value={report.content} /></>}
+  </details>;
+}
+
+function AgentReports({ execution, roleNames }: { execution: ExecutionData; roleNames: Record<string, string> }) {
+  const reports = execution.agents.filter(agent => agent.status === "succeeded" && agent.handoffOutput);
+  if (!reports.length) return null;
+  return <div className="conversation-answer-section">
+    <strong>Entregables originales de los agentes (sin el recorte del resumen)</strong>
+    <p>Abre el informe para consultar y copiar los bloques completos. Un informe marcado incompleto conserva el límite de almacenamiento original.</p>
+    {reports.map(agent => <PersistedAgentReport key={agent.id} runId={execution.run.id} agent={agent}
+      label={roleNames[agent.agentId] ?? agent.agentId}
+      initiallyOpen={reports.length === 1 && !execution.run.summary?.overview.includes("HANDOFF-")} />)}
+  </div>;
+}
 
 function presentConversationalText(value: string): string {
   return value

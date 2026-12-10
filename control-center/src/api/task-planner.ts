@@ -45,7 +45,14 @@ export function planTask(
   depthOverride?: ResearchDepth,
   options: PlanTaskOptions = {},
 ): TaskPlan {
-  const text = normalize(instructions);
+  // Logs and fenced evidence remain in the original agent prompt, but are
+  // not operator commands. Preserve prose after a pasted log or stack trace.
+  const intent = instructions
+    .replace(/^[ \t]*(?:`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*(?:`{3,}|~{3,})[ \t]*$/gm, "")
+    .split(/\r?\n/)
+    .filter(line => !/^\s*(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}|\d{2}:\d{2}:\d{2}[.,]|at\s+\S+\(|Caused by:|\.\.\. \d+ more|<\?xml|<\/?[\w.-]+:)/.test(line))
+    .join("\n");
+  const text = normalize(intent);
   // Normalize intent before assigning a write-capable team. Natural Spanish
   // requests often use gerunds, polite questions or results ("quiero la letra
   // más grande") instead of the imperative "modifica". Keep explicit negative
@@ -76,7 +83,8 @@ export function planTask(
   // is actionable even when it contains no request to edit application code.
   // Check it before the testing branch, so "verifica ... y levanta el
   // proyecto; haz commit y push" does not become a read-only task.
-  const asksForOperations = /\b(?:levantar|levantemos|levanta|arrancar|arranquemos|arranca|iniciar el servidor|iniciar la aplicacion|poner en marcha|desplegar|despliega|deploy|npm start|commit|commitear|push)\b/.test(actionableText);
+  const operationText = actionableText.replace(/\b(?:se|ya se|actualmente se)\s+(?:levanta|arranca|despliega)\b/g, "");
+  const asksForOperations = /\b(?:levantar|levantemos|levanta|arrancar|arranquemos|arranca|iniciar el servidor|iniciar la aplicacion|poner en marcha|desplegar|despliega|deploy|npm start|commit|commitear|push)\b/.test(operationText);
   // A user often resolves a pending contract decision by specifying the
   // required output, not by saying "implement". Do not treat the explanatory
   // "porque/por que" later in that requirement as a diagnosis request.
@@ -88,8 +96,11 @@ export function planTask(
     || /^\s*¿/.test(instructions);
   const asksForChange = (explicitChangeVerb || naturalChangeVerb || followUpChangeRequest || asksForOperations || (requiredOutputBehavior && !asksOnlyToAssess))
     && (!asksHowRatherThanDo || explicitFollowThrough);
-  const asksForTests = explicitlyRequestsCatalogTest(instructions) || /prueba|pruebas|test|testing|validar|valida|verifica|verificacion|cobertura/.test(text);
   const asksForDiagnosis = /error|falla|fallo|bug|problema|no funciona|investiga|diagnostica|causa|por que/.test(text);
+  const asksForTests = explicitlyRequestsCatalogTest(intent) || /\b(?:pruebas?|tests?|testing|cobertura)\b/.test(text)
+    || (!asksForDiagnosis && /validar|valida|verifica|verificacion/.test(text));
+  const asksForArtifact = /\b(?:request|curl|soap|payload|json|xml|query|consulta sql)\b/.test(text)
+    && /\b(?:arma\w*|pas[ae]\w*|dame|entrega\w*|prepara\w*|muestra\w*|genera\w*)\b/.test(text);
   const asksForExplanation = /explica|explicame|de que trata|que hace|describe|resumen|resume|en un parrafo|overview/.test(text);
   const asksForReverse = /ingenieria inversa|descompil|desensambl|binario|\.dll|\.exe|\.so|\.class|\bjar\b/.test(text);
   let kind: TaskKind = "general";
@@ -117,6 +128,10 @@ export function planTask(
       reasons.push("La validacion integral necesita revision arquitectonica y arbitraje, sin cambios de codigo.");
     }
     reasons.push("La instruccion solicita validacion o pruebas.");
+  } else if (asksForArtifact && !asksForTests) {
+    kind = asksForDiagnosis ? "diagnosis" : "explanation";
+    agents = ["architect"]; depth = "focused"; complexity = "low";
+    reasons.push("Se solicita un entregable técnico listo para usar, sin cambios en el repositorio.");
   } else if (asksForDiagnosis) {
     kind = "diagnosis"; agents = ["architect", "reviewer"];
     depth = explicitDeep || broadScope ? "deep" : "focused";
@@ -147,14 +162,14 @@ export function planTask(
   // ruta de remediación explícita desactiva esta clasificación.
   const securityDetection = options.securityRemediation
     ? { intent: "guidance" as const, requiresClarification: false, matchedSignals: [] as string[] }
-    : detectSecurityAuditIntent(instructions);
+    : detectSecurityAuditIntent(intent);
   const securityKind: SecurityOperationKind = options.securityRemediation
     ? "none"
     : securityDetection.intent === "full_audit" || securityDetection.intent === "remediation"
       ? securityDetection.intent
       : securityDetection.intent === "guidance" &&
           (securityDetection.matchedSignals.some((id) => SECURITY_AMBIGUOUS_SIGNAL_IDS.has(id)) ||
-            SECURITY_VOCABULARY.test(instructions))
+            SECURITY_VOCABULARY.test(intent))
         ? "guidance"
         : "none";
   const selectedDepth = depthOverride ?? depth;

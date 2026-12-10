@@ -255,3 +255,20 @@ test("exact build and typecheck catalogue requests select verification rather th
     assert.ok(plan.recommendedAgents.includes("tester"));
   }
 });
+
+test("Salesforce diagnosis and request deliverable do not launch implementation or tests", () => {
+  const instruction = "Buen dia tengo este error. Ayudame a verificar la traza de quien esta utilizando el salesforce para poder enviar un correo electronico y ayudame a armar un soap request tambien para adjuntar en el correo, actualmente se levanta en perfil develop y produccion entonces tienen las mismas credenciales.";
+  const log = "\n2026-12-10T12:44:54.301Z ERROR: push deploy update configura implementador\n" +
+    "2026-12-10T12:44:55Z INFO: cambiar token y ejecutar pruebas\n" +
+    "  at com.example.Service.update(Service.java:123)\n";
+  const result = planTask(instruction + log);
+  assert.equal(result.kind, "diagnosis");
+  assert.equal(result.changesExpected, false);
+  assert.deepEqual(result.recommendedAgents, ["architect"]);
+  const followUp = planTask("Pero cual es el request exactamente que se esta utilizando, pasemelo armado");
+  assert.equal(followUp.changesExpected, false);
+  assert.deepEqual(followUp.recommendedAgents, ["architect"]);
+  const actualChange = planTask(instruction + log + "\nCorrige el servicio y haz commit y push.");
+  assert.equal(actualChange.kind, "implementation");
+  assert.equal(actualChange.changesExpected, true);
+});

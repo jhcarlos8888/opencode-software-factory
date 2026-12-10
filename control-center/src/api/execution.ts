@@ -854,7 +854,7 @@ async function runOpenCodeAgent(
       (runtime.nativeGrantCheckedAt??=new Map()).set(projectID,Date.now());
     };
     // Parallel agent startup must not race a scoped revocation.
-    const pending=(runtime.nativeBoundaryQueue??Promise.resolve()).then(check);
+    const pending=(runtime.nativeBoundaryQueue??Promise.resolve()).catch(() => undefined).then(check);
     runtime.nativeBoundaryQueue=pending;
     await pending;
   } catch (error) {

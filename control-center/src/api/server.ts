@@ -1,3 +1,4 @@
+import { composeWorkContinuity } from "./work-continuity.js";
 import { discoverProjectTests } from "./auditor-project-tests.js";
 import { diagnosticCatalog } from "./auditor-diagnostic-catalog.js";
 import { testCatalog } from "./auditor-test-catalog.js";
@@ -645,22 +646,7 @@ app.post<{ Body: { path?: string; depth?: string } }>("/api/projects/analyze", a
 });
 
 function buildContinuityContext(workflow: WorkThreadSnapshot): string {
-  const sections: string[] = [
-    "PROCESO PRINCIPAL: " + workflow.thread.id,
-    "PROYECTO: " + workflow.thread.projectPath,
-    "OBJETIVO ORIGINAL (no reemplazar):",
-    workflow.thread.objective,
-    "",
-    "HISTORIAL CONVERSACIONAL PERSISTIDO:"
-  ];
-  const messages = workflow.messages.slice(-24);
-  for (const message of messages) {
-    sections.push(
-      "[" + message.createdAt + " · ronda " + message.roundNumber + " · " + message.role + " · " + message.kind + "]",
-      message.content
-    );
-  }
-  sections.push("", "RESULTADOS DE RONDAS ANTERIORES:");
+  const sections: string[] = ["RESULTADOS OPERATIVOS DE RONDAS ANTERIORES:"];
   for (const round of workflow.rounds.slice(-4)) {
     sections.push(
       "RONDA " + round.run.roundNumber + " · " + round.run.status +
@@ -726,11 +712,7 @@ function buildContinuityContext(workflow: WorkThreadSnapshot): string {
     }
     sections.push("---");
   }
-  const full = sections.join("\n");
-  // Keep the most recent conversation and evidence while retaining the original objective.
-  if (full.length <= 26000) return full;
-  const header = sections.slice(0, 5).join("\n") + "\n[Se conserva el objetivo original; parte del historial antiguo queda disponible en el registro persistente.]\n";
-  return header + full.slice(-(26000 - header.length));
+  return composeWorkContinuity(workflow.thread, workflow.messages, sections.join("\n"));
 }
 
 function presentWorkThread(workflow: WorkThreadSnapshot): WorkThreadSnapshot {
