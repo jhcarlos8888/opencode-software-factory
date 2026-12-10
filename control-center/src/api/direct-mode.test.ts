@@ -18,11 +18,15 @@ test("direct mode validates the active favorite and never mutates saved assignme
   assert.equal(assignments[0]!.permissionProfile, "workspace-write");
   assert.throws(() => directModeAssignments([{ ...assignments[0]!, enabled: false }], mode), /Habilita/);
 });
-test("direct mode only admits a read-only consultation", () => {
-  assert.deepEqual(directModePlan(planTask("Explícame este servicio")).recommendedAgents, ["architect"]);
-  assert.throws(() => directModePlan(planTask("Implementa un servicio")), /solo lectura/);
-  assert.throws(() => directModePlan(planTask("Ejecuta npm test")), /solo lectura/);
-  assert.throws(() => directModePlan(planTask("Realiza una auditoría de seguridad completa del proyecto")), /solo lectura/);
+test("direct mode converts all conversational requests into read-only consultation", () => {
+  for (const request of ["Explícame este servicio", "Implementa un servicio", "Ejecuta npm test", "Realiza una auditoría de seguridad completa del proyecto", "Corrige las vulnerabilidades detectadas"]) {
+    const plan = directModePlan(planTask(request));
+    assert.deepEqual(plan.recommendedAgents, ["architect"]);
+    assert.equal(plan.changesExpected, false);
+    assert.notEqual(plan.kind, "testing");
+    assert.notEqual(plan.securityOperation.kind, "full_audit");
+    assert.notEqual(plan.securityOperation.kind, "remediation");
+  }
 });
 test("native resume requires a matching completed direct round, project, provider, scope and actor", () => {
   const previous = { run: { status: "succeeded", projectPath: "/project", configurationSnapshot: { directMode: mode, claudeProvider: "opencode-go", auditorScope: "" } },
@@ -64,12 +68,17 @@ test("the Salesforce evidence request with explicit read-only scope is admitted 
   const request = "Necesito realizar una investigación técnica exhaustiva de la integración con Salesforce. Identifica todas las operaciones SOAP o REST de Salesforce implementadas en el proyecto. Para cada consumo entrega request completo, response real disponible y cURL. Revisa los perfiles develop y producción. No inventes respuestas.\n- Trabaja exclusivamente en modo de solo lectura.\n- No modifiques archivos ni configuraciones.\n- No realices commit, push o despliegues.\n- No efectúes nuevos intentos de autenticación contra Salesforce sin autorización expresa.";
   const oldPlan = planTask(request);
   assert.equal(oldPlan.changesExpected, true);
-  const plan = directModePlan(oldPlan, request);
+  const plan = directModePlan(oldPlan);
   assert.equal(plan.changesExpected, false);
   assert.equal(plan.kind, "diagnosis");
   assert.deepEqual(plan.recommendedAgents, ["architect"]);
-  assert.throws(() => directModePlan(planTask("Implementa un servicio"), "Implementa un servicio"), /solo lectura/);
-  assert.throws(() => directModePlan(planTask("Ejecuta npm test."), "Ejecuta npm test."), /solo lectura/);
-  const audit = "Realiza una auditoría de seguridad completa. Trabaja exclusivamente en modo de solo lectura.";
-  assert.throws(() => directModePlan(planTask(audit), audit), /solo lectura/);
+});
+test("Salesforce follow-up does not require repeating an exact read-only incantation", () => {
+  const request = "No necesito nuevamente nombres de variables. Busca los valores reales del request y response. Si los logs actuales no contienen el request completamente resuelto, prepara una propuesta de diagnóstico temporal para instrumentar WebClient. La propuesta debe evitar cambios permanentes. No apliques modificaciones, no realices nuevos intentos de autenticación ni ejecutes consumos contra producción sin mi autorización expresa. Entrega la evidencia técnica para el correo.";
+  const original = planTask(request);
+  assert.equal(original.changesExpected, true);
+  const plan = directModePlan(original);
+  assert.equal(plan.changesExpected, false);
+  assert.deepEqual(plan.recommendedAgents, ["architect"]);
+  assert.equal(plan.kind, "diagnosis");
 });

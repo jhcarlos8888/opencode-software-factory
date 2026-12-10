@@ -698,7 +698,7 @@ async function pollOpenCodeAgent(
         "/api/session/" + encodeURIComponent(sessionId) + "/message", undefined, 3000).catch(() => null);
       nativeInput = findNativeGitToolInput(previousMessages ? onlyNewOpenCodeMessages(refreshedMessages, previousMessages) : refreshedMessages, request);
     }
-    if (state.securityAuditRunId || state.focusedPaths) {
+    if (state.securityAuditRunId || state.focusedPaths || currentRun?.configurationSnapshot?.directMode) {
       const action = String(request.action ?? request.permission ?? "");
       // Do not escalate forbidden source-only tools to a human. Only the exact
       // managed read tools may receive a one-time grant; the MCP checks inputs.
@@ -709,7 +709,7 @@ async function pollOpenCodeAgent(
         "factory_filesystem_search_text", "factory_filesystem_summarize_junit"]).includes(action);
       try {
         await replyOpenCodePermission(runtime, sessionId, requestId, safe ? "once" : "reject",
-          safe ? undefined : "Auditoría source-only: usa únicamente las herramientas de lectura factory_filesystem y la skill local.");
+          safe ? undefined : "Modo de solo lectura: usa únicamente las herramientas de lectura factory_filesystem.");
         state.seenOpenCodePermissionRequests.add(requestKey);
         addLog(state.runId, "AUDITOR", safe ? "success" : "warning",
           safe ? "Permiso aprobado automáticamente por Auditor (solo esta operación): " + agent.agentId + " · " + action :
@@ -1172,6 +1172,7 @@ function makeAgentPrompt(
       "Identidad de esta ronda: " + handoffId + " · ejecución " + agent.runId + " · agente " + agent.agentId,
       "Escribe exactamente " + handoffId + " en la primera línea de tu respuesta final. Después responde directamente a la consulta, sin informe burocrático ni secciones obligatorias.",
       "Lee únicamente las fuentes necesarias con factory_filesystem. No ejecutes comandos, no escribas, no delegues ni solicites ampliar permisos. No leas secretos ni los incluyas en la respuesta. Distingue evidencia comprobada de hipótesis.",
+      "Si la petición requiere cambios, pruebas, consumos externos o una auditoría ejecutada, entrega solo una propuesta y explica qué no se ejecutó y por qué. Nunca afirmes haber ejecutado una operación no observada. No solicites ampliar permisos en este modo.",
       "Entrega todos los artefactos solicitados completos, con bloques Markdown para XML, JSON, SQL o cURL; no sustituyas un entregable por un resumen. Si falta un valor sensible, utiliza un marcador explícito. Si no hace falta leer archivos, responde sin herramientas.",
       "CONTEXTO DEL PROYECTO Y CONVERSACIÓN:",
       projectContext,
@@ -1353,6 +1354,7 @@ async function runClaudeAgent(
   addLog(state.runId, agent.agentId.toUpperCase(), "info", `Iniciando Claude Code con modelo ${agent.modelId}.`, agent.id);
 
   const localClaudeConfig = await readClaudeLocalConfig().catch(() => null);
+  const directSourceOnly = Boolean(getExecutionSnapshot(state.runId)?.run.configurationSnapshot?.directMode);
   const stream = claudeQuery({
     prompt,
     options: {
@@ -1438,6 +1440,7 @@ async function runClaudeAgent(
                 "Bloqueo de aislamiento: solo se permite el MCP interno factory_filesystem y sus herramientas de solo lectura.", agent.id);
               return deny("La sesión solo puede invocar list_files, read_file, search_text y summarize_junit del MCP interno factory_filesystem.");
             }
+            if (directSourceOnly) return deny("Modo directo: solo se permiten las herramientas internas de lectura factory_filesystem.");
             if (agent.permissionProfile === "read-only" &&
                 (writeTools.has(toolName) || shellTools.has(toolName) || delegationTools.has(toolName))) {
               addLog(state.runId, agent.agentId.toUpperCase(), "warning",
@@ -1479,6 +1482,7 @@ async function runClaudeAgent(
         if (isFactoryFilesystemToolName(toolName)) {
           return { behavior: "allow", toolUseID: options.toolUseID };
         }
+        if (directSourceOnly) return { behavior: "deny", message: "Modo directo: solo se permite la lectura mediante factory_filesystem.", toolUseID: options.toolUseID };
         if (readTools.has(toolName)) {
           const allowed = await claudeToolPathIsAllowed(projectPath, toolName, input);
           if (allowed) return { behavior: "allow", toolUseID: options.toolUseID };
@@ -2264,7 +2268,7 @@ export async function startExecution(
       depthOverride,
       { securityRemediation: Boolean(options.securityRemediation) }
     );
-    if (directMode) taskPlan = directModePlan(taskPlan, planningText);
+    if (directMode) taskPlan = directModePlan(taskPlan);
     const selection = securityAudit
       ? {
           selectedAgentIds: [] as string[],

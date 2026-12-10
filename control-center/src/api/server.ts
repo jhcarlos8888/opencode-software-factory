@@ -1,7 +1,6 @@
 import { redactSecrets } from "./redaction.js";
-import { planTask } from "./task-planner.js";
 import { requireCanonicalProjectRoot } from "./filesystem-guards.js";
-import { validateDirectMode, directModePlan, directModeAssignments } from "./direct-mode.js";
+import { validateDirectMode, directModeAssignments } from "./direct-mode.js";
 import { composeWorkContinuity } from "./work-continuity.js";
 import { discoverProjectTests } from "./auditor-project-tests.js";
 import { diagnosticCatalog } from "./auditor-diagnostic-catalog.js";
@@ -821,8 +820,6 @@ app.post<{ Body: { path?: unknown; instructions?: unknown; instructionFile?: unk
     try {
       if (await requireCanonicalProjectRoot(projectPath) !== projectPath) throw new Error("Selecciona la ruta canónica del proyecto.");
       directModeAssignments(listAssignments(), directMode);
-      const planningText = effectiveInstructions + (instructionFile ? "\n" + instructionFile.content : "");
-      directModePlan(planTask(planningText), planningText);
     } catch (error) { return reply.code(400).send({ error: error instanceof Error ? error.message : String(error) }); }
   } else {
     const preflightState = getProjectPreflight(projectPath, String(preflightDepth));
@@ -952,8 +949,6 @@ app.post<{
   if (directMode) {
     try {
       directModeAssignments(listAssignments(), directMode);
-      const planningText = effectiveInstructions + "\n" + (instructionFile?.content ?? reusedFile?.content ?? "");
-      directModePlan(planTask(planningText), planningText);
     } catch (error) { return reply.code(400).send({ error: error instanceof Error ? error.message : String(error) }); }
   }
   const latestRecordedNumber = Math.max(

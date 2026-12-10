@@ -965,7 +965,7 @@ export default function App() {
           <option key={f.engine + ":" + f.modelId} value={JSON.stringify([f.engine, f.modelId])}>Directo · {f.engine === "claude" ? "Claude Code" : "OpenCode"} · {f.modelId}</option>
         ))}
       </select>
-      <small>{directSelection ? "Consulta directa de solo lectura, sin modificar el equipo guardado." : "Implementación, pruebas, coordinación y revisión según la tarea."}</small>
+      <small>{directSelection ? "Consulta directa de solo lectura. Puedes pedir propuestas de cambios o pruebas; no se ejecutarán en este modo. El equipo guardado no cambia." : "Implementación, pruebas, coordinación y revisión según la tarea."}</small>
     </label>
   );
   const auditorScopeEditor = (
