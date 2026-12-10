@@ -12,10 +12,16 @@ export function validateDirectMode(value: unknown, favorites: readonly FavoriteM
   return { engine, modelId };
 }
 
-export function directModePlan(plan: TaskPlan): TaskPlan {
-  if (plan.changesExpected || plan.kind === "testing" || plan.securityOperation.kind === "full_audit" || plan.securityOperation.kind === "remediation")
+/** An explicit read-only scope resolves descriptive words misclassified as
+ * actions. It does not authorize changes: the direct roster and runner
+ * still enforce read-only independently of the natural-language classifier. */
+export function directModePlan(plan: TaskPlan, instructions = ""): TaskPlan {
+  const scope = instructions.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  const explicitlyReadOnly = /(?:^|[.!;\n])\s*(?:[-*]\s*)?(?:trabaja|trabajar|opera|operar|realiza el analisis|analiza|investiga)\s+(?:(?:exclusivamente|unicamente|solamente)\s+)?(?:en\s+)?(?:modo\s+de\s+|modo\s+)?solo lectura\b/.test(scope)
+    || /(?:^|\n)\s*(?:[-*]\s*)?(?:modo|permisos|alcance)\s*:\s*solo lectura\s*[.!]?\s*(?:\n|$)/.test(scope);
+  if ((!explicitlyReadOnly && (plan.changesExpected || plan.kind === "testing")) || plan.securityOperation.kind === "full_audit" || plan.securityOperation.kind === "remediation")
     throw new Error("El modo directo es de consulta y solo lectura. Selecciona Modo fábrica para cambios, ejecución de pruebas o auditorías completas.");
-  return { ...plan, depth: "focused", complexity: "low", recommendedAgents: ["architect"],
+  return { ...plan, kind: explicitlyReadOnly && (plan.changesExpected || plan.kind === "testing") ? "diagnosis" : plan.kind, depth: "focused", complexity: "low", recommendedAgents: ["architect"],
     changesExpected: false, reasons: ["Consulta directa con un único motor y permisos de solo lectura."] };
 }
 

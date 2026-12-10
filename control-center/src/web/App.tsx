@@ -1713,6 +1713,7 @@ export default function App() {
                     onBusyChange={setInstructionFileBusy}
                     onError={setError}
                   />
+                  {error && <div className="notice error-notice" role="alert"><strong>No se pudo iniciar el trabajo</strong><span>{error}</span></div>}
                   <div className="conversation-composer-footer">
                     <span>La preconsulta ya terminó. Esta instrucción iniciará el proceso y quedará guardada como el primer mensaje de la conversación. ({continuationText.length.toLocaleString("es-CO")} / {MAX_WORK_INSTRUCTION_CHARS.toLocaleString("es-CO")} caracteres)</span>
                     <button className="primary-button" type="submit" disabled={(!continuationText.trim() && !selectedInstructionFile) || executionStarting || continuationBusy || instructionFileBusy}>
@@ -1950,7 +1951,8 @@ export default function App() {
                         onBusyChange={setInstructionFileBusy}
                         onError={setError}
                       />
-                      <div className="conversation-composer-footer">
+                      {error && <div className="notice error-notice" role="alert"><strong>No se pudo iniciar el trabajo</strong><span>{error}</span></div>}
+                  <div className="conversation-composer-footer">
                         <span>El proceso conserva el contexto, los resultados y la evidencia de las rondas anteriores. ({continuationText.length.toLocaleString("es-CO")} / {MAX_WORK_INSTRUCTION_CHARS.toLocaleString("es-CO")} caracteres)</span>
                         <button className="primary-button" type="submit" disabled={(!continuationText.trim() && !selectedInstructionFile && !reuseInstructionFileId) || activeExecution || continuationBusy || executionStarting || instructionFileBusy}>
                           {continuationBusy || executionStarting ? "Preparando..." : "Enviar instrucción"} <span>↗</span>

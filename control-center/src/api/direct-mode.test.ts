@@ -59,3 +59,17 @@ test("native token accounting subtracts only the current session baseline", () =
   assert.equal(openCodeTurnUsage(before, { ...after, id: "different" }), null);
   assert.equal(openCodeTurnUsage(after, before), null);
 });
+
+test("the Salesforce evidence request with explicit read-only scope is admitted despite descriptive implementation terms", () => {
+  const request = "Necesito realizar una investigación técnica exhaustiva de la integración con Salesforce. Identifica todas las operaciones SOAP o REST de Salesforce implementadas en el proyecto. Para cada consumo entrega request completo, response real disponible y cURL. Revisa los perfiles develop y producción. No inventes respuestas.\n- Trabaja exclusivamente en modo de solo lectura.\n- No modifiques archivos ni configuraciones.\n- No realices commit, push o despliegues.\n- No efectúes nuevos intentos de autenticación contra Salesforce sin autorización expresa.";
+  const oldPlan = planTask(request);
+  assert.equal(oldPlan.changesExpected, true);
+  const plan = directModePlan(oldPlan, request);
+  assert.equal(plan.changesExpected, false);
+  assert.equal(plan.kind, "diagnosis");
+  assert.deepEqual(plan.recommendedAgents, ["architect"]);
+  assert.throws(() => directModePlan(planTask("Implementa un servicio"), "Implementa un servicio"), /solo lectura/);
+  assert.throws(() => directModePlan(planTask("Ejecuta npm test."), "Ejecuta npm test."), /solo lectura/);
+  const audit = "Realiza una auditoría de seguridad completa. Trabaja exclusivamente en modo de solo lectura.";
+  assert.throws(() => directModePlan(planTask(audit), audit), /solo lectura/);
+});

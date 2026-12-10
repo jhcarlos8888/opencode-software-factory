@@ -821,7 +821,8 @@ app.post<{ Body: { path?: unknown; instructions?: unknown; instructionFile?: unk
     try {
       if (await requireCanonicalProjectRoot(projectPath) !== projectPath) throw new Error("Selecciona la ruta canónica del proyecto.");
       directModeAssignments(listAssignments(), directMode);
-      directModePlan(planTask(effectiveInstructions + (instructionFile ? "\n" + instructionFile.content : "")));
+      const planningText = effectiveInstructions + (instructionFile ? "\n" + instructionFile.content : "");
+      directModePlan(planTask(planningText), planningText);
     } catch (error) { return reply.code(400).send({ error: error instanceof Error ? error.message : String(error) }); }
   } else {
     const preflightState = getProjectPreflight(projectPath, String(preflightDepth));
@@ -951,7 +952,8 @@ app.post<{
   if (directMode) {
     try {
       directModeAssignments(listAssignments(), directMode);
-      directModePlan(planTask(effectiveInstructions + "\n" + (instructionFile?.content ?? reusedFile?.content ?? "")));
+      const planningText = effectiveInstructions + "\n" + (instructionFile?.content ?? reusedFile?.content ?? "");
+      directModePlan(planTask(planningText), planningText);
     } catch (error) { return reply.code(400).send({ error: error instanceof Error ? error.message : String(error) }); }
   }
   const latestRecordedNumber = Math.max(

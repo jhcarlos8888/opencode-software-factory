@@ -2258,12 +2258,13 @@ export async function startExecution(
         throw new Error("La remediación requiere al menos un fingerprint confirmado.");
       }
     }
+    const planningText = instructions + (options.instructionFilePlanningText ? "\n" + options.instructionFilePlanningText : "");
     let taskPlan = planTask(
-      instructions + (options.instructionFilePlanningText ? "\n" + options.instructionFilePlanningText : ""),
+      planningText,
       depthOverride,
       { securityRemediation: Boolean(options.securityRemediation) }
     );
-    if (directMode) taskPlan = directModePlan(taskPlan);
+    if (directMode) taskPlan = directModePlan(taskPlan, planningText);
     const selection = securityAudit
       ? {
           selectedAgentIds: [] as string[],
