@@ -25,8 +25,9 @@ if(explicitReal!==explicitStateDir)throw Error("FACTORY_STATE_DIR contiene enlac
 const activeReal=(()=>{try{return realpathSync(ACTIVE_STATE_ROOT);}catch{return ACTIVE_STATE_ROOT;}})();
 const SEP=resolve("/");
 if(explicitReal===activeReal||explicitReal.startsWith(activeReal+SEP)||activeReal.startsWith(explicitReal+SEP))throw Error("FACTORY_STATE_DIR se solapa con el estado activo de la fábrica; el ledger nativo se niega (fail-closed).");
-const {createWorkThread,getWorkThreadSnapshot,listWorkThreadHistory,addWorkMessage,createExecutionRecords,getExecutionSnapshot,updateExecutionRun,addExecutionEvent,markUnfinishedExecutionsInterrupted,recoverMetricsOnlySummaries}=await import("../../control-center/src/api/database.js");
+const {createWorkThread,getWorkThreadSnapshot,listWorkThreadHistory,addWorkMessage,createExecutionRecords,getExecutionSnapshot,getFactoryDatabase,updateExecutionRun,updateExecutionAgent,addExecutionEvent,markUnfinishedExecutionsInterrupted,recoverMetricsOnlySummaries}=await import("../../control-center/src/api/database.js");
 const {redactSecrets}=await import("../../control-center/src/api/redaction.js");
+const {createHandoffId,prepareHandoffOutput,createHandoffDescriptor}=await import("../../control-center/src/api/orchestration.js");
 
 const SPECIALISTS=new Set(["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]);
 const RUN_FINISH=new Set(["succeeded","failed"]);
@@ -45,7 +46,10 @@ const defs=[
  {name:"record_run_evidence",description:"Adjunta evidencia DECLARADA a una ronda activa (evento de ejecución con redacción).",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},area:{type:"string",minLength:1,maxLength:100},kind:{type:"string",minLength:1,maxLength:64},message:{type:"string",minLength:1,maxLength:12000},agentRunId:{type:"string",minLength:1,maxLength:64}},required:["runId","area","kind","message"],additionalProperties:false}},
  {name:"cancel_run",description:"Marca una ronda activa como cancelada (registro del runtime).",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64}},required:["runId"],additionalProperties:false}},
  {name:"finish_run",description:"Cierra una ronda activa con estado final succeeded o failed (registro del runtime).",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},status:{type:"string",enum:["succeeded","failed"]},note:{type:"string",minLength:1,maxLength:12000}},required:["runId","status"],additionalProperties:false}},
- {name:"recover_state",description:"Recuperación de arranque: marca ejecuciones interrumpidas y recupera resúmenes de métricas.",inputSchema:{type:"object",properties:{},additionalProperties:false}}
+ {name:"recover_state",description:"Recuperación de arranque: marca ejecuciones interrumpidas y recupera resúmenes de métricas.",inputSchema:{type:"object",properties:{},additionalProperties:false}},
+ {name:"record_handoff",description:"Registra un handoff con descriptor original e integridad SHA-256 (contenido declarado por el modelo, integridad verificada por el runtime).",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},agentId:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},toAgent:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},content:{type:"string",minLength:1,maxLength:30000}},required:["runId","agentId","toAgent","content"],additionalProperties:false}},
+ {name:"verify_integrity",description:"Integridad de la BD aislada: PRAGMA quick_check y foreign_key_check (procedencia runtime).",inputSchema:{type:"object",properties:{},additionalProperties:false}},
+ {name:"get_usage",description:"Uso observado de una tarea: rondas, delegaciones ejecutadas y uso agregado de procesos controlados (procedencia runtime).",inputSchema:{type:"object",properties:{threadId:{type:"string",minLength:1,maxLength:64}},required:["threadId"],additionalProperties:false}}
 ];
 
 function text(v:unknown,max:number):string{
@@ -156,7 +160,7 @@ async function call(name:unknown,a:unknown){
  if(name==="get_run"){
   const snapshot=getExecutionSnapshot(threadIdOf(args.runId));
   if(!snapshot)throw Error("Ronda no encontrada.");
-  const agents=snapshot.agents.map(a=>({id:a.id,agentId:a.agentId,engine:a.engine,modelId:a.modelId,permissionProfile:a.permissionProfile,status:a.status,sessionId:a.sessionId,provenance:"runtime"}));
+  const agents=snapshot.agents.map(a=>({id:a.id,agentId:a.agentId,engine:a.engine,modelId:a.modelId,permissionProfile:a.permissionProfile,status:a.status,sessionId:a.sessionId,handoffOut:a.handoffOut,provenance:"runtime"}));
   const RUNTIME_KINDS=new Set(["run-started","run-finished","run-cancelled","delegation-prepared","delegation-executed","delegation-blocked","delegation-failed"]);
   const events=snapshot.events.slice(-EVENTS_RETURNED).map(e=>({id:e.id,agentRunId:e.agentRunId,createdAt:e.createdAt,area:e.area,kind:e.kind,message:e.message.length>EVENT_CHARS_RETURNED?e.message.slice(0,EVENT_CHARS_RETURNED)+"…":e.message,provenance:e.kind==="handoff-observed"?"observed":RUNTIME_KINDS.has(e.kind)?"runtime":"declared"}));
   return {run:snapshot.run,agents,events};
@@ -193,6 +197,46 @@ async function call(name:unknown,a:unknown){
   markUnfinishedExecutionsInterrupted();
   const recovered=recoverMetricsOnlySummaries();
   return {interrupted:true,metricsSummariesRecovered:recovered,provenance:"runtime"};
+ }
+ if(name==="record_handoff"){
+  const runId=threadIdOf(args.runId);
+  const agentId=text(args.agentId,64);
+  const toAgent=text(args.toAgent,64);
+  if(!SPECIALISTS.has(agentId)||!SPECIALISTS.has(toAgent))throw Error("Especialista no reconocido; la lista de agentes reales es cerrada.");
+  const snapshot=requireRunnableRun(runId);
+  const from=snapshot.agents.find(a=>a.agentId===agentId);
+  if(!from)throw Error("El especialista de origen no pertenece al roster de la ronda.");
+  const content=redactSecrets(text(args.content,MAX_CONTENT));
+  const handoffId=createHandoffId(agentId,runId);
+  const handoffOutput=prepareHandoffOutput(content,handoffId);
+  const descriptor=createHandoffDescriptor(
+   {agentRunId:from.id,agentId,engine:from.engine as "opencode"|"claude",modelId:from.modelId,sessionId:from.sessionId,status:from.status as "queued"|"running"|"waiting"|"succeeded"|"failed"|"cancelled"|"interrupted"|"skipped",startedAt:from.startedAt,finishedAt:from.finishedAt,handoffId,output:content,handoffOutput},
+   toAgent,randomUUID(),"claude");
+  updateExecutionAgent(from.id,{handoffOut:[descriptor],handoffOutput});
+  addExecutionEvent(runId,"ledger","handoff-recorded","Handoff "+handoffId+" registrado con integridad SHA-256 (contenido declarado y redactado) hacia "+toAgent+".");
+  return {handoffId,sha256:handoffOutput.sha256,contentLength:handoffOutput.contentLength,truncated:handoffOutput.truncated,sourceIdentityVerified:handoffOutput.sourceIdentityVerified,contentIdVerified:descriptor.contentIdVerified,provenance:"declared",note:"Contenido declarado por el modelo; la integridad del registro (hash, longitudes, identidad del ID) la verifica el runtime con los mecanismos originales de orchestration.ts."};
+ }
+ if(name==="verify_integrity"){
+  if(Object.keys(args).length)throw Error("Unexpected arguments");
+  const db=getFactoryDatabase();
+  const quick=db.prepare("PRAGMA quick_check").get() as Record<string,unknown> | undefined;
+  const foreignViolations=db.prepare("PRAGMA foreign_key_check").all() as unknown[];
+  return {quickCheck:quick?String(Object.values(quick)[0]??"desconocido"):"desconocido",foreignKeyViolations:foreignViolations.length,provenance:"runtime"};
+ }
+ if(name==="get_usage"){
+  const threadId=threadIdOf(args.threadId);
+  const snapshot=getWorkThreadSnapshot(threadId);
+  if(!snapshot)throw Error("Tarea no encontrada.");
+  let delegations=0;let inputTotal=0;let outputTotal=0;
+  for(const round of snapshot.rounds){
+   for(const event of round.events){
+    if(event.kind!=="delegation-executed")continue;
+    delegations+=1;
+    const match=event.message.match(/usage=(\{[^}]*\})/);
+    if(match){try{const usage=JSON.parse(match[1]!) as {input?:unknown;output?:unknown};inputTotal+=Number(usage.input??0)||0;outputTotal+=Number(usage.output??0)||0;}catch{/* uso parcial sin formato: se ignora sin inventar */}}
+   }
+  }
+  return {threadId,rounds:snapshot.rounds.length,delegationsExecuted:delegations,observedUsage:{input:inputTotal,output:outputTotal},provenance:"runtime",note:"Uso observado de procesos controlados (delegaciones). Presupuestos de proveedor y de auditoría: Fase 9; nada se simula aquí."};
  }
  throw Error("Unknown or disabled tool");
 }

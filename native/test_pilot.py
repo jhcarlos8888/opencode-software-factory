@@ -14,14 +14,14 @@ class Pilot(unittest.TestCase):
         self.assertEqual(len(inv["skills"]),13)
         for k,v in inv["sha256"].items(): self.assertEqual(hashlib.sha256((PLUGIN/k).read_bytes()).hexdigest(),v)
         self.assertEqual(len(list((PLUGIN/"agents").glob("*.md"))),7)
-        self.assertEqual(sorted(p.name for p in (PLUGIN/"commands").glob("*.md")),["build.md","config.md","doctor.md","resume.md","reverse.md","review.md","security.md","test.md"])
+        self.assertEqual(sorted(p.name for p in (PLUGIN/"commands").glob("*.md")),["build.md","config.md","doctor.md","resume.md","reverse.md","review.md","security.md","test.md","usage.md"])
         for skill in ("plan","status","workflow"): self.assertTrue((PLUGIN/"skills"/skill/"SKILL.md").is_file())
         hooks=json.loads((PLUGIN/"hooks"/"hooks.json").read_text())
         pre=hooks["hooks"]["PreToolUse"][0]
         self.assertEqual(pre["matcher"],"*")  # cobertura total: toda herramienta pasa por el Auditor
         self.assertEqual(pre["hooks"][0]["onFailure"],"block")  # fail-closed ante fallo del runner
-        marketplace=json.loads((PLUGIN.parent/"marketplace.json").read_text())
-        self.assertEqual(marketplace["plugins"][0]["source"],"./factory")  # instalación reversible documentada
+        marketplace=json.loads((PLUGIN.parent/".claude-plugin"/"marketplace.json").read_text())
+        self.assertEqual(marketplace["plugins"][0]["source"],"./factory")  # estructura oficial de marketplace
         self.assertIn("Uninstall / rollback",(PLUGIN/"README.md").read_text())
     def test_planner(self):
         result=rpc("planner.mjs",[msg(1,"initialize"),msg(2,"tools/list"),tool(3,"plan_task",{"instructions":"Explícame este método"}),tool(4,"plan_task",{"instructions":"Corrige un botón","fullTeam":True}),tool(5,"plan_task",{"instructions":"x","fullTeam":"true"}),tool(6,"execute",{}),tool(7,"pilot_status",{}),tool(8,"detect_audit_intent",{"text":"full security audit del proyecto"}),tool(9,"detect_audit_intent",{"text":"fix the vulnerabilities found"}),tool(10,"detect_audit_intent",{"text":"revisa la seguridad del login"}),tool(11,"detect_audit_intent",{"text":"full security audit and fix the findings"}),tool(12,"detect_audit_intent",{"text":""})],ROOT)
@@ -60,7 +60,7 @@ class Pilot(unittest.TestCase):
                 tool(4,"create_task",{"objective":"Objetivo de prueba con password=hunter2secretvalue dentro"}),
                 tool(5,"create_task",{"objective":"x","projectPath":"no/existe/dir"}),
                 tool(6,"execute",{})],ROOT,env)
-            self.assertEqual({t["name"] for t in first[1]["result"]["tools"]},{"ledger_status","create_task","get_task","list_threads","record_specialist_report","record_evidence","start_run","get_run","record_run_evidence","cancel_run","finish_run","recover_state"})
+            self.assertEqual({t["name"] for t in first[1]["result"]["tools"]},{"ledger_status","create_task","get_task","list_threads","record_specialist_report","record_evidence","start_run","get_run","record_run_evidence","cancel_run","finish_run","recover_state","record_handoff","verify_integrity","get_usage"})
             self.assertFalse(body(first[2])["authorizesExecution"])
             thread=body(first[3])
             self.assertIn("[REDACTED]",thread["thread"]["objective"])
@@ -206,6 +206,37 @@ class Pilot(unittest.TestCase):
             blockedBody=body(blocked[0])
             self.assertTrue(blockedBody["blocked"]); self.assertFalse(blockedBody["authorizesExecution"])
             self.assertIn("perfil activo",blockedBody["reason"]); self.assertIn("deshabilita el motor auxiliar",blockedBody["reason"])
+    def test_handoff_integrity_usage(self):
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,FACTORY_STATE_DIR=d)
+            first=rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Handoffs y uso"})],ROOT,env)
+            tid=body(first[0])["threadId"]
+            runs=rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect","reviewer"]})],ROOT,env)
+            rid=body(runs[0])["runId"]
+            third=rpc("ledger.mjs",[
+                tool(1,"record_handoff",{"runId":rid,"agentId":"falso-agente","toAgent":"reviewer","content":"x"}),
+                tool(2,"record_handoff",{"runId":rid,"agentId":"architect","toAgent":"tester","content":"x"}),  # destino real (fuera del roster): permitido, registra descriptor
+                tool(3,"record_handoff",{"runId":rid,"agentId":"architect","toAgent":"reviewer","content":"Mapa con password=hunter2secretvalue y token=sk-abcdefghij1234567890abcd"}),
+                tool(4,"verify_integrity",{}),
+                tool(5,"get_usage",{"threadId":tid}),
+                tool(6,"get_usage",{"threadId":"no-existe"}),
+                tool(7,"get_run",{"runId":rid})],ROOT,env)
+            self.assertTrue(third[0]["result"]["isError"])
+            self.assertFalse(third[1]["result"]["isError"])  # destino real fuera del roster: registrado
+            handoff=body(third[2])
+            self.assertTrue(handoff["handoffId"].startswith("HANDOFF-ARCHITECT-"))
+            self.assertEqual(len(handoff["sha256"]),64)
+            self.assertTrue(handoff["contentIdVerified"])
+            self.assertEqual(handoff["provenance"],"declared")
+            integrity=body(third[3])
+            self.assertEqual(integrity["quickCheck"],"ok"); self.assertEqual(integrity["foreignKeyViolations"],0)
+            usage=body(third[4])
+            self.assertEqual(usage["rounds"],1); self.assertEqual(usage["delegationsExecuted"],0)
+            self.assertEqual(usage["observedUsage"],{"input":0,"output":0})
+            self.assertTrue(third[5]["result"]["isError"])
+            run=body(third[6])
+            arch=[a for a in run["agents"] if a["agentId"]=="architect"][0]
+            self.assertTrue(arch["handoffOut"]); self.assertIn("contentSha256",arch["handoffOut"][0])
     def test_audit_simulation(self):
         with tempfile.TemporaryDirectory() as d:
             env=dict(os.environ,FACTORY_STATE_DIR=d)

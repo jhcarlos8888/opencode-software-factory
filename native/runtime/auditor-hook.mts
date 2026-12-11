@@ -21,12 +21,12 @@ const READ_PLANNING=new Set(["Read","Glob","Grep","LS","NotebookRead","TodoWrite
 const PLUGIN_MCP_ALLOW=new Set([
  "mcp__plugin_factory_filesystem__list_files","mcp__plugin_factory_filesystem__read_file","mcp__plugin_factory_filesystem__search_text","mcp__plugin_factory_filesystem__summarize_junit",
  "mcp__plugin_factory_planner__plan_task","mcp__plugin_factory_planner__pilot_status","mcp__plugin_factory_planner__detect_audit_intent",
- "mcp__plugin_factory_ledger__ledger_status","mcp__plugin_factory_ledger__get_task","mcp__plugin_factory_ledger__list_threads","mcp__plugin_factory_ledger__get_run","mcp__plugin_factory_ledger__recover_state",
+ "mcp__plugin_factory_ledger__ledger_status","mcp__plugin_factory_ledger__get_task","mcp__plugin_factory_ledger__list_threads","mcp__plugin_factory_ledger__get_run","mcp__plugin_factory_ledger__recover_state","mcp__plugin_factory_ledger__verify_integrity","mcp__plugin_factory_ledger__get_usage",
  "mcp__plugin_factory_delegate__delegate_status",
  "mcp__plugin_factory_audit__audit_status","mcp__plugin_factory_audit__audit_get_run"
 ]);
 const PLUGIN_MCP_ASK=new Set([
- "mcp__plugin_factory_ledger__create_task","mcp__plugin_factory_ledger__start_run","mcp__plugin_factory_ledger__record_specialist_report","mcp__plugin_factory_ledger__record_evidence","mcp__plugin_factory_ledger__record_run_evidence","mcp__plugin_factory_ledger__cancel_run","mcp__plugin_factory_ledger__finish_run",
+ "mcp__plugin_factory_ledger__create_task","mcp__plugin_factory_ledger__start_run","mcp__plugin_factory_ledger__record_specialist_report","mcp__plugin_factory_ledger__record_evidence","mcp__plugin_factory_ledger__record_run_evidence","mcp__plugin_factory_ledger__cancel_run","mcp__plugin_factory_ledger__finish_run","mcp__plugin_factory_ledger__record_handoff",
  "mcp__plugin_factory_delegate__prepare_delegation","mcp__plugin_factory_delegate__run_delegation",
  "mcp__plugin_factory_audit__audit_run_simulated","mcp__plugin_factory_audit__audit_run_real"
 ]);
