@@ -1,4 +1,4 @@
-import hashlib,json,os,pathlib,subprocess,tempfile,unittest
+import hashlib,json,os,pathlib,sqlite3,subprocess,tempfile,unittest
 ROOT=pathlib.Path(__file__).resolve().parent
 PLUGIN=ROOT/"dist/factory"
 def rpc(script,requests,cwd,env=None):
@@ -134,6 +134,45 @@ class Pilot(unittest.TestCase):
             self.assertEqual(task["rounds"][0]["status"],"cancelled"); self.assertEqual(task["rounds"][0]["provenance"],"runtime")
             recovered=body(second[6]); self.assertEqual(recovered["provenance"],"runtime")
             self.assertTrue(second[7]["result"]["isError"])
+    def test_delegate(self):
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,FACTORY_STATE_DIR=d)
+            first=rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Delegación de prueba"})],ROOT,env)
+            tid=body(first[0])["threadId"]
+            runs=rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect"]})],ROOT,env)
+            rid=body(runs[0])["runId"]
+            # Siembra una asignación autoritativa en la BD aislada (simula la configuración del usuario)
+            db=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
+            db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES ('architect','opencode','opencode-go/deepseek-v4.1-flash','read-only','manual',1,datetime('now'))")
+            db.commit(); db.close()
+            status=rpc("delegate.mjs",[tool(1,"delegate_status",{})],ROOT,env)
+            s=body(status[0])
+            self.assertFalse(s["executionEnabled"]); self.assertFalse(s["authorizesExecution"])
+            self.assertIn("bloqueada",s["blocked"])
+            r=rpc("delegate.mjs",[
+                tool(1,"prepare_delegation",{"runId":rid,"agentId":"falso-agente","instructions":"x"}),
+                tool(2,"prepare_delegation",{"runId":"no-existe","agentId":"architect","instructions":"x"}),
+                tool(3,"prepare_delegation",{"runId":rid,"agentId":"architect","instructions":"x","modelId":"otro-modelo"}),
+                tool(4,"prepare_delegation",{"runId":rid,"agentId":"architect","instructions":"Analiza el proyecto con password=hunter2secretvalue"}),
+                tool(5,"run_delegation",{"runId":rid,"agentId":"architect"}),
+                tool(6,"prepare_delegation",{"runId":rid,"agentId":"tester","instructions":"x"})],ROOT,env)
+            for i in (0,1,2): self.assertTrue(r[i]["result"]["isError"])
+            prep=body(r[3])
+            self.assertEqual(prep["engine"],"opencode"); self.assertEqual(prep["modelId"],"opencode-go/deepseek-v4.1-flash")
+            self.assertEqual(prep["provenance"],"runtime")
+            self.assertIn("read-only",prep["contract"]["permissions"])
+            self.assertTrue(prep["blocked"]); self.assertIn("presupuesto",prep["blocked"])
+            blocked=body(r[4]); self.assertTrue(blocked["blocked"]); self.assertIn("presupuesto",blocked["reason"])
+            self.assertTrue(r[5]["result"]["isError"])  # tester sin asignación opencode habilitada
+            # El bloqueo quedó registrado como evento del run (provenance runtime)
+            run=rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,env)
+            kinds={e["kind"] for e in body(run[0])["events"]}
+            self.assertIn("delegation-prepared",kinds); self.assertIn("delegation-blocked",kinds)
+            prepared=[e for e in body(run[0])["events"] if e["kind"]=="delegation-prepared"][0]
+            self.assertIn("agent=architect",prepared["message"])
+    def test_delegate_fail_closed(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            rpc("delegate.mjs",[msg(1,"initialize")],ROOT)  # sin FACTORY_STATE_DIR: se niega
     def hook(self,payload):
         p=subprocess.run(["node",str(PLUGIN/"runtime"/"auditor-hook.mjs")],input=payload,text=True,capture_output=True,cwd=ROOT,timeout=10)
         return p.returncode,p.stderr
