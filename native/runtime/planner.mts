@@ -2,7 +2,7 @@ import {createInterface} from "node:readline";
 import {planTask} from "../../control-center/src/api/task-planner.js";
 import {adaptiveRosterFromPlan,deriveWavePlan} from "../../control-center/src/api/adaptive-harness.js";
 import {requiresFullTeamInstructions} from "../../control-center/src/api/orchestration.js";
-const status={mode:"experimental-read-only",coordinator:"claude-code",available:["adaptive-planning","project-rooted-filesystem","advisory-agents"],pending:["auditor-hook-parity","backend-run-ledger","opencode-delegation","provider-profiles","execution-and-certification"],authorizesExecution:false};
+const status={mode:"experimental-read-only",coordinator:"claude-code",available:["adaptive-planning","project-rooted-filesystem","advisory-agents","isolated-persistence-ledger"],pending:["auditor-hook-parity","backend-run-ledger","opencode-delegation","provider-profiles","execution-and-certification"],authorizesExecution:false};
 const defs=[
  {name:"pilot_status",description:"Report experimental native integration capabilities.",inputSchema:{type:"object",properties:{},additionalProperties:false}},
  {name:"plan_task",description:"Recommend specialists from existing deterministic factory planner; never execute.",inputSchema:{type:"object",properties:{instructions:{type:"string",minLength:1,maxLength:20000},fullTeam:{type:"boolean"}},required:["instructions"],additionalProperties:false}}

@@ -1,8 +1,8 @@
-import hashlib,json,pathlib,subprocess,tempfile,unittest
+import hashlib,json,os,pathlib,subprocess,tempfile,unittest
 ROOT=pathlib.Path(__file__).resolve().parent
 PLUGIN=ROOT/"dist/factory"
-def rpc(script,requests,cwd):
-    p=subprocess.run(["node",str(PLUGIN/"runtime"/script)],input="".join(json.dumps(x)+"\n" for x in requests),text=True,capture_output=True,cwd=cwd,timeout=10,check=True)
+def rpc(script,requests,cwd,env=None):
+    p=subprocess.run(["node",str(PLUGIN/"runtime"/script)],input="".join(json.dumps(x)+"\n" for x in requests),text=True,capture_output=True,cwd=cwd,timeout=10,check=True,env=env)
     return [json.loads(x) for x in p.stdout.splitlines()]
 def msg(i,method,params=None):
     return {"jsonrpc":"2.0","id":i,"method":method,"params":params or {}}
@@ -32,4 +32,46 @@ class Pilot(unittest.TestCase):
             for r in result[1:4]: self.assertTrue(r["result"]["isError"])
             self.assertFalse(result[4]["result"]["isError"]); self.assertIn("example", result[4]["result"]["content"][0]["text"])
             self.assertEqual((p/"example.txt").read_text(),"example")
+    def test_ledger_fail_closed(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            rpc("ledger.mjs",[msg(1,"initialize")],ROOT)  # sin FACTORY_STATE_DIR: se niega a arrancar
+        active=dict(os.environ,FACTORY_STATE_DIR=os.path.expanduser("~/.local/state/opencode-software-factory"))
+        with self.assertRaises(subprocess.CalledProcessError):
+            rpc("ledger.mjs",[msg(1,"initialize")],ROOT,active)  # estado activo de la fábrica: rechazado
+    def test_ledger(self):
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,FACTORY_STATE_DIR=d)
+            first=rpc("ledger.mjs",[
+                msg(1,"initialize"),
+                msg(2,"tools/list"),
+                tool(3,"ledger_status",{}),
+                tool(4,"create_task",{"objective":"Objetivo de prueba con password=hunter2secretvalue dentro"}),
+                tool(5,"create_task",{"objective":"x","projectPath":"no/existe/dir"}),
+                tool(6,"execute",{})],ROOT,env)
+            self.assertEqual({t["name"] for t in first[1]["result"]["tools"]},{"ledger_status","create_task","get_task","list_threads","record_specialist_report","record_evidence"})
+            self.assertFalse(body(first[2])["authorizesExecution"])
+            thread=body(first[3])
+            self.assertIn("[REDACTED]",thread["thread"]["objective"])
+            self.assertNotIn("hunter2secretvalue",thread["thread"]["objective"])
+            self.assertTrue(first[4]["result"]["isError"])
+            self.assertTrue(first[5]["result"]["isError"])
+            tid=thread["threadId"]
+            second=rpc("ledger.mjs",[
+                tool(1,"record_specialist_report",{"threadId":"missing","agentId":"architect","content":"informe"}),
+                tool(2,"record_specialist_report",{"threadId":tid,"agentId":"falso-agente","content":"informe"}),
+                tool(3,"record_specialist_report",{"threadId":tid,"agentId":"architect","engine":"claude","modelId":"glm-5.3","content":"Mapa técnico con token=sk-abcdefghij1234567890abcd"}),
+                tool(4,"record_evidence",{"threadId":tid,"source":"revisión estática","content":"Sin defectos demostrados"}),
+                tool(5,"get_task",{"threadId":tid}),
+                tool(6,"list_threads",{})],ROOT,env)
+            self.assertTrue(second[0]["result"]["isError"])
+            self.assertTrue(second[1]["result"]["isError"])
+            self.assertIn("messageId",body(second[2]))
+            self.assertIn("messageId",body(second[3]))
+            task=body(second[4])
+            self.assertEqual(task["messageCount"],2)
+            self.assertIn("[especialista architect · claude/glm-5.3]",task["messages"][0]["content"])
+            self.assertNotIn("sk-abcdefghij1234567890abcd",task["messages"][0]["content"])
+            self.assertIn("[REDACTED]",task["messages"][0]["content"])
+            self.assertIn("[fuente revisión estática]",task["messages"][1]["content"])
+            self.assertGreaterEqual(len(body(second[5])["threads"]),1)
 if __name__=="__main__": unittest.main()
