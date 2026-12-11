@@ -14,19 +14,25 @@ class Pilot(unittest.TestCase):
         self.assertEqual(len(inv["skills"]),13)
         for k,v in inv["sha256"].items(): self.assertEqual(hashlib.sha256((PLUGIN/k).read_bytes()).hexdigest(),v)
         self.assertEqual(len(list((PLUGIN/"agents").glob("*.md"))),7)
-        self.assertEqual(sorted(p.name for p in (PLUGIN/"commands").glob("*.md")),["review.md"])
+        self.assertEqual(sorted(p.name for p in (PLUGIN/"commands").glob("*.md")),["resume.md","reverse.md","review.md","security.md"])
         for skill in ("plan","status","workflow"): self.assertTrue((PLUGIN/"skills"/skill/"SKILL.md").is_file())
         hooks=json.loads((PLUGIN/"hooks"/"hooks.json").read_text())
         pre=hooks["hooks"]["PreToolUse"][0]
         self.assertEqual(pre["matcher"],"Bash|Edit|Write|MultiEdit|NotebookEdit")
         self.assertEqual(pre["hooks"][0]["onFailure"],"block")  # fail-closed ante fallo del runner
     def test_planner(self):
-        result=rpc("planner.mjs",[msg(1,"initialize"),msg(2,"tools/list"),tool(3,"plan_task",{"instructions":"Explícame este método"}),tool(4,"plan_task",{"instructions":"Corrige un botón","fullTeam":True}),tool(5,"plan_task",{"instructions":"x","fullTeam":"true"}),tool(6,"execute",{}),tool(7,"pilot_status",{})],ROOT)
-        self.assertEqual({t["name"] for t in result[1]["result"]["tools"]},{"plan_task","pilot_status"})
+        result=rpc("planner.mjs",[msg(1,"initialize"),msg(2,"tools/list"),tool(3,"plan_task",{"instructions":"Explícame este método"}),tool(4,"plan_task",{"instructions":"Corrige un botón","fullTeam":True}),tool(5,"plan_task",{"instructions":"x","fullTeam":"true"}),tool(6,"execute",{}),tool(7,"pilot_status",{}),tool(8,"detect_audit_intent",{"text":"full security audit del proyecto"}),tool(9,"detect_audit_intent",{"text":"fix the vulnerabilities found"}),tool(10,"detect_audit_intent",{"text":"revisa la seguridad del login"}),tool(11,"detect_audit_intent",{"text":"full security audit and fix the findings"}),tool(12,"detect_audit_intent",{"text":""})],ROOT)
+        self.assertEqual({t["name"] for t in result[1]["result"]["tools"]},{"plan_task","pilot_status","detect_audit_intent"})
         self.assertEqual(body(result[2])["roster"]["agents"],["architect"])
         self.assertEqual(len(body(result[3])["roster"]["agents"]),7)
         self.assertTrue(result[4]["result"]["isError"]); self.assertTrue(result[5]["result"]["isError"])
         self.assertFalse(body(result[6])["authorizesExecution"])
+        self.assertEqual(body(result[7])["intent"],"full_audit")
+        self.assertEqual(body(result[8])["intent"],"remediation")
+        self.assertEqual(body(result[9])["intent"],"guidance"); self.assertTrue(body(result[9])["requiresClarification"])
+        self.assertEqual(body(result[10])["intent"],"guidance"); self.assertTrue(body(result[10])["requiresClarification"])
+        self.assertFalse(body(result[7])["authorizesExecution"])
+        self.assertTrue(result[11]["result"]["isError"])
     def test_filesystem(self):
         with tempfile.TemporaryDirectory() as d:
             p=pathlib.Path(d); (p/"example.txt").write_text("example"); (p/".env").write_text("dummy-test-value")

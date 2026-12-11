@@ -2,15 +2,21 @@ import {createInterface} from "node:readline";
 import {planTask} from "../../control-center/src/api/task-planner.js";
 import {adaptiveRosterFromPlan,deriveWavePlan} from "../../control-center/src/api/adaptive-harness.js";
 import {requiresFullTeamInstructions} from "../../control-center/src/api/orchestration.js";
-const status={mode:"experimental-read-only",coordinator:"claude-code",available:["adaptive-planning","project-rooted-filesystem","advisory-agents","isolated-persistence-ledger","auditor-invariant-hooks","run-ledger","opencode-delegation-preparation"],pending:["auditor-hook-parity","opencode-delegation-execution","provider-profiles","execution-and-certification"],authorizesExecution:false};
+import {detectSecurityAuditIntent} from "../../control-center/src/api/security-audit-intent.js";
+const status={mode:"experimental-read-only",coordinator:"claude-code",available:["adaptive-planning","project-rooted-filesystem","advisory-agents","isolated-persistence-ledger","auditor-invariant-hooks","run-ledger","opencode-delegation-preparation","security-intent-detection"],pending:["auditor-hook-parity","opencode-delegation-execution","provider-profiles","execution-and-certification"],authorizesExecution:false};
 const defs=[
  {name:"pilot_status",description:"Report experimental native integration capabilities.",inputSchema:{type:"object",properties:{},additionalProperties:false}},
- {name:"plan_task",description:"Recommend specialists from existing deterministic factory planner; never execute.",inputSchema:{type:"object",properties:{instructions:{type:"string",minLength:1,maxLength:20000},fullTeam:{type:"boolean"}},required:["instructions"],additionalProperties:false}}
+ {name:"plan_task",description:"Recommend specialists from existing deterministic factory planner; never execute.",inputSchema:{type:"object",properties:{instructions:{type:"string",minLength:1,maxLength:20000},fullTeam:{type:"boolean"}},required:["instructions"],additionalProperties:false}},
+ {name:"detect_audit_intent",description:"Clasificación determinista de intención de seguridad (guidance/remediation/full_audit) del backend real; ambigüedad exige clarificación.",inputSchema:{type:"object",properties:{text:{type:"string",minLength:1,maxLength:20000}},required:["text"],additionalProperties:false}}
 ];
 function call(name:unknown,a:unknown){
  if(!a||typeof a!=="object"||Array.isArray(a))throw Error("Invalid arguments");
  const args=a as Record<string,unknown>;
  if(name==="pilot_status"){if(Object.keys(args).length)throw Error("Unexpected arguments");return status;}
+ if(name==="detect_audit_intent"){
+  if(Object.keys(args).some(k=>k!=="text")||typeof args.text!=="string"||!args.text.trim()||args.text.length>20000)throw Error("Invalid intent arguments");
+  return {...detectSecurityAuditIntent(args.text),authorizesExecution:false,note:"Clasificación determinista del backend; full_audit NO ejecuta la auditoría integral: esa ruta sigue pendiente en el piloto (Fase 9)."};
+ }
  if(name!=="plan_task")throw Error("Unknown or disabled tool");
  if(Object.keys(args).some(k=>k!=="instructions"&&k!=="fullTeam")||typeof args.instructions!=="string"||!args.instructions.trim()||args.instructions.length>20000||("fullTeam" in args&&typeof args.fullTeam!=="boolean"))throw Error("Invalid plan arguments");
  const p=planTask(args.instructions);
