@@ -328,6 +328,49 @@ class Pilot(unittest.TestCase):
             self.assertEqual(row["runId"],run_id); self.assertEqual(row["provenance"],"runtime")
             self.assertTrue(second[1]["result"]["isError"])
             real=body(second[2]); self.assertTrue(real["blocked"]); self.assertIn("presupuesto",real["reason"])
+    def test_audit_profiles_and_cancel(self):
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,FACTORY_STATE_DIR=d)
+            # Perfil standard: fases 3 y 5 separadas, doble crítico — presupuesto mayor
+            r=rpc("audit.mjs",[tool(1,"audit_run_simulated",{"profile":"standard"})],ROOT,env)
+            sim=body(r[0])
+            self.assertEqual(sim["profile"],"standard")
+            self.assertEqual(sim["status"],"complete",sim.get("incompleteReason"))
+            self.assertEqual(sim["phasesComplete"],[1,2,3,4,5,6])
+            self.assertGreaterEqual(sim["invocations"],10)
+            self.assertEqual(sim["ledgerValidator"],"pass"); self.assertEqual(sim["findingsValidator"],"pass")
+            # Perfil inválido: rechazado por el schema del tool
+            r2=rpc("audit.mjs",[tool(1,"audit_run_simulated",{"profile":"full"})],ROOT,env)
+            self.assertTrue(r2[0]["result"]["isError"])
+    def test_audit_effective_cancel(self):
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_AUDIT_SLOW_INVOCATIONS_MS="4000")
+            proc=subprocess.Popen(["node",str(PLUGIN/"runtime"/"audit.mjs")],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,cwd=ROOT,env=env)
+            proc.stdin.write(json.dumps({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}})+"\n")
+            proc.stdin.write(json.dumps({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"audit_run_simulated","arguments":{"profile":"standard"}}})+"\n")
+            proc.stdin.close()
+            # El orquestador trabaja con invocaciones lentas mientras otra sesión
+            # descubre el run en curso (BD aislada) y lo cancela
+            time.sleep(6)
+            db=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
+            row=db.execute("SELECT run_id FROM security_audit_runs WHERE run_status='in_progress' ORDER BY created_at DESC LIMIT 1").fetchone()
+            db.close()
+            self.assertIsNotNone(row)
+            run_id=row[0]
+            cancel=rpc("audit.mjs",[tool(1,"audit_cancel_run",{"runId":run_id})],ROOT,env)
+            self.assertTrue(body(cancel[0])["cancelled"])
+            out,_=proc.communicate(timeout=90)
+            self.assertIsNotNone(out)
+            last=[json.loads(x) for x in out.splitlines()][-1]
+            payload=json.loads(last["result"]["content"][0]["text"])
+            self.assertEqual(payload["runId"],run_id)
+            self.assertIn(payload["status"],["cancelled","incomplete"])
+            final=rpc("audit.mjs",[tool(1,"audit_get_run",{"runId":run_id})],ROOT,env)
+            run=body(final[0])
+            self.assertEqual(run["status"],"incomplete")
+            # Cancelar un run ya cerrado: rechazado
+            again=rpc("audit.mjs",[tool(1,"audit_cancel_run",{"runId":run_id})],ROOT,env)
+            self.assertTrue(again[0]["result"]["isError"])
     def test_delegate_execution_mock(self):
         mock=str(ROOT/"test"/"opencode-mock.mjs")
         with tempfile.TemporaryDirectory() as d:

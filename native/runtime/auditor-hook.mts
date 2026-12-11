@@ -28,7 +28,7 @@ const PLUGIN_MCP_ALLOW=new Set([
 const PLUGIN_MCP_ASK=new Set([
  "mcp__plugin_factory_ledger__create_task","mcp__plugin_factory_ledger__start_run","mcp__plugin_factory_ledger__record_specialist_report","mcp__plugin_factory_ledger__record_evidence","mcp__plugin_factory_ledger__record_run_evidence","mcp__plugin_factory_ledger__cancel_run","mcp__plugin_factory_ledger__finish_run","mcp__plugin_factory_ledger__record_handoff",
  "mcp__plugin_factory_delegate__prepare_delegation","mcp__plugin_factory_delegate__run_delegation",
- "mcp__plugin_factory_audit__audit_run_simulated","mcp__plugin_factory_audit__audit_run_real"
+ "mcp__plugin_factory_audit__audit_run_simulated","mcp__plugin_factory_audit__audit_run_real","mcp__plugin_factory_audit__audit_cancel_run"
 ]);
 
 interface Verdict{exit:"allow"|"ask"|"deny";reason?:string}

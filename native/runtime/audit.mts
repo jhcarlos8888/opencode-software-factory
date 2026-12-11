@@ -30,7 +30,7 @@ const SEP=resolve("/");
 if(explicitReal===activeReal||explicitReal.startsWith(activeReal+SEP)||activeReal.startsWith(explicitReal+SEP))throw Error("FACTORY_STATE_DIR se solapa con el estado activo de la fábrica; audit se niega (fail-closed).");
 const {getFactoryDatabase}=await import("../../control-center/src/api/database.js");
 const {runSecurityAuditOrchestrator}=await import("../../control-center/src/api/security-audit-orchestrator.js");
-const {getSecurityAuditRun}=await import("../../control-center/src/api/security-audit-persistence.js");
+const {getSecurityAuditRun,updateSecurityAuditRunStatus}=await import("../../control-center/src/api/security-audit-persistence.js");
 import type {SecurityAuditAgentInvoker,SecurityAuditInvocationRequest,SecurityAuditInvocationResult,SecurityAuditRosterEntry} from "../../control-center/src/api/security-audit-orchestrator.js";
 
 const REAL_BLOCK="Ejecución real de auditoría bloqueada: requiere autorización expresa de presupuesto y paridad de seguridad certificada (Fases 3/5). La ruta simulada usa el mismo orquestador sin motores.";
@@ -61,13 +61,20 @@ function simulatedOutput(request:SecurityAuditInvocationRequest,hunterIndex:()=>
 }
 function simulatedInvoker():{invoker:SecurityAuditAgentInvoker;requests:SecurityAuditInvocationRequest[]}{
  const requests:SecurityAuditInvocationRequest[]=[];let hunter=0;
+ const slowMs=Number(process.env.FACTORY_NATIVE_AUDIT_SLOW_INVOCATIONS_MS??0)>0?Number(process.env.FACTORY_NATIVE_AUDIT_SLOW_INVOCATIONS_MS):0;
  return {requests,invoker:{
   async invoke(request):Promise<SecurityAuditInvocationResult>{
    requests.push(request);
+   if(slowMs>0)await new Promise(resolveDelay=>setTimeout(resolveDelay,slowMs));
    return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:`sim-${request.instanceId}`,handoffId:request.handoffId,status:"succeeded",output:simulatedOutput(request,()=>{hunter+=1;return hunter;}),startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:null};
   }
  }};
 }
+const PROFILE_BUDGETS:{[K in "quick"|"standard"|"deep"]:{maxInvocations:number;maxDurationMs:number}}={
+ quick:{maxInvocations:12,maxDurationMs:600000},
+ standard:{maxInvocations:30,maxDurationMs:900000},
+ deep:{maxInvocations:60,maxDurationMs:1800000}
+};
 function rosterFor():SecurityAuditRosterEntry[]{
  const engineByAgent:Record<string,"opencode"|"claude">={architect:"opencode",reverse:"claude",implementer:"opencode",reviewer:"claude",build:"opencode",tester:"claude","cloud-arbiter":"opencode"};
  return (["architect","build","implementer","reviewer","tester","reverse","cloud-arbiter"] as const).map(agentId=>({agentId,engine:engineByAgent[agentId]!,modelId:engineByAgent[agentId]==="opencode"?"opencode-go/mimo-v2.6-flash":"anthropic/claude-sonnet-4-5"}));
@@ -75,8 +82,9 @@ function rosterFor():SecurityAuditRosterEntry[]{
 
 const defs=[
  {name:"audit_status",description:"Estado del flujo de auditoría de seguridad nativo (simulación disponible; real bloqueada).",inputSchema:{type:"object",properties:{},additionalProperties:false}},
- {name:"audit_run_simulated",description:"Ejecuta el orquestador real completo (reconocimiento, cobertura, hunters, críticos, verificación, consolidación, presupuestos, reportes) contra un fixture temporal con invoker determinista; sin motores ni gasto.",inputSchema:{type:"object",properties:{},additionalProperties:false}},
+ {name:"audit_run_simulated",description:"Ejecuta el orquestador real completo (reconocimiento, cobertura, hunters, críticos, verificación, consolidación, presupuestos, reportes) contra un fixture temporal con invoker determinista; sin motores ni gasto. Perfil quick, standard o deep.",inputSchema:{type:"object",properties:{profile:{type:"string",enum:["quick","standard","deep"]}},additionalProperties:false}},
  {name:"audit_run_real",description:"Ejecución real contra motores: bloqueada hasta autorización de presupuesto y paridad certificada.",inputSchema:{type:"object",properties:{},additionalProperties:false}},
+ {name:"audit_cancel_run",description:"Cancela un run de auditoría en curso (otra sesión): marca cancelled_by_user y el orquestador lo detecta y detiene la simulación.",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64}},required:["runId"],additionalProperties:false}},
  {name:"audit_get_run",description:"Consulta un run de auditoría persistido en la BD aislada (procedencia runtime).",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64}},required:["runId"],additionalProperties:false}}
 ];
 
@@ -88,7 +96,10 @@ async function call(name:unknown,a:unknown){
   return {mode:"security-audit-native",realExecution:false,authorizesExecution:false,simulation:{orchestrator:"real (security-audit-orchestrator.ts)",policy:"source-only",profile:"quick",budget:{maxInvocations:12,maxConcurrency:1}},blocked:REAL_BLOCK};
  }
  if(name==="audit_run_simulated"){
-  if(Object.keys(args).length)throw Error("Unexpected arguments");
+  if(Object.keys(args).some(k=>k!=="profile"))throw Error("Unexpected arguments");
+  if("profile" in args&&!["quick","standard","deep"].includes(String(args.profile)))throw Error("Perfil inválido; usa quick, standard o deep (fail-closed).");
+  const profile="profile" in args?String(args.profile) as "quick"|"standard"|"deep":"quick";
+  const budget=PROFILE_BUDGETS[profile];
   const fixture=mkdtempSync(join(tmpdir(),"factory-native-audit-fixture-"));
   try{
    mkdirSync(join(fixture,"src","api"),{recursive:true});
@@ -100,11 +111,16 @@ async function call(name:unknown,a:unknown){
    const {invoker,requests}=simulatedInvoker();
    const logs:{area:string;kind:string;message:string}[]=[];
    const runId="sim-"+randomUUID();
+   const db=getFactoryDatabase();
+   // Cancelación inter-proceso: el orquestador consulta el registro real del
+   // run; otra sesión puede marcar cancelled_by_user y la simulación se
+   // detiene en el siguiente punto de control del orquestador.
+   const cancelled=()=>{try{const row=getSecurityAuditRun(db,runId);return row?.runStatus==="incomplete"&&row.incompleteReason==="cancelled_by_user";}catch{return false;}};
    const outcome=await runSecurityAuditOrchestrator(
-    {db:getFactoryDatabase(),invoker,log:e=>{logs.push({area:e.area,kind:e.kind,message:e.message});},isCancelled:()=>false},
-    {runId,projectPath:fixture,profile:"quick",intent:"full_audit",scope:{kind:"directory",scopePaths:["src/api","src/lib"]},budget:{maxInvocations:12,maxConcurrency:1,maxDurationMs:600000},sourceRef:null,sourceDirty:false,roster:rosterFor(),priorRuns:[]}
+    {db,invoker,log:e=>{logs.push({area:e.area,kind:e.kind,message:e.message});},isCancelled:cancelled},
+    {runId,projectPath:fixture,profile,intent:"full_audit",scope:{kind:"directory",scopePaths:["src/api","src/lib"]},budget:{maxInvocations:budget.maxInvocations,maxConcurrency:1,maxDurationMs:budget.maxDurationMs},sourceRef:null,sourceDirty:false,roster:rosterFor(),priorRuns:[]}
    );
-   return {simulation:true,runId:outcome.runId,status:outcome.status,incompleteReason:outcome.incompleteReason,phasesComplete:outcome.phasesComplete,pendingUnits:outcome.pendingUnits,unvalidatedFingerprints:outcome.unvalidatedFingerprints,ledgerValidator:outcome.ledgerValidator,findingsValidator:outcome.findingsValidator,invocations:requests.length,invocationsByPhase:requests.reduce<Record<string,number>>((acc,r)=>{acc[String(r.phase)]=(acc[String(r.phase)]??0)+1;return acc;},{}),engines:[...new Set(requests.map(r=>r.engine))],provenance:"simulated",note:"Orquestador real ejecutado con invoker determinista sobre fixture temporal; persistido en la BD aislada. NO es certificación: la ejecución real sigue bloqueada.",blocked:REAL_BLOCK,logsTail:logs.slice(-10)};
+   return {simulation:true,profile,runId:outcome.runId,status:outcome.status,incompleteReason:outcome.incompleteReason,incompleteReasons:outcome.incompleteReasons,phasesComplete:outcome.phasesComplete,pendingUnits:outcome.pendingUnits,unvalidatedFingerprints:outcome.unvalidatedFingerprints,ledgerValidator:outcome.ledgerValidator,findingsValidator:outcome.findingsValidator,invocations:requests.length,invocationsByPhase:requests.reduce<Record<string,number>>((acc,r)=>{acc[String(r.phase)]=(acc[String(r.phase)]??0)+1;return acc;},{}),engines:[...new Set(requests.map(r=>r.engine))],provenance:"simulated",note:"Orquestador real ejecutado con invoker determinista sobre fixture temporal; persistido en la BD aislada. NO es certificación: la ejecución real sigue bloqueada.",blocked:REAL_BLOCK,logsTail:logs.slice(-10)};
   }finally{
    rmSync(fixture,{recursive:true,force:true});
   }
@@ -112,6 +128,16 @@ async function call(name:unknown,a:unknown){
  if(name==="audit_run_real"){
   if(Object.keys(args).length)throw Error("Unexpected arguments");
   return {blocked:true,reason:REAL_BLOCK,authorizesExecution:false};
+ }
+ if(name==="audit_cancel_run"){
+  const runId=typeof args.runId==="string"&&args.runId.trim()&&args.runId.length<=64?args.runId:null;
+  if(!runId)throw Error("runId inválido");
+  const db=getFactoryDatabase();
+  const row=getSecurityAuditRun(db,runId);
+  if(!row)throw Error("Run de auditoría no encontrado: "+runId);
+  if(row.runStatus!=="in_progress")throw Error("El run no está en curso ("+row.runStatus+"): "+runId);
+  updateSecurityAuditRunStatus(db,runId,"incomplete","cancelled_by_user");
+  return {runId,cancelled:true,provenance:"runtime",note:"Marcado cancelled_by_user; el orquestador en curso lo detecta y detiene la ejecución en su siguiente punto de control."};
  }
  if(name==="audit_get_run"){
   const runId=typeof args.runId==="string"&&args.runId.trim()&&args.runId.length<=64?args.runId:null;
