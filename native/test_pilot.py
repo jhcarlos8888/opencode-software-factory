@@ -304,8 +304,26 @@ class Pilot(unittest.TestCase):
             arch=[a for a in snap["agents"] if a["agentId"]=="architect"][0]
             self.assertEqual(arch["status"],"cancelled")
             self.assertIn("delegation-cancelled-effective",{e["kind"] for e in snap["events"]})
-            # El proceso del delegate terminó (sin huérfanos en su lado); el mock fue terminado por SIGTERM
-            self.assertIsNotNone(proc.poll())
+            self.assertIsNotNone(proc.poll())  # el proceso del delegate terminó
+    def test_remediation_cycle(self):
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,FACTORY_STATE_DIR=d)
+            r=rpc("audit.mjs",[tool(1,"audit_remediation_cycle_simulated",{})],ROOT,env)
+            cycle=body(r[0])
+            self.assertTrue(cycle["simulation"])
+            self.assertEqual(cycle["focusedStatus"],"evidence_ready")
+            self.assertEqual(cycle["remediationState"],"verified_fixed")
+            self.assertEqual(cycle["attempted"],2)  # doble verificador cross-engine
+            self.assertEqual(cycle["receipts"],2)
+            self.assertTrue(cycle["fingerprint"].startswith("fp-"))
+            self.assertIn("presupuesto",cycle["blocked"])
+            # La remediación quedó persistida con evidencia en la BD aislada
+            db=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
+            row=db.execute("SELECT state, evidence_json FROM security_audit_remediations WHERE run_id=? AND fingerprint=?",(cycle["auditRunId"],cycle["fingerprint"])).fetchone()
+            db.close()
+            self.assertEqual(row[0],"verified_fixed")
+            evidence=json.loads(row[1])
+            self.assertGreaterEqual(len(evidence),2)
     def test_audit_simulation(self):
         with tempfile.TemporaryDirectory() as d:
             env=dict(os.environ,FACTORY_STATE_DIR=d)

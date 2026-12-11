@@ -1,5 +1,5 @@
 import {createInterface} from "node:readline";
-import {randomUUID} from "node:crypto";
+import {randomUUID,createHash} from "node:crypto";
 import {homedir} from "node:os";
 import {join,resolve} from "node:path";
 import {mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync} from "node:fs";
@@ -28,9 +28,13 @@ if(explicitReal!==explicitStateDir)throw Error("FACTORY_STATE_DIR contiene enlac
 const activeReal=(()=>{try{return realpathSync(ACTIVE_STATE_ROOT);}catch{return ACTIVE_STATE_ROOT;}})();
 const SEP=resolve("/");
 if(explicitReal===activeReal||explicitReal.startsWith(activeReal+SEP)||activeReal.startsWith(explicitReal+SEP))throw Error("FACTORY_STATE_DIR se solapa con el estado activo de la fábrica; audit se niega (fail-closed).");
-const {getFactoryDatabase}=await import("../../control-center/src/api/database.js");
+const {getFactoryDatabase,createExecutionRecords,updateExecutionRun,updateExecutionAgent,appendExecutionAgent,getExecutionSnapshot}=await import("../../control-center/src/api/database.js");
 const {runSecurityAuditOrchestrator}=await import("../../control-center/src/api/security-audit-orchestrator.js");
-const {getSecurityAuditRun,updateSecurityAuditRunStatus}=await import("../../control-center/src/api/security-audit-persistence.js");
+const {getSecurityAuditRun,updateSecurityAuditRunStatus,listSecurityAuditFindings,createSecurityAuditRemediation,transitionSecurityAuditRemediation}=await import("../../control-center/src/api/security-audit-persistence.js");
+const {prepareFocusedRevalidation}=await import("../../control-center/src/api/security-audit-focused-revalidation.js");
+const {beginFocusedVerificationLedger,chargeFocusedVerificationAttempt,recordFocusedEngineResult,acceptFocusedVerificationReceipt,finishFocusedVerificationLedger}=await import("../../control-center/src/api/security-audit-focused-ledger.js");
+const {runFocusedVerification}=await import("../../control-center/src/api/security-audit-focused-runner.js");
+const {focusedLineSha256}=await import("../../control-center/src/api/security-audit-focused-native.js");
 import type {SecurityAuditAgentInvoker,SecurityAuditInvocationRequest,SecurityAuditInvocationResult,SecurityAuditRosterEntry} from "../../control-center/src/api/security-audit-orchestrator.js";
 
 const REAL_BLOCK="Ejecución real de auditoría bloqueada: requiere autorización expresa de presupuesto y paridad de seguridad certificada (Fases 3/5). La ruta simulada usa el mismo orquestador sin motores.";
@@ -85,7 +89,8 @@ const defs=[
  {name:"audit_run_simulated",description:"Ejecuta el orquestador real completo (reconocimiento, cobertura, hunters, críticos, verificación, consolidación, presupuestos, reportes) contra un fixture temporal con invoker determinista; sin motores ni gasto. Perfil quick, standard o deep.",inputSchema:{type:"object",properties:{profile:{type:"string",enum:["quick","standard","deep"]}},additionalProperties:false}},
  {name:"audit_run_real",description:"Ejecución real contra motores: bloqueada hasta autorización de presupuesto y paridad certificada.",inputSchema:{type:"object",properties:{},additionalProperties:false}},
  {name:"audit_cancel_run",description:"Cancela un run de auditoría en curso (otra sesión): marca cancelled_by_user y el orquestador lo detecta y detiene la simulación.",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64}},required:["runId"],additionalProperties:false}},
- {name:"audit_get_run",description:"Consulta un run de auditoría persistido en la BD aislada (procedencia runtime).",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64}},required:["runId"],additionalProperties:false}}
+ {name:"audit_get_run",description:"Consulta un run de auditoría persistido en la BD aislada (procedencia runtime).",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64}},required:["runId"],additionalProperties:false}},
+ {name:"audit_remediation_cycle_simulated",description:"Ciclo completo de remediación/revalidación en simulación: auditoría simulada → cambio remediador → remediación vinculada → plan de revalidación → verificación focalizada con doble verificador determinista → transición verified_fixed con evidencia. Sin motores ni gasto.",inputSchema:{type:"object",properties:{},additionalProperties:false}}
 ];
 
 async function call(name:unknown,a:unknown){
@@ -138,6 +143,82 @@ async function call(name:unknown,a:unknown){
   if(row.runStatus!=="in_progress")throw Error("El run no está en curso ("+row.runStatus+"): "+runId);
   updateSecurityAuditRunStatus(db,runId,"incomplete","cancelled_by_user");
   return {runId,cancelled:true,provenance:"runtime",note:"Marcado cancelled_by_user; el orquestador en curso lo detecta y detiene la ejecución en su siguiente punto de control."};
+ }
+ if(name==="audit_remediation_cycle_simulated"){
+  if(Object.keys(args).length)throw Error("Unexpected arguments");
+  const fixture=mkdtempSync(join(tmpdir(),"factory-native-remediation-fixture-"));
+  try{
+   mkdirSync(join(fixture,"src","api"),{recursive:true});
+   mkdirSync(join(fixture,"src","lib"),{recursive:true});
+   writeFileSync(join(fixture,"src","api","handler.ts"),"export const handle = () => 1;\n");
+   writeFileSync(join(fixture,"src","api","util.ts"),"export const util = () => 2;\n");
+   writeFileSync(join(fixture,"src","lib","index.ts"),"export const lib = () => 3;\n");
+   writeFileSync(join(fixture,"README.md"),"readme\n");
+   const db=getFactoryDatabase();
+   // 1) Auditoría simulada completa (la que produce el hallazgo confirmado)
+   const {invoker,requests}=simulatedInvoker();
+   const auditRunId="sim-"+randomUUID();
+   const auditOutcome=await runSecurityAuditOrchestrator(
+    {db,invoker,log:()=>{},isCancelled:()=>false},
+    {runId:auditRunId,projectPath:fixture,profile:"quick",intent:"full_audit",scope:{kind:"directory",scopePaths:["src/api","src/lib"]},budget:{maxInvocations:12,maxConcurrency:1,maxDurationMs:600000},sourceRef:null,sourceDirty:false,roster:rosterFor(),priorRuns:[]}
+   );
+   if(auditOutcome.status!=="complete")throw Error("La auditoría simulada no completó ("+auditOutcome.status+"); no hay base para remediar.");
+   const confirmed=listSecurityAuditFindings(db,auditRunId).find(f=>f.verdict==="confirmed");
+   if(!confirmed||typeof confirmed.fingerprint!=="string")throw Error("La simulación no produjo hallazgos confirmados; nada que remediar.");
+   const fingerprint=confirmed.fingerprint;
+   // 2) Cambio remediador simulado sobre la ruta del hallazgo (archivo cambia de hash)
+   writeFileSync(join(fixture,"src","api","handler.ts"),"export const handle = () => { verifyOwnershipOrReject(); return 1; };\n");
+   // 3) Ejecución vinculada de remediación (ledger de ejecuciones) exitosa y POSTERIOR
+   // Margen temporal explícito: el contrato exige finishedAt estrictamente posterior.
+   await new Promise(resolveMargin=>setTimeout(resolveMargin,120));
+   const executionRunId="sim-rem-"+randomUUID();
+   createExecutionRecords(
+    {id:executionRunId,threadId:null,roundNumber:1,configurationSnapshot:{securityRemediation:{auditRunId,fingerprints:[fingerprint]}} as never,continuityContext:"",projectPath:fixture,instructions:"Remediación simulada del hallazgo "+fingerprint,status:"queued",startedAt:new Date().toISOString()},
+    []);
+   updateExecutionRun(executionRunId,"succeeded",true);
+   // 4) Registro de remediación y transición a in_progress
+   createSecurityAuditRemediation(db,{runId:auditRunId,fingerprint,executionRunId});
+   transitionSecurityAuditRemediation(db,auditRunId,fingerprint,"in_progress");
+   // 5) Plan de revalidación con el mecanismo original (exige todo el contrato)
+   const plan=await prepareFocusedRevalidation({db,getExecution:getExecutionSnapshot,roster:rosterFor(),auditRunId,fingerprint});
+   // 6) Ejecución dedicada "queued" para la revalidación, sellada con el hash del plan
+   const planSha256=createHash("sha256").update(JSON.stringify(plan)).digest("hex");
+   const focusedExecutionRunId="sim-foc-"+randomUUID();
+   createExecutionRecords(
+    {id:focusedExecutionRunId,threadId:null,roundNumber:1,configurationSnapshot:{focusedRevalidation:{planSha256}} as never,continuityContext:"",projectPath:fixture,instructions:"Revalidación focalizada simulada del hallazgo "+fingerprint,status:"queued",startedAt:new Date().toISOString()},
+    []);
+   // 7) Verificación focalizada con verificador determinista "fixed" (doble, cross-engine)
+   const rejectedRecord={fingerprint,verdict:"rejected",title:"Reclamo descartado tras remediación simulada",description:"La ruta remediada cierra la frontera antes del cambio.",claimed_root_cause:"causa original alegada",trace:[{kind:"entrypoint",file:"src/api/handler.ts",line:1,scope:"handle",description:"Entrada de atacante."}],evidence:[{file:"src/api/handler.ts",line:1,description:"Comprobación de propiedad presente tras la remediación."}],reason:"la comprobación ahora precede al cambio"};
+   // Evidencia de lectura nativa: hash de la línea remediada (verificador determinista
+   // "leyó" el archivo; el runner valida el hash contra la captura real del archivo).
+   const remediatedLine="export const handle = () => { verifyOwnershipOrReject(); return 1; };";
+   const nativeCheck={file:"src/api/handler.ts",line:1,lineSha256:focusedLineSha256(remediatedLine)};
+   beginFocusedVerificationLedger(db,focusedExecutionRunId,plan);
+   const focusedOutcome=await runFocusedVerification({
+    plan,
+    originalRecord:confirmed.payload,
+    invoke:async request=>{
+     // Identidad de ejecución por intento: fila de agente propia del ledger de ejecuciones
+     appendExecutionAgent({id:request.instanceId,runId:focusedExecutionRunId,agentId:request.verifier.agentId,engine:request.verifier.engine,modelId:request.verifier.modelId,permissionProfile:"read-only",status:"queued"});
+     chargeFocusedVerificationAttempt(db,focusedExecutionRunId,request);
+     const sessionId="fs-"+randomUUID();
+     updateExecutionAgent(request.instanceId,{status:"succeeded",sessionId});
+     const result={instanceId:request.instanceId,agentRunId:request.instanceId,handoffId:"FH-"+randomUUID(),sessionId,verifier:request.verifier,status:"succeeded" as const,
+      output:JSON.stringify({fingerprint,decision:"fixed",record:rejectedRecord,source_checks:[{file:"src/api/handler.ts",line:1,quote:"verifyOwnershipOrReject();"}]}),
+      nativeSourceChecks:[nativeCheck]};
+     recordFocusedEngineResult(db,focusedExecutionRunId,result);
+     return result;
+    },
+    onReceipt:receipt=>acceptFocusedVerificationReceipt(db,focusedExecutionRunId,receipt)
+   });
+   finishFocusedVerificationLedger(db,focusedExecutionRunId,focusedOutcome);
+   // 7) Transición final con evidencia real de revalidación
+   if(focusedOutcome.status!=="evidence_ready")throw Error("La revalidación focalizada no produjo evidencia lista ("+focusedOutcome.status+" — "+(focusedOutcome.reason??"sin motivo")+"; intentos "+focusedOutcome.attempted+"; recibos "+focusedOutcome.receipts.length+"); no se marca verified_fixed.");
+   transitionSecurityAuditRemediation(db,auditRunId,fingerprint,"verified_fixed",focusedOutcome.receipts);
+   return {simulation:true,auditRunId,fingerprint,auditInvocations:requests.length,focusedStatus:focusedOutcome.status,attempted:focusedOutcome.attempted,receipts:focusedOutcome.receipts.length,remediationState:"verified_fixed",provenance:"simulated",note:"Ciclo completo de remediación/revalidación ejecutado con los mecanismos originales y verificador determinista sobre fixture temporal; NO es una remediación real: la ejecución real sigue bloqueada.",blocked:REAL_BLOCK};
+  }finally{
+   rmSync(fixture,{recursive:true,force:true});
+  }
  }
  if(name==="audit_get_run"){
   const runId=typeof args.runId==="string"&&args.runId.trim()&&args.runId.length<=64?args.runId:null;
