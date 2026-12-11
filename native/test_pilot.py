@@ -18,7 +18,7 @@ class Pilot(unittest.TestCase):
         for skill in ("plan","status","workflow"): self.assertTrue((PLUGIN/"skills"/skill/"SKILL.md").is_file())
         hooks=json.loads((PLUGIN/"hooks"/"hooks.json").read_text())
         pre=hooks["hooks"]["PreToolUse"][0]
-        self.assertEqual(pre["matcher"],"Bash|Edit|Write|MultiEdit|NotebookEdit")
+        self.assertEqual(pre["matcher"],"*")  # cobertura total: toda herramienta pasa por el Auditor
         self.assertEqual(pre["hooks"][0]["onFailure"],"block")  # fail-closed ante fallo del runner
         marketplace=json.loads((PLUGIN.parent/"marketplace.json").read_text())
         self.assertEqual(marketplace["plugins"][0]["source"],"./factory")  # instalación reversible documentada
@@ -184,36 +184,49 @@ class Pilot(unittest.TestCase):
             rpc("delegate.mjs",[msg(1,"initialize")],ROOT)  # sin FACTORY_STATE_DIR: se niega
     def hook(self,payload):
         p=subprocess.run(["node",str(PLUGIN/"runtime"/"auditor-hook.mjs")],input=payload,text=True,capture_output=True,cwd=ROOT,timeout=10)
-        return p.returncode,p.stderr
+        return p.returncode,p.stderr,p.stdout
     def test_auditor_hook(self):
         def t(name,inp,cwd=None): return self.hook(json.dumps({"tool_name":name,"tool_input":inp,"cwd":cwd or str(ROOT)}))
         # Denegaciones efectivas (exit 2 + motivo del Auditor)
-        for rc,err in [t("Write",{"file_path":".env","content":"x"}),
+        for rc,err,_ in [t("Write",{"file_path":".env","content":"x"}),
                        t("Edit",{"file_path":"~/.ssh/config"}),
                        t("Write",{"file_path":"keys/prod.pem"}),
                        t("NotebookEdit",{"notebook_path":".aws/notebook"}),
-                       t("Write",{"file_path":"/tmp/otro-proyecto/fuera.ts"}),  # fuera del proyecto (hallazgo 1)
+                       t("Write",{"file_path":"/tmp/otro-proyecto/fuera.ts"}),
                        t("Write",{}),
+                       t("Write",{"file_path":"docs/../..//fuera.ts"}),  # escape por normalización
                        self.hook(json.dumps({"tool_name":"Write","tool_input":{"file_path":"src/main.ts"}})),  # sin cwd => fail-closed
                        t("Bash",{"command":"cat .env"}),
                        t("Bash",{"command":"rm -rf ~/.ssh/known_hosts"}),
                        t("Bash",{"command":"claude --dangerously-skip-permissions"}),
-                       t("Bash",{"command":"sudo apt-get install x"}),  # política madura: control de procesos
-                       t("Bash",{"command":"git config --global user.name x"}),  # política madura: config global
+                       t("Bash",{"command":"sudo apt-get install x"}),
+                       t("Bash",{"command":"git config --global user.name x"}),
                        t("Bash",{"command":"cat config","dangerouslyDisableSandbox":True}),
                        t("Bash",{}),
-                       t("SomeUnknownTool",{"x":1}),  # catálogo cerrado (hallazgo 2)
+                       t("WebFetch",{"url":"https://example.com"}),  # egreso de red: cerrado
+                       t("SomeUnknownTool",{"x":1}),
+                       t("mcp__plugin_factory_ledger__herramienta_desconocida",{}),  # tool del plugin no catalogada
                        t("",{}),
                        self.hook("no es json")]:
             self.assertEqual(rc,2,err); self.assertIn("[Auditor Software Factory]",err)
-        # Permitidos o en cola humana nativa (exit 0)
-        for rc,_ in [t("Write",{"file_path":"src/main.ts","content":"x"}),
-                     t("Edit",{"file_path":"README.md"}),
-                     t("Bash",{"command":"ls -la"}),
-                     t("Bash",{"command":"npm test"}),
-                     t("Read",{}),
+        # Ask: JSON estructurado oficial (permissionDecision ask)
+        asks=[t("Write",{"file_path":"src/main.ts","content":"x"}),
+              t("Edit",{"file_path":"README.md"}),
+              t("Bash",{"command":"ls -la"}),
+              t("Bash",{"command":"npm test"}),
+              t("mcp__plugin_factory_ledger__record_evidence",{"threadId":"x","source":"s","content":"c"}),
+              t("mcp__plugin_factory_delegate__run_delegation",{"runId":"x","agentId":"architect"}),
+              t("mcp__otro_servidor__alguna_tool",{})]
+        for rc,err,out in asks:
+            self.assertEqual(rc,0); decision=json.loads(out)["hookSpecificOutput"]
+            self.assertEqual(decision["permissionDecision"],"ask")
+            self.assertEqual(decision["hookEventName"],"PreToolUse")
+        # Allow: exit 0 sin salida estructurada
+        for rc,_,out in [t("Read",{}),
                      t("Task",{"description":"delegación"}),
                      t("mcp__plugin_factory_filesystem__read_file",{"path":"README.md"}),
-                     t("mcp__otro_servidor__alguna_tool",{})]:  # MCP ajeno: cola humana, no silencioso
-            self.assertEqual(rc,0)
+                     t("mcp__plugin_factory_planner__pilot_status",{}),
+                     t("mcp__plugin_factory_ledger__get_task",{"threadId":"x"}),
+                     t("mcp__plugin_factory_delegate__delegate_status",{})]:
+            self.assertEqual(rc,0); self.assertEqual(out.strip(),"")
 if __name__=="__main__": unittest.main()

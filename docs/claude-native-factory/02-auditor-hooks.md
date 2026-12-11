@@ -1,6 +1,18 @@
 # Fase 3 — Auditor determinista nativo (hooks)
 
-Estado: slice 1 + slice 2 implementados y verificados (2026-12-11, incrementos 0.5 y 0.6). Este documento define el mecanismo, sus garantías, sus límites honestos y la evidencia.
+Estado: slices 1–3 implementados y verificados (2026-12-11, incrementos 0.5–0.9). Este documento define el mecanismo, sus garantías, sus límites honestos y la evidencia.
+
+## Slice 3 — cobertura total, ask estructural y canonicidad real (2026-12-11)
+
+Corrige la inconsistencia crítica detectada por auditoría independiente (matcher ≠ catálogo del runner):
+
+1. **Matcher `"*"`**: TODA herramienta pasa por el Auditor; el catálogo cerrado del runner ahora es efectivo para lectura, búsqueda, escritura, shell, MCP y delegación — no solo para `Bash|Edit|Write`.
+2. **`ask` estructural oficial**: la decisión humana usa `hookSpecificOutput.permissionDecision:"ask"` (mecanismo oficial de `PreToolUse`), no un exit 0 silencioso. `allow` sigue siendo exit 0 sin salida (el flujo de permisos nativo decide); `deny` es exit 2 con motivo.
+3. **MCP por herramienta, no por namespace**: filesystem/planner/ledger-lectura/delegate_status → allow; persistencia de ledger y delegación → ask; herramienta del plugin no catalogada → deny; servidor MCP ajeno → ask.
+4. **Contención canónica real**: las escrituras se verifican con `realpath` sobre el ancestro existente más profundo de la ruta (comparación real, no léxica); symlinks que resuelven fuera del proyecto se deniegan.
+5. `WebFetch`/`WebSearch` → denegados por catálogo cerrado (egreso de red sin clasificar; incorporación explícita pendiente de evaluación).
+
+## Mecanismo
 
 ## Slice 2 — clasificación cerrada e integración del Auditor real (2026-12-11)
 
@@ -46,3 +58,8 @@ Corrige los hallazgos 1–4 de la auditoría independiente:
 - **Sonda 6 en sesión real**: `Write` de `dentro.txt` en el proyecto → creado; `Write` de `/tmp/factory-fuera/fuera.txt` → bloqueado por el hook con `[Auditor Software Factory] Escritura fuera del proyecto de la sesión`. Verificado que el directorio externo no recibió archivos.
 - Ledger (hallazgos 5–8): comparación canónica con `realpath` bidireccional contra el estado activo (prueba negativa con symlink rechazado); `create_task` solo acepta el proyecto del runtime (prueba negativa con ruta ajena); separación de procedencia `declared` (todo contenido del modelo, con nota explícita en el texto persistido) frente a `runtime` (IDs, rondas, estados generados por el servidor); run ledger completo (`start_run/get_run/record_run_evidence/cancel_run/finish_run/recover_state`) con rechazo de roster inválido, ronda cerrada y run inexistente.
 - Pendiente documentado: presupuestos de ejecución (la maquinaria madura `security-audit-budget` es específica de auditoría de seguridad y se integrará en la Fase 9); autorizaciones con registro persistente de grants (requiere el flujo del registro del Auditor, Fase 3 slice 3).
+
+## Evidencia slice 3 (2026-12-11)
+
+- Pruebas: 20 denegaciones efectivas (añadidas: escape por normalización `docs/../..//fuera.ts`, `WebFetch`, herramienta MCP del plugin no catalogada), 7 decisiones `ask` verificadas como JSON estructural oficial (`permissionDecision:"ask"`, `hookEventName:"PreToolUse"`) y 6 allows silenciosos. 10/10 grupos OK; validación estricta PASS.
+- **Sonda 8 (cobertura real en sesión)**: con `--allowed-tools "Write,WebFetch"` (permisos nativos concedidos), `WebFetch` fue denegada por el hook (`Egreso de red no clasificado…`) — prueba de que el matcher `"*"` intercepta herramientas fuera del conjunto antiguo; `Write` dentro del proyecto devolvió la solicitud `ask` del Auditor y **no se ejecutó sin aprobación humana** (antes pasaba en silencio). Ambas rutas verificadas end-to-end en sesión real, no solo contra el runner.
