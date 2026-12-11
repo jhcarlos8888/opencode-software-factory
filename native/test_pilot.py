@@ -14,7 +14,7 @@ class Pilot(unittest.TestCase):
         self.assertEqual(len(inv["skills"]),13)
         for k,v in inv["sha256"].items(): self.assertEqual(hashlib.sha256((PLUGIN/k).read_bytes()).hexdigest(),v)
         self.assertEqual(len(list((PLUGIN/"agents").glob("*.md"))),7)
-        self.assertEqual(sorted(p.name for p in (PLUGIN/"commands").glob("*.md")),["build.md","config.md","doctor.md","resume.md","reverse.md","review.md","security.md","test.md","usage.md"])
+        self.assertEqual(sorted(p.name for p in (PLUGIN/"commands").glob("*.md")),["build.md","certify.md","config.md","doctor.md","resume.md","reverse.md","review.md","security.md","test.md","usage.md"])
         for skill in ("plan","status","workflow"): self.assertTrue((PLUGIN/"skills"/skill/"SKILL.md").is_file())
         hooks=json.loads((PLUGIN/"hooks"/"hooks.json").read_text())
         pre=hooks["hooks"]["PreToolUse"][0]
@@ -397,6 +397,9 @@ class Pilot(unittest.TestCase):
             env_off=dict(os.environ,FACTORY_STATE_DIR=d)
             blocked=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":"x"})],ROOT,env_off)
             self.assertTrue(body(blocked[0])["blocked"]); self.assertIn("presupuesto",body(blocked[0])["reason"])
+            # Ejecución duplicada: el agente ya succeeded en esta ronda — rechazada
+            dup=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":"x"})],ROOT,env)
+            self.assertTrue(dup[0]["result"]["isError"]); self.assertIn("duplicada",dup[0]["result"]["content"][0]["text"])
             # Identidad y eventos persistidos con procedencia y redacción
             run=rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,env)
             snap=body(run[0])

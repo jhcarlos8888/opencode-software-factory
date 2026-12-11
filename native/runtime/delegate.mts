@@ -154,6 +154,12 @@ async function call(name:unknown,a:unknown){
    return {runId,agentId,blocked:true,reason,authorizesExecution:false};
   }
   if(!("instructions" in args))throw Error("instructions es obligatorio para ejecutar una delegación.");
+  // Prevención de ejecuciones duplicadas (tras los bloqueos de autorización):
+  // solo se delega sobre agentes aún no ejecutados o fallidos reintentables;
+  // no se pisa una identidad de ejecución existente.
+  if(!["queued","failed"].includes(rosterAgent.status))throw Error("Ejecución duplicada rechazada: el especialista ya tiene una ejecución registrada en estado "+rosterAgent.status+" de esta ronda.");
+  const executionId=rosterAgent.id;
+  updateExecutionAgent(executionId,{status:"running",startedAt:new Date().toISOString()});
   const instructions=redactSecrets(text(args.instructions,MAX_INSTRUCTIONS));
   const timeoutMs=Number(process.env.FACTORY_NATIVE_OPENCODE_TIMEOUT_MS??0)>1000?Number(process.env.FACTORY_NATIVE_OPENCODE_TIMEOUT_MS):90000;
   const startedAt=new Date().toISOString();
@@ -216,7 +222,7 @@ async function call(name:unknown,a:unknown){
     stopPoller=true;
    }
    if(cancelledByLedger){
-    updateExecutionAgent(rosterAgent.id,{status:"cancelled",finishedAt:new Date().toISOString()});
+    updateExecutionAgent(executionId,{status:"cancelled",finishedAt:new Date().toISOString()});
     addExecutionEvent(runId,"delegate","delegation-cancelled-effective","Cancelación efectiva: sesión del motor interrumpida (interrupt), sesión eliminada y proceso terminado tras cancel_run registrado en el ledger por otra sesión.");
     return {runId,agentId,engine:"opencode",modelId,sessionId,cancelledEffective:true,provenance:"runtime",note:"El motor externo fue interrumpido y terminado; el estado SQLite coincide con la cancelación real."};
    }
@@ -225,7 +231,7 @@ async function call(name:unknown,a:unknown){
    validateOpenCodeTurnResult(finalText,messages,{rejectedPermission:false});
    const after=await req("GET","/api/session/"+encodeURIComponent(sessionId),undefined,5000).catch(()=>null);
    const usage=after&&typeof after==="object"&&(after as {data?:{usage?:unknown}}).data?(after as {data:{usage?:unknown}}).data.usage??null:null;
-   updateExecutionAgent(rosterAgent.id,{sessionId,status:"succeeded",startedAt,finishedAt:new Date().toISOString()});
+   updateExecutionAgent(executionId,{sessionId,status:"succeeded",startedAt,finishedAt:new Date().toISOString()});
    addExecutionEvent(runId,"delegate","delegation-executed","Ejecución controlada completada (provenance runtime): engine=opencode agent="+agentId+" model="+modelId+" session="+sessionId);
    // Telemetría estructurada: evento dedicado cuyo mensaje ES JSON puro
    // (sin regex sobre texto libre para extraer métricas).
@@ -234,7 +240,7 @@ async function call(name:unknown,a:unknown){
    return {runId,agentId,engine:"opencode",modelId,sessionId,usage,provenance:"observed",resultText:finalText.slice(0,4000),note:"Salida observada por el runtime vía HTTP del proceso controlado; identidad auténtica de sesión persistida; no es certificación humana."};
   }catch(error){
    try{if(sessionId&&port&&authHeader)await fetch("http://127.0.0.1:"+port+"/api/session/"+encodeURIComponent(sessionId)+"/interrupt",{method:"POST",headers:{Authorization:authHeader},signal:AbortSignal.timeout(3000)});}catch{}
-   updateExecutionAgent(rosterAgent.id,{status:"failed",error:redactSecrets(String(error).slice(0,500)),finishedAt:new Date().toISOString()});
+   updateExecutionAgent(executionId,{status:"failed",error:redactSecrets(String(error).slice(0,500)),finishedAt:new Date().toISOString()});
    addExecutionEvent(runId,"delegate","delegation-failed","Fallo de ejecución controlada (provenance runtime): "+redactSecrets(String(error).slice(0,1000)));
    throw error;
   }finally{
