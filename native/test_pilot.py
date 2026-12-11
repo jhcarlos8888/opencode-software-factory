@@ -248,14 +248,33 @@ class Pilot(unittest.TestCase):
             self.assertEqual(arch["handoffOut"][0]["toAgent"],"reviewer")
     def test_receipts_post_tool_use(self):
         with tempfile.TemporaryDirectory() as state, tempfile.TemporaryDirectory() as d:
-            p=subprocess.run(["node",str(PLUGIN/"runtime"/"auditor-receipt.mjs")],input=json.dumps({"tool_name":"Bash","cwd":d,"tool_input":{"command":"cat README.md password=hunter2secretvalue"},"tool_response":{"ok":True}}),text=True,capture_output=True,cwd=ROOT,timeout=10,env=dict(os.environ,XDG_STATE_HOME=state))
-            self.assertEqual(p.returncode,0)
+            env=dict(os.environ,XDG_STATE_HOME=state)
+            for i in range(3):
+                p=subprocess.run(["node",str(PLUGIN/"runtime"/"auditor-receipt.mjs")],input=json.dumps({"tool_name":"Bash","session_id":"sess-"+str(i),"cwd":d,"tool_input":{"command":"cat README.md password=hunter2secretvalue"},"tool_response":{"ok":True}}),text=True,capture_output=True,cwd=ROOT,timeout=10,env=env)
+                self.assertEqual(p.returncode,0)
             receipts=pathlib.Path(state,"opencode-software-factory-native","receipts","receipts.jsonl")
             self.assertTrue(receipts.is_file())
-            line=json.loads(receipts.read_text().splitlines()[-1])
-            self.assertEqual(line["tool"],"Bash"); self.assertEqual(line["provenance"],"runtime")
-            self.assertIn("[REDACTED]",line["inputSummary"])
-            self.assertNotIn("hunter2secretvalue",line["inputSummary"])
+            self.assertEqual(oct(receipts.stat().st_mode & 0o777),"0o600")  # permisos restrictivos
+            lines=[json.loads(x) for x in receipts.read_text().splitlines()]
+            self.assertEqual(len(lines),3)
+            for line in lines:
+                self.assertIn("[REDACTED]",line["receipt"]["inputSummary"])
+                self.assertNotIn("hunter2secretvalue",line["receipt"]["inputSummary"])
+                self.assertEqual(line["receipt"]["provenance"],"runtime")
+            self.assertEqual(lines[0]["prevHash"],"genesis")
+            for a,b in zip(lines,lines[1:]): self.assertEqual(b["prevHash"],a["entryHash"])  # cadena
+            # Verificación de cadena íntegra
+            v=subprocess.run(["node",str(PLUGIN/"runtime"/"auditor-receipt.mjs")],input="{}",text=True,capture_output=True,cwd=ROOT,timeout=10,env=dict(env,FACTORY_RECEIPTS_VERIFY="1"))
+            check=json.loads(v.stdout)
+            self.assertTrue(check["chainValid"]); self.assertEqual(check["entries"],3)
+            # Alteración detectada: se reemplaza una línea y la cadena se rompe
+            tampered=lines[1]["entryHash"]  # guardar
+            raw_lines=receipts.read_text().splitlines()
+            raw_lines[1]=raw_lines[1].replace('"Bash"','"Edit"')
+            receipts.write_text("\n".join(raw_lines)+"\n")
+            v2=subprocess.run(["node",str(PLUGIN/"runtime"/"auditor-receipt.mjs")],input="{}",text=True,capture_output=True,cwd=ROOT,timeout=10,env=dict(env,FACTORY_RECEIPTS_VERIFY="1"))
+            check2=json.loads(v2.stdout)
+            self.assertFalse(check2["chainValid"]); self.assertEqual(check2["firstAlteredIndex"],1)
     def test_effective_cancellation(self):
         mock=str(ROOT/"test"/"opencode-mock.mjs")
         with tempfile.TemporaryDirectory() as d:
