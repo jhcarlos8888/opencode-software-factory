@@ -1,7 +1,7 @@
 import {createInterface} from "node:readline";
 import {homedir} from "node:os";
-import {join,resolve} from "node:path";
-import {accessSync,constants,mkdirSync,realpathSync} from "node:fs";
+import {dirname,join,resolve} from "node:path";
+import {accessSync,constants,mkdirSync,readFileSync,realpathSync} from "node:fs";
 import {spawn,type ChildProcess} from "node:child_process";
 import {createServer as netServer} from "node:net";
 import {request as httpRequest} from "node:http";
@@ -33,6 +33,32 @@ const {validateOpenCodeTurnResult}=await import("../../control-center/src/api/op
 const SPECIALISTS=new Set(["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]);
 const MAX_INSTRUCTIONS=20000;
 const EXECUTION_BLOCK="Ejecución real bloqueada en este slice: requiere el cliente de sesión (Fase 5 slice 2) y autorización expresa de presupuesto. No se ejecutó nada ni se consumió cuota.";
+// P4 — perfiles multiproveedor funcionales y reversibles: archivo editable por
+// el USUARIO (nunca por el modelo), sin secretos, junto al estado aislado.
+// Selección efectiva: interfaz = Claude Code nativo (/model del usuario);
+// motor auxiliar = profile.auxEngine; modelos por especialista = asignaciones
+// autoritativas de la BD. Sin tocar ~/.claude/settings.json ni credenciales.
+const PROFILES_PATH=join(dirname(explicitStateDir),"profiles.json");
+const DEFAULT_PROFILES={active:"opencode-go",profiles:{
+ "opencode-go":{interface:"claude-code",auxEngine:"opencode-go",notes:"Perfil por defecto: interfaz Claude Code con el gateway propio del usuario (alias intactos); motor auxiliar OpenCode Go con asignaciones autoritativas por especialista."},
+ "anthropic":{interface:"claude-code",auxEngine:"disabled",notes:"Perfil Anthropic directo: motor auxiliar deshabilitado; activarlo requiere autorización expresa de presupuesto y la credencial del usuario, nunca versionada."}
+}};
+function readProfiles():{active:string;profiles:Record<string,Record<string,unknown>>;defaultsUsed:boolean}{
+ try{
+  const parsed=JSON.parse(readFileSync(PROFILES_PATH,"utf8")) as Record<string,unknown>;
+  const profiles=parsed.profiles&&typeof parsed.profiles==="object"&&!Array.isArray(parsed.profiles)?parsed.profiles as Record<string,Record<string,unknown>>:{};
+  const active=typeof parsed.active==="string"&&profiles[parsed.active]?parsed.active:Object.keys(profiles)[0]??"opencode-go";
+  if(!Object.keys(profiles).length)throw Error("vacío");
+  return {active,profiles,defaultsUsed:false};
+ }catch{
+  return {active:DEFAULT_PROFILES.active,profiles:DEFAULT_PROFILES.profiles as Record<string,Record<string,unknown>>,defaultsUsed:true};
+ }
+}
+function auxEngineOf(profile:{active:string;profiles:Record<string,Record<string,unknown>>}):string{
+ const entry=profile.profiles[profile.active];
+ const aux=entry&&typeof entry.auxEngine==="string"?entry.auxEngine:"disabled";
+ return aux;
+}
 
 function text(v:unknown,max:number):string{
  if(typeof v!=="string"||!v.trim()||v.length>max)throw Error("Argumento de texto inválido o vacío");
@@ -86,7 +112,9 @@ async function call(name:unknown,a:unknown){
   if(Object.keys(args).length)throw Error("Unexpected arguments");
   const binary=opencodeBinaryPath();
   const env=await prepareFactoryOpenCodeEnvironment(explicitReal);
-  return {mode:"aux-engine-preparation",binary:binary??"no-encontrado",isolatedDatabase:factoryOpenCodeDatabasePath(explicitReal),readOnlyRules:buildOpenCodePermissionRules("read-only").length,executionEnabled:false,authorizesExecution:false,blocked:EXECUTION_BLOCK};
+  const profile=readProfiles();
+  return {mode:"aux-engine-preparation",binary:binary??"no-encontrado",isolatedDatabase:factoryOpenCodeDatabasePath(explicitReal),readOnlyRules:buildOpenCodePermissionRules("read-only").length,executionEnabled:false,authorizesExecution:false,blocked:EXECUTION_BLOCK,
+   profiles:{path:PROFILES_PATH,active:profile.active,defaultsUsed:profile.defaultsUsed,auxEngine:auxEngineOf(profile),available:Object.keys(profile.profiles),howToChange:"Editores del usuario: edita profiles.json junto al estado aislado y las asignaciones en la BD aislada. El modelo no modifica perfiles. No se toca ~/.claude/settings.json ni credenciales."}};
  }
  if(name==="prepare_delegation"){
   const runId=text(args.runId,64);
@@ -109,6 +137,13 @@ async function call(name:unknown,a:unknown){
   const rosterAgent=snapshot.agents.find(a=>a.agentId===agentId);
   if(!rosterAgent)throw Error("El especialista no pertenece al roster autorizado de esta ronda.");
   const modelId=authoritativeModel(agentId,undefined);
+  const profile=readProfiles();
+  const auxEngine=auxEngineOf(profile);
+  if(auxEngine!=="opencode-go"){
+   const reason="Bloqueada: el perfil activo ("+profile.active+") deshabilita el motor auxiliar ("+auxEngine+"). Cambio de perfil: edición humana de profiles.json.";
+   addExecutionEvent(runId,"delegate","delegation-blocked",reason);
+   return {runId,agentId,blocked:true,reason,authorizesExecution:false};
+  }
   const enabled=process.env.FACTORY_NATIVE_OPENCODE_ENABLED==="1";
   const controlledBinary=process.env.FACTORY_NATIVE_OPENCODE_MOCK;
   if(!enabled||!controlledBinary){

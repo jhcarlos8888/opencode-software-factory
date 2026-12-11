@@ -14,7 +14,7 @@ class Pilot(unittest.TestCase):
         self.assertEqual(len(inv["skills"]),13)
         for k,v in inv["sha256"].items(): self.assertEqual(hashlib.sha256((PLUGIN/k).read_bytes()).hexdigest(),v)
         self.assertEqual(len(list((PLUGIN/"agents").glob("*.md"))),7)
-        self.assertEqual(sorted(p.name for p in (PLUGIN/"commands").glob("*.md")),["resume.md","reverse.md","review.md","security.md"])
+        self.assertEqual(sorted(p.name for p in (PLUGIN/"commands").glob("*.md")),["build.md","config.md","doctor.md","resume.md","reverse.md","review.md","security.md","test.md"])
         for skill in ("plan","status","workflow"): self.assertTrue((PLUGIN/"skills"/skill/"SKILL.md").is_file())
         hooks=json.loads((PLUGIN/"hooks"/"hooks.json").read_text())
         pre=hooks["hooks"]["PreToolUse"][0]
@@ -182,6 +182,33 @@ class Pilot(unittest.TestCase):
     def test_delegate_fail_closed(self):
         with self.assertRaises(subprocess.CalledProcessError):
             rpc("delegate.mjs",[msg(1,"initialize")],ROOT)  # sin FACTORY_STATE_DIR: se niega
+    def test_profiles_functional(self):
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        with tempfile.TemporaryDirectory() as d:
+            # Sin profiles.json: valores por defecto (auxEngine opencode-go) y ejecución controlada funcional
+            env=dict(os.environ,FACTORY_STATE_DIR=os.path.join(d,"ledger-state"),FACTORY_NATIVE_OPENCODE_ENABLED="1",FACTORY_NATIVE_OPENCODE_MOCK=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="30000")
+            os.makedirs(env["FACTORY_STATE_DIR"],exist_ok=True)
+            status=rpc("delegate.mjs",[tool(1,"delegate_status",{})],ROOT,env)
+            profiles=body(status[0])["profiles"]
+            self.assertEqual(profiles["active"],"opencode-go"); self.assertTrue(profiles["defaultsUsed"])
+            self.assertEqual(profiles["auxEngine"],"opencode-go")
+            # Perfil activo con motor auxiliar deshabilitado: la delegación se bloquea aunque el flag esté activo
+            first=rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Perfiles"})],ROOT,env)
+            tid=body(first[0])["threadId"]
+            runs=rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect"]})],ROOT,env)
+            rid=body(runs[0])["runId"]
+            db=sqlite3.connect(os.path.join(env["FACTORY_STATE_DIR"],"control-center","control-center.sqlite"))
+            db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES ('architect','opencode','opencode-go/deepseek-v4.1-flash','read-only','manual',1,datetime('now'))")
+            db.commit(); db.close()
+            pathlib.Path(d,"profiles.json").write_text(json.dumps({"active":"anthropic","profiles":{
+                "anthropic":{"interface":"claude-code","auxEngine":"disabled","notes":"requiere autorización de presupuesto"}}}))
+            blocked=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":"x"})],ROOT,env)
+            blockedBody=body(blocked[0])
+            self.assertTrue(blockedBody["blocked"]); self.assertFalse(blockedBody["authorizesExecution"])
+            self.assertIn("perfil activo",blockedBody["reason"]); self.assertIn("deshabilita el motor auxiliar",blockedBody["reason"])
+            status2=rpc("delegate.mjs",[tool(1,"delegate_status",{})],ROOT,env)
+            p2=body(status2[0])["profiles"]
+            self.assertEqual(p2["active"],"anthropic"); self.assertFalse(p2["defaultsUsed"]); self.assertEqual(p2["auxEngine"],"disabled")
     def test_delegate_execution_mock(self):
         mock=str(ROOT/"test"/"opencode-mock.mjs")
         with tempfile.TemporaryDirectory() as d:

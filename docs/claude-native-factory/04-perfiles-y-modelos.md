@@ -1,6 +1,14 @@
 # Fase 6 — Modelos y perfiles multiproveedor
 
-Estado: documentado y verificado contra Claude Code 2.1.345 (2026-12-11). Sin cambios de configuración: `~/.claude/settings.json` no se toca, las asignaciones internas existentes se conservan.
+Estado: **funcional** (2026-12-11, incremento 0.11) y documentado contra Claude Code 2.1.345. Sin cambios de configuración global: `~/.claude/settings.json` no se toca, los alias existentes se conservan.
+
+## Mecanismo funcional (implementado)
+
+- **`profiles.json`**: archivo editable **solo por el usuario** (nunca por el modelo), sin secretos, ubicado junto al estado aislado (`dirname(FACTORY_STATE_DIR)/profiles.json`, p. ej. `~/.claude/plugins/data/<plugin>/profiles.json`). Reversible: borrar el archivo restaura los valores por defecto (`opencode-go` activo, `anthropic` deshabilitado).
+- **Efecto real verificado**: `delegate_status` reporta perfil activo, motor auxiliar efectivo y disponibilidad; `run_delegation` se **bloquea** con el perfil `anthropic` (auxEngine `disabled`) incluso con los flags de ejecución activos — prueba negativa verde.
+- **Selección efectiva**: interfaz y modelo de sesión = `/model` del usuario (nativo, intacto); motor auxiliar = `profile.auxEngine`; modelos por especialista = asignaciones autoritativas de la BD aislada (`agent_assignments`), que el adaptador valida contra argumentos del modelo.
+- **Sin credenciales versionadas** y sin `--auto` ni flags generales de aprobación.
+- Advertencia conocida documentada: ventana de contexto no reconocida para `deepseek-v4.1-flash` en el gateway propio (aviso no bloqueante observado en sondas reales).
 
 ## Estado real de la configuración del usuario (no modificar)
 

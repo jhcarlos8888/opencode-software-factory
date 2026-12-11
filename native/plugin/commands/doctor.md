@@ -1,0 +1,18 @@
+---
+description: Diagnóstico real del piloto: capacidades, bloqueos y estado de los servidores de la fábrica.
+allowed-tools:
+  - mcp__plugin_factory_planner__pilot_status
+  - mcp__plugin_factory_ledger__ledger_status
+  - mcp__plugin_factory_delegate__delegate_status
+---
+
+# Doctor del piloto nativo
+
+Llama en orden a `pilot_status` (planner), `ledger_status` (ledger) y `delegate_status` (delegate) y presenta un diagnóstico honesto:
+
+1. **Disponible**: capacidades reportadas como activas por cada servidor.
+2. **Pendiente**: capacidades declaradas pendientes, con la fase correspondiente.
+3. **Bloqueos reales**: p.ej. ejecución de motores sin flag/autorización de presupuesto, perfil con motor auxiliar deshabilitado, binario OpenCode ausente.
+4. **Estado aislado**: directorio de estado del ledger y BD aislada del motor auxiliar (rutas, nunca contenidos).
+
+No simules salud: si una llamada falla, reporta el fallo exacto. No consultes bases de datos activas, secretos ni configuración global del usuario.
