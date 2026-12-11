@@ -41,11 +41,11 @@ Niveles (excluyentes y honestos — una capacidad se reporta en su nivel MÁXIMO
 | Builder reproducible (esbuild local del lockfile) | **VL** | build + 16/16 tras reconstrucción |
 | Regresión legada intacta | **VL** | `npm run verify` exit 0 (dos veces; 687 ✔, 26 PASS) |
 | Instalación/desinstalación reales del marketplace | **BA** | denegada por el clasificador de permisos: registra configuración global persistente; requiere tu autorización explícita |
-| Ejecución real de delegaciones OpenCode (proveedor real) | **BA** | flag + presupuesto pendientes |
-| Auditoría de seguridad con motores reales (real audit) | **BA** | presupuesto + paridad certificada pendientes |
+| Delegación OpenCode RUTA PRODUCTIVA (gates: autorización humana + presupuesto + perfil + binario; presupuesto excedido → failed) | **VL (contrato)** / **BA** (proveedor real) | `test_real_engine_route`: bloqueos por gate, ejecución real-mode con tope y handoff observado, exceso → failed+evento |
+| Auditoría RUTA PRODUCTIVA (`audit_run_real`: roster autoritativo, perfiles, presupuestos, cancelación; motor claude fail-closed documentado) + remediación real (`audit_remediation_real`, evidencia nativa) | **VL (contrato E2E sin cuota)** / **BA** (proveedor real) | `test_real_audit_route_and_certifier`: run real-* completo 6 fases + verified_fixed |
 | Perfiles por ejecución con grants auto-permitidos | **BA** (diseño registrado) | no existe callback de aprobación humana hacia el hook; requiere siembra explícita del usuario o SDK — no se implementa por argumentos del modelo |
 | Sandbox bwrap | **BA** (el orquestador lo rechaza fail-closed: `sandbox_not_implemented`) | integración productiva pendiente |
-| `/factory:certify` | **VL** | respaldo real con rechazo obligatorio: simulaciones → BLOQUEADO — SIMULACIÓN (sim-* no reetiquetables); cambios sin evidencia runtime-observada → BLOQUEADO; integridad y revisión exigidas |
+| Certificador determinista (`evaluate_certification` + `/factory:certify` que delega en él) | **VL** | evaluación por código con negativas probadas: simulación → BLOQUEADO modalidad_real; run inexistente → error; run real completo → CERTIFICABLE |
 | Retirada de la UI (Fase 12) | **I** (prohibida hasta paridad) | — |
 
 ## Pruebas que requieren tu autorización explícita
