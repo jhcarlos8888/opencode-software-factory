@@ -350,6 +350,71 @@ class Pilot(unittest.TestCase):
             reviewer=[a for a in snap2["agents"] if a["agentId"]=="reviewer"][0]
             self.assertEqual(reviewer["status"],"failed")
             self.assertIn("delegation-budget-exceeded",{e["kind"] for e in snap2["events"]})
+    def test_real_audit_route_and_certifier(self):
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        with tempfile.TemporaryDirectory() as d:
+            fixture=os.path.join(d,"proj")
+            os.makedirs(os.path.join(fixture,"src","api")); os.makedirs(os.path.join(fixture,"src","lib"))
+            pathlib.Path(fixture,"src","api","handler.ts").write_text("export const handle = () => 1;\n")
+            pathlib.Path(fixture,"src","api","util.ts").write_text("export const util = () => 2;\n")
+            pathlib.Path(fixture,"src","lib","index.ts").write_text("export const lib = () => 3;\n")
+            pathlib.Path(fixture,"README.md").write_text("readme\n")
+            env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_AUDIT_REAL="1",FACTORY_NATIVE_AUDIT_BUDGET_TOKENS="1000000",FACTORY_NATIVE_AUDIT_REAL_BINARY=mock,FACTORY_NATIVE_AUDIT_INVOCATION_TIMEOUT_MS="30000")
+            # Inicializar la BD aislada con una llamada previa antes de sembrar asignaciones
+            rpc("audit.mjs",[tool(1,"audit_status",{})],fixture,env)
+            # Asignaciones autoritativas (mixtas: cross-engine como exige la revalidación)
+            db=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
+            db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES ('reviewer','claude','anthropic/claude-sonnet-4-5','read-only','manual',1,datetime('now'))")
+            for agent in ("architect","build","implementer","tester","reverse","cloud-arbiter"):
+                db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES (?,'opencode','opencode-go/deepseek-v4.1-flash','read-only','manual',1,datetime('now'))",(agent,))
+            db.commit(); db.close()
+            # Gates: sin autorización humana / sin presupuesto / perfil inválido
+            b1=rpc("audit.mjs",[tool(1,"audit_run_real",{"scopePaths":["src/api"]})],fixture,dict(os.environ,FACTORY_STATE_DIR=d))
+            self.assertTrue(body(b1[0])["blocked"]); self.assertIn("autorización humana",body(b1[0])["reason"])
+            env_nb={k:v for k,v in env.items() if k!="FACTORY_NATIVE_AUDIT_BUDGET_TOKENS"}
+            b2=rpc("audit.mjs",[tool(1,"audit_run_real",{"scopePaths":["src/api"]})],fixture,env_nb)
+            self.assertTrue(body(b2[0])["blocked"]); self.assertIn("presupuesto efectivo",body(b2[0])["reason"])
+            b3=rpc("audit.mjs",[tool(1,"audit_run_real",{"profile":"full","scopePaths":["src/api"]})],fixture,env)
+            self.assertTrue(b3[0]["result"]["isError"])
+            # Run REAL completo por la ruta productiva (binario de contrato, sin cuota)
+            r=rpc("audit.mjs",[tool(1,"audit_run_real",{"profile":"quick","scopePaths":["src/api","src/lib"]})],fixture,env)
+            result=body(r[0])
+            self.assertEqual(result["executionMode"],"real")
+            self.assertTrue(result["runId"].startswith("real-"))
+            self.assertEqual(result["status"],"complete",result.get("incompleteReason"))
+            self.assertGreaterEqual(result["invocations"],9)
+            self.assertGreater(result["tokensUsed"],0)
+            self.assertEqual(result["ledgerValidator"],"pass"); self.assertEqual(result["findingsValidator"],"pass")
+            run_id=result["runId"]
+            # Certificador determinista: CERTIFICABLE para el run real
+            cert=rpc("audit.mjs",[tool(1,"evaluate_certification",{"runId":run_id})],fixture,env)
+            certBody=body(cert[0])
+            self.assertEqual(certBody["verdict"],"CERTIFICABLE")
+            self.assertTrue(all(c["pass"] for c in certBody["checks"]))
+            # Negativa: una simulación jamás es certificable ni base de remediación
+            sim=rpc("audit.mjs",[tool(1,"audit_run_simulated",{})],ROOT,env)
+            sim_id=body(sim[0])["runId"]
+            cert2=rpc("audit.mjs",[tool(1,"evaluate_certification",{"runId":sim_id})],ROOT,env)
+            cert2Body=body(cert2[0])
+            self.assertEqual(cert2Body["verdict"],"BLOQUEADO")
+            self.assertIn("modalidad_real",cert2Body["failedCriteria"])
+            rem_sim=rpc("audit.mjs",[tool(1,"audit_remediation_real",{"auditRunId":sim_id,"fingerprint":"fp-1"})],ROOT,env)
+            self.assertTrue(body(rem_sim[0])["blocked"]); self.assertIn("Solo un run REAL",body(rem_sim[0])["reason"])
+            # Negativa: run inexistente
+            cert3=rpc("audit.mjs",[tool(1,"evaluate_certification",{"runId":"no-existe"})],ROOT,env)
+            self.assertTrue(cert3[0]["result"]["isError"])
+            # Remediación REAL: el desarrollador corrige el archivo; la ruta revalida con doble verificador
+            pathlib.Path(fixture,"src","api","handler.ts").write_text("export const handle = () => { verifyOwnershipOrReject(); return 1; };\n")
+            db=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
+            row=db.execute("SELECT fingerprint FROM security_audit_findings WHERE run_id=? AND verdict='confirmed' LIMIT 1",(run_id,)).fetchone()
+            db.close()
+            self.assertIsNotNone(row)
+            rem=rpc("audit.mjs",[tool(1,"audit_remediation_real",{"auditRunId":run_id,"fingerprint":row[0]})],fixture,env)
+            remBody=body(rem[0])
+            self.assertEqual(remBody["executionMode"],"real")
+            self.assertEqual(remBody["focusedStatus"],"evidence_ready")
+            self.assertEqual(remBody["remediationState"],"verified_fixed")
+            self.assertEqual(remBody["receipts"],2)
     def test_remediation_cycle(self):
         with tempfile.TemporaryDirectory() as d:
             env=dict(os.environ,FACTORY_STATE_DIR=d)
@@ -386,7 +451,7 @@ class Pilot(unittest.TestCase):
             self.assertEqual(sim["findingsValidator"],"pass")
             self.assertFalse(sim["unvalidatedFingerprints"])
             run_id=sim["runId"]
-            second=rpc("audit.mjs",[tool(1,"audit_get_run",{"runId":run_id}),tool(2,"audit_get_run",{"runId":"no-existe"}),tool(3,"audit_run_real",{})],ROOT,env)
+            second=rpc("audit.mjs",[tool(1,"audit_get_run",{"runId":run_id}),tool(2,"audit_get_run",{"runId":"no-existe"}),tool(3,"audit_run_real",{"scopePaths":["src/api"]})],ROOT,env)
             row=body(second[0])
             self.assertEqual(row["runId"],run_id); self.assertEqual(row["provenance"],"runtime")
             self.assertTrue(second[1]["result"]["isError"])

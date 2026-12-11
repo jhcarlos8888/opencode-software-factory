@@ -23,12 +23,12 @@ const PLUGIN_MCP_ALLOW=new Set([
  "mcp__plugin_factory_planner__plan_task","mcp__plugin_factory_planner__pilot_status","mcp__plugin_factory_planner__detect_audit_intent",
  "mcp__plugin_factory_ledger__ledger_status","mcp__plugin_factory_ledger__get_task","mcp__plugin_factory_ledger__list_threads","mcp__plugin_factory_ledger__get_run","mcp__plugin_factory_ledger__recover_state","mcp__plugin_factory_ledger__verify_integrity","mcp__plugin_factory_ledger__get_usage","mcp__plugin_factory_ledger__list_grants",
  "mcp__plugin_factory_delegate__delegate_status",
- "mcp__plugin_factory_audit__audit_status","mcp__plugin_factory_audit__audit_get_run"
+ "mcp__plugin_factory_audit__audit_status","mcp__plugin_factory_audit__audit_get_run","mcp__plugin_factory_audit__evaluate_certification"
 ]);
 const PLUGIN_MCP_ASK=new Set([
  "mcp__plugin_factory_ledger__create_task","mcp__plugin_factory_ledger__start_run","mcp__plugin_factory_ledger__record_specialist_report","mcp__plugin_factory_ledger__record_evidence","mcp__plugin_factory_ledger__record_run_evidence","mcp__plugin_factory_ledger__cancel_run","mcp__plugin_factory_ledger__finish_run","mcp__plugin_factory_ledger__record_handoff",
  "mcp__plugin_factory_delegate__prepare_delegation","mcp__plugin_factory_delegate__run_delegation",
- "mcp__plugin_factory_audit__audit_run_simulated","mcp__plugin_factory_audit__audit_run_real","mcp__plugin_factory_audit__audit_cancel_run","mcp__plugin_factory_audit__audit_remediation_cycle_simulated"
+ "mcp__plugin_factory_audit__audit_run_simulated","mcp__plugin_factory_audit__audit_run_real","mcp__plugin_factory_audit__audit_cancel_run","mcp__plugin_factory_audit__audit_remediation_cycle_simulated","mcp__plugin_factory_audit__audit_remediation_real"
 ]);
 
 interface Verdict{exit:"allow"|"ask"|"deny";reason?:string}

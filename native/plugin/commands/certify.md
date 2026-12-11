@@ -1,28 +1,19 @@
 ---
-description: Evaluación de certificación con evidencia real; rechaza explícitamente lo que no cumple los criterios.
-argument-hint: "[runId de ronda o runId de auditoría]"
+description: Certificación determinista ejecutada por código; rechaza simulaciones y evidencia insuficiente.
+argument-hint: "[runId de auditoría]"
 allowed-tools:
-  - mcp__plugin_factory_ledger__get_run
-  - mcp__plugin_factory_ledger__get_task
-  - mcp__plugin_factory_ledger__verify_integrity
+  - mcp__plugin_factory_audit__evaluate_certification
   - mcp__plugin_factory_audit__audit_get_run
-  - mcp__plugin_factory_audit__audit_status
+  - mcp__plugin_factory_ledger__get_run
+  - mcp__plugin_factory_ledger__verify_integrity
   - mcp__plugin_factory_filesystem__*
 ---
 
-# Certificación de la fábrica (evaluación, no autocertificación)
+# Certificación de la fábrica (evaluación por código, no por instrucciones)
 
-Evalúa si un trabajo **cumple los criterios de certificación** usando exclusivamente evidencia persistida. Una certificación jamás se deriva de declaraciones del modelo.
+La evaluación NO la haces tú siguiendo este texto: la ejecuta el certificador determinista. Llama a `evaluate_certification` del MCP audit con el runId ($ARGUMENTS) y transcribe su veredicto tal cual:
 
-## Criterios (todos obligatorios; el fallo de uno bloquea)
+- **CERTIFICABLE**: todos los criterios deterministas (modalidad real, estado completo, validadores oficiales, finalización persistida, integridad SQLite) pasaron con evidencia persistida. Presenta los checks con sus detalles. La aprobación definitiva de producción sigue siendo humana y externa.
+- **BLOQUEADO**: transcribe los criterios fallidos con su detalle y qué acción los desbloquearía. Una simulación (`sim-*`) es SIEMPRE BLOQUEADO por modalidad y jamás puede reetiquetarse.
 
-1. **Auditoría de seguridad** (`audit_get_run`): certificable SOLO si `executionMode` es `real` Y `status` es `complete` con ambos validadores `pass`. Si `executionMode` es `simulation`, la conclusión es obligatoria: **BLOQUEADO — SIMULACIÓN**: una simulación demuestra la integración del orquestador, no propiedades del software analizado; nunca la presentes como auditoría real. Los runs `sim-*` no son reetiquetables.
-2. **Cambios de código**: la ronda (`get_run`) debe mostrar agentes en estado terminal, con evidencia de verificación **runtime-observada** (eventos `delegation-executed`/`usage-tokens`/`handoff-observed` o recibos) — los informes `declared` solos NO acreditan verificación.
-3. **Integridad**: `verify_integrity` debe devolver `quickCheck:"ok"` y cero violaciones de claves foráneas.
-4. **Revisiones**: si hubo cambios, debe existir revisión independiente con estado final APROBADO/APROBADO CON OBSERVACIONES — si falta o quedó BLOQUEADO, la certificación queda BLOQUEADA.
-
-## Salida obligatoria
-
-- **CERTIFICABLE** (excepcional): lista la evidencia exacta (IDs de run, hashes, eventos) que sustenta cada criterio.
-- **BLOQUEADO** (esperado hoy): lista exactamente qué evidencia falta y qué autorización la desbloquearía (presupuesto para ejecución real).
-- Nunca inventes estados, ni cites evidencia que no esté en el ledger, ni suavices un BLOQUEADO.
+No emitas ningún certificado por tu cuenta, ni suavices un BLOQUEADO, ni cites evidencia que no esté en la respuesta del certificador o en `audit_get_run`/`get_run`.

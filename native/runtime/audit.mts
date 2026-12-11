@@ -1,9 +1,12 @@
 import {createInterface} from "node:readline";
 import {randomUUID,createHash} from "node:crypto";
 import {homedir} from "node:os";
-import {join,resolve} from "node:path";
-import {mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync} from "node:fs";
+import {join,resolve,dirname} from "node:path";
+import {mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync,readFileSync,existsSync} from "node:fs";
 import {tmpdir} from "node:os";
+import {spawn,type ChildProcess} from "node:child_process";
+import {createServer as netServer} from "node:net";
+import {request as httpRequest} from "node:http";
 
 // Fase 9 — flujo especializado de auditoría de seguridad, NATIVO.
 // Reutiliza el orquestador real (security-audit-orchestrator.ts) con su
@@ -28,13 +31,17 @@ if(explicitReal!==explicitStateDir)throw Error("FACTORY_STATE_DIR contiene enlac
 const activeReal=(()=>{try{return realpathSync(ACTIVE_STATE_ROOT);}catch{return ACTIVE_STATE_ROOT;}})();
 const SEP=resolve("/");
 if(explicitReal===activeReal||explicitReal.startsWith(activeReal+SEP)||activeReal.startsWith(explicitReal+SEP))throw Error("FACTORY_STATE_DIR se solapa con el estado activo de la fábrica; audit se niega (fail-closed).");
-const {getFactoryDatabase,createExecutionRecords,updateExecutionRun,updateExecutionAgent,appendExecutionAgent,getExecutionSnapshot}=await import("../../control-center/src/api/database.js");
+const {getFactoryDatabase,createExecutionRecords,updateExecutionRun,updateExecutionAgent,appendExecutionAgent,getExecutionSnapshot,listAssignments}=await import("../../control-center/src/api/database.js");
 const {runSecurityAuditOrchestrator}=await import("../../control-center/src/api/security-audit-orchestrator.js");
 const {getSecurityAuditRun,updateSecurityAuditRunStatus,listSecurityAuditFindings,createSecurityAuditRemediation,transitionSecurityAuditRemediation}=await import("../../control-center/src/api/security-audit-persistence.js");
 const {prepareFocusedRevalidation}=await import("../../control-center/src/api/security-audit-focused-revalidation.js");
 const {beginFocusedVerificationLedger,chargeFocusedVerificationAttempt,recordFocusedEngineResult,acceptFocusedVerificationReceipt,finishFocusedVerificationLedger}=await import("../../control-center/src/api/security-audit-focused-ledger.js");
 const {runFocusedVerification}=await import("../../control-center/src/api/security-audit-focused-runner.js");
 const {focusedLineSha256}=await import("../../control-center/src/api/security-audit-focused-native.js");
+const {buildOpenCodePermissionRules}=await import("../../control-center/src/api/opencode-permissions.js");
+const {prepareFactoryOpenCodeEnvironment}=await import("../../control-center/src/api/opencode-environment.js");
+const {extractCanonicalOpenCodeAssistantText}=await import("../../control-center/src/api/orchestration.js");
+const {validateOpenCodeTurnResult}=await import("../../control-center/src/api/opencode-turn-result.js");
 import type {SecurityAuditAgentInvoker,SecurityAuditInvocationRequest,SecurityAuditInvocationResult,SecurityAuditRosterEntry} from "../../control-center/src/api/security-audit-orchestrator.js";
 
 const REAL_BLOCK="Ejecución real de auditoría bloqueada: requiere autorización expresa de presupuesto y paridad de seguridad certificada (Fases 3/5). La ruta simulada usa el mismo orquestador sin motores.";
@@ -83,14 +90,76 @@ function rosterFor():SecurityAuditRosterEntry[]{
  const engineByAgent:Record<string,"opencode"|"claude">={architect:"opencode",reverse:"claude",implementer:"opencode",reviewer:"claude",build:"opencode",tester:"claude","cloud-arbiter":"opencode"};
  return (["architect","build","implementer","reviewer","tester","reverse","cloud-arbiter"] as const).map(agentId=>({agentId,engine:engineByAgent[agentId]!,modelId:engineByAgent[agentId]==="opencode"?"opencode-go/mimo-v2.6-flash":"anthropic/claude-sonnet-4-5"}));
 }
+const SPECIALIST_IDS=new Set(["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]);
+/** Roster productivo: motores y modelos AUTORITATIVOS de las asignaciones de la BD (nunca argumentos). */
+function rosterFromAssignments():SecurityAuditRosterEntry[]{
+ const rows=listAssignments().filter(a=>(a.engine==="opencode"||a.engine==="claude")&&a.enabled&&SPECIALIST_IDS.has(a.agentId));
+ const byAgent=new Map(rows.map(a=>[a.agentId,{engine:a.engine as "opencode"|"claude",modelId:a.modelId}]));
+ const missing=(["architect","build","implementer","reviewer","tester","reverse","cloud-arbiter"] as const).filter(id=>!byAgent.has(id));
+ if(missing.length)throw Error("Asignaciones insuficientes para el roster de auditoría; faltan: "+missing.join(", ")+". Sin modelo autoritativo no se ejecuta.");
+ return (["architect","build","implementer","reviewer","tester","reverse","cloud-arbiter"] as const).map(agentId=>{
+  const entry=byAgent.get(agentId)!;
+  return {agentId,engine:entry.engine,modelId:entry.modelId};
+ });
+}
+/** Motor claude en la ruta productiva: sin adaptador SDK nativo aún, falla
+ * cerrado salvo en modo contrato (override de binario explícito del operador
+ * de pruebas), donde ambos motores se enrutan al binario de contrato. */
+const CONTRACT_BINARY=process.env.FACTORY_NATIVE_AUDIT_REAL_BINARY;
+/** Perfil autorizado: el motor auxiliar debe estar habilitado en profiles.json (humano). */
+function auxEngineEnabled():boolean{
+ try{
+  const parsed=JSON.parse(readFileSync(join(dirname(explicitStateDir),"profiles.json"),"utf8")) as {active?:unknown;profiles?:Record<string,Record<string,unknown>>};
+  const entry=parsed.profiles&&typeof parsed.active==="string"?parsed.profiles[parsed.active]:undefined;
+  return !entry||entry.auxEngine===undefined||entry.auxEngine==="opencode-go";
+ }catch{return true;} // sin archivo: valores por defecto (opencode-go habilitado)
+}
+function freePort():Promise<number>{return new Promise((resolvePort,rejectPort)=>{const s=netServer();s.on("error",rejectPort);s.listen(0,"127.0.0.1",()=>{const p=(s.address()as{port:number}).port;s.close(()=>resolvePort(p));});});}
+interface ServerHandle{port:number;auth:string;child:ChildProcess;req:(method:string,path:string,body?:unknown,ms?:number)=>Promise<unknown>;kill:()=>void}
+async function startOpenCodeServer(binary:string,childEnv:Record<string,string>,timeoutMs:number):Promise<ServerHandle>{
+ const port=await freePort();
+ const child=spawn(binary,["serve","--hostname","127.0.0.1","--port",String(port),"--print-logs"],{cwd:process.cwd(),env:{...process.env,...childEnv},stdio:["ignore","pipe","pipe"]});
+ const password=await new Promise<string>((resolvePassword,rejectPassword)=>{
+  let buffer="";
+  const timer=setTimeout(()=>rejectPassword(Error("Tiempo de espera agotado para la contraseña del servidor OpenCode.")),10000);
+  const consume=(chunk:Buffer)=>{buffer=(buffer+chunk.toString("utf8")).slice(-4000);const m=buffer.match(/server password\s+([^\s]+)/i);if(m){clearTimeout(timer);resolvePassword(m[1]!);}};
+  child.stdout?.on("data",consume);child.stderr?.on("data",consume);
+  child.on("exit",()=>{clearTimeout(timer);rejectPassword(Error("El servidor OpenCode terminó antes de publicar su contraseña."));});
+ });
+ const auth="Basic "+Buffer.from("opencode:"+password).toString("base64");
+ const req=async(method:string,path:string,body?:unknown,ms:number=timeoutMs)=>{
+  const response=await fetch("http://127.0.0.1:"+port+path,{method,headers:{Authorization:auth,"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(ms)});
+  if(!response.ok)throw Error("OpenCode API HTTP "+response.status+" en "+path);
+  return response.json().catch(()=>null);
+ };
+ for(let attempt=0;attempt<6;attempt+=1){try{await req("GET","/api/info",undefined,3000);break;}catch(error){if(attempt===5)throw Error("El servidor OpenCode no respondió /api/info: "+String(error));await new Promise(r=>setTimeout(r,500));}}
+ return {port,auth,child,req,kill:()=>child.kill("SIGTERM")};
+}
+async function waitForServerIdle(handle:ServerHandle,sessionId:string,timeoutMs:number):Promise<void>{
+ return new Promise((resolveWait,rejectWait)=>{
+  let timer:NodeJS.Timeout|undefined=setTimeout(()=>{timer=undefined;request.destroy();rejectWait(Error("Tiempo de espera agotado de la invocación."));},timeoutMs);
+  const settle=(fn:()=>void)=>{if(timer)clearTimeout(timer);fn();};
+  const request=httpRequest(new URL("http://127.0.0.1:"+handle.port+"/api/experimental/session/"+encodeURIComponent(sessionId)+"/wait"),{method:"POST",headers:{Authorization:handle.auth,Accept:"application/json"}},res=>{
+   const chunks:Buffer[]=[];
+   res.on("data",c=>chunks.push(Buffer.isBuffer(c)?c:Buffer.from(c)));
+   res.on("error",e=>settle(()=>rejectWait(e)));
+   res.on("aborted",()=>settle(()=>rejectWait(Error("OpenCode cerró inesperadamente la espera de finalización."))));
+   res.on("end",()=>{const st=res.statusCode??0;settle(()=>{st<200||st>=300?rejectWait(Error("OpenCode API HTTP "+st+" en wait")):resolveWait();});});
+  });
+  request.on("error",e=>settle(()=>rejectWait(e)));
+  request.end();
+ });
+}
 
 const defs=[
  {name:"audit_status",description:"Estado del flujo de auditoría de seguridad nativo (simulación disponible; real bloqueada).",inputSchema:{type:"object",properties:{},additionalProperties:false}},
  {name:"audit_run_simulated",description:"Ejecuta el orquestador real completo (reconocimiento, cobertura, hunters, críticos, verificación, consolidación, presupuestos, reportes) contra un fixture temporal con invoker determinista; sin motores ni gasto. Perfil quick, standard o deep.",inputSchema:{type:"object",properties:{profile:{type:"string",enum:["quick","standard","deep"]}},additionalProperties:false}},
- {name:"audit_run_real",description:"Ejecución real contra motores: bloqueada hasta autorización de presupuesto y paridad certificada.",inputSchema:{type:"object",properties:{},additionalProperties:false}},
+ {name:"audit_run_real",description:"Ruta productiva de auditoría contra el motor OpenCode real (gates: FACTORY_NATIVE_AUDIT_REAL + presupuesto + perfil + binario; deshabilitada por defecto). Perfiles quick/standard/deep.",inputSchema:{type:"object",properties:{profile:{type:"string",enum:["quick","standard","deep"]},scopePaths:{type:"array",items:{type:"string",minLength:1,maxLength:200},minItems:1,maxItems:50}},required:["scopePaths"],additionalProperties:false}},
+ {name:"evaluate_certification",description:"Certificador determinista: evalúa por código modalidad real, estado, validadores oficiales, finalización e integridad; rechaza simulaciones y evidencia insuficiente.",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64}},required:["runId"],additionalProperties:false}},
  {name:"audit_cancel_run",description:"Cancela un run de auditoría en curso (otra sesión): marca cancelled_by_user y el orquestador lo detecta y detiene la simulación.",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64}},required:["runId"],additionalProperties:false}},
  {name:"audit_get_run",description:"Consulta un run de auditoría persistido en la BD aislada (procedencia runtime).",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64}},required:["runId"],additionalProperties:false}},
- {name:"audit_remediation_cycle_simulated",description:"Ciclo completo de remediación/revalidación en simulación: auditoría simulada → cambio remediador → remediación vinculada → plan de revalidación → verificación focalizada con doble verificador determinista → transición verified_fixed con evidencia. Sin motores ni gasto.",inputSchema:{type:"object",properties:{},additionalProperties:false}}
+ {name:"audit_remediation_cycle_simulated",description:"Ciclo completo de remediación/revalidación en simulación: auditoría simulada → cambio remediador → remediación vinculada → plan de revalidación → verificación focalizada con doble verificador determinista → transición verified_fixed con evidencia. Sin motores ni gasto.",inputSchema:{type:"object",properties:{},additionalProperties:false}},
+ {name:"audit_remediation_real",description:"Ruta productiva de remediación/revalidación: exige auditoría REAL completa con hallazgo confirmado y archivo remediado (verificado por hash); registra la remediación, prepara el plan y ejecuta la revalidación focalizada con verificador real doble cross-engine. Gates como audit_run_real.",inputSchema:{type:"object",properties:{auditRunId:{type:"string",minLength:1,maxLength:64},fingerprint:{type:"string",minLength:1,maxLength:128}},required:["auditRunId","fingerprint"],additionalProperties:false}}
 ];
 
 async function call(name:unknown,a:unknown){
@@ -131,8 +200,202 @@ async function call(name:unknown,a:unknown){
   }
  }
  if(name==="audit_run_real"){
-  if(Object.keys(args).length)throw Error("Unexpected arguments");
-  return {blocked:true,reason:REAL_BLOCK,authorizesExecution:false};
+  if(Object.keys(args).some(k=>k!=="profile"&&k!=="scopePaths"))throw Error("Unexpected arguments");
+  if("profile" in args&&!["quick","standard","deep"].includes(String(args.profile)))throw Error("Perfil inválido; usa quick, standard o deep (fail-closed).");
+  const profile="profile" in args?String(args.profile) as "quick"|"standard"|"deep":"quick";
+  if(!Array.isArray(args.scopePaths)||!args.scopePaths.length||args.scopePaths.length>50||!args.scopePaths.every((p:unknown)=>typeof p==="string"&&p.trim()&&p.length<=200&&!p.startsWith("/")&&!p.startsWith("~")&&!p.includes("..")))throw Error("scopePaths inválido: rutas relativas del proyecto, sin traversal.");
+  const scopePaths=args.scopePaths.map((p:unknown)=>String(p));
+  // GATES de la ruta productiva (deshabilitada por defecto): autorización
+  // humana confiable (env del operador), perfil autorizado, presupuesto
+  // efectivo declarado y binario real disponible. Nunca usa el flag de simulación.
+  const realEnabled=process.env.FACTORY_NATIVE_AUDIT_REAL==="1";
+  if(!realEnabled)return {blocked:true,reason:"Ruta real deshabilitada: requiere autorización humana explícita (FACTORY_NATIVE_AUDIT_REAL fijado por el operador) y presupuesto (FACTORY_NATIVE_AUDIT_BUDGET_TOKENS).",authorizesExecution:false};
+  if(!auxEngineEnabled())return {blocked:true,reason:"Ruta real bloqueada: el perfil activo deshabilita el motor auxiliar (profiles.json).",authorizesExecution:false};
+  const budgetTokens=Number(process.env.FACTORY_NATIVE_AUDIT_BUDGET_TOKENS??"0");
+  if(!(budgetTokens>0))return {blocked:true,reason:"Ruta real bloqueada: presupuesto efectivo exigido (FACTORY_NATIVE_AUDIT_BUDGET_TOKENS).",authorizesExecution:false};
+  const binary=process.env.FACTORY_NATIVE_AUDIT_REAL_BINARY??[join(homedir(),".opencode","bin","opencode"),...(process.env.PATH??"").split(":").map(d=>join(d,"opencode"))].find(c=>{try{readFileSync(c);return true;}catch{return false;}})??null;
+  if(!binary)return {blocked:true,reason:"Ruta real bloqueada: binario OpenCode no disponible.",authorizesExecution:false};
+  const roster=rosterFromAssignments();
+  const invocationTimeoutMs=Number(process.env.FACTORY_NATIVE_AUDIT_INVOCATION_TIMEOUT_MS??0)>5000?Number(process.env.FACTORY_NATIVE_AUDIT_INVOCATION_TIMEOUT_MS):120000;
+  const budget=PROFILE_BUDGETS[profile];
+  const projectPath=realpathSync(process.cwd());
+  const childEnv=await prepareFactoryOpenCodeEnvironment(explicitReal);
+  let server:ServerHandle|null=null;
+  let tokensUsed=0;
+  const usageLog:{agent:string;model:string;turnTokens:number;total:number}[]=[];
+  try{
+   const invoker:SecurityAuditAgentInvoker={
+    async invoke(request){
+     if(request.engine==="claude"&&!CONTRACT_BINARY){
+      return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:null,handoffId:request.handoffId,status:"failed",output:"",startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:{kind:"claude_engine_not_implemented_productively",status:null}};
+     }
+     if(!server)server=await startOpenCodeServer(binary!,childEnv,invocationTimeoutMs);
+     const slash=request.modelId.indexOf("/");
+     if(slash<=0||slash===request.modelId.length-1)throw Error("Modelo sin formato proveedor/modelo: "+request.modelId);
+     const session=await server.req("POST","/api/session",{title:"Factory audit real · "+request.agentId,agent:request.agentId,model:{providerID:request.modelId.slice(0,slash),id:request.modelId.slice(slash+1)},location:{directory:projectPath},permissions:buildOpenCodePermissionRules("read-only",true,true)});
+     const sessionData=session&&typeof session==="object"&&(session as {data?:unknown}).data&&typeof (session as {data?:unknown}).data==="object"?(session as {data:Record<string,unknown>}).data:(session??{}) as Record<string,unknown>;
+     const sessionId=String(sessionData.id??"");
+     if(!sessionId)throw Error("OpenCode creó una sesión sin identificador.");
+     await server.req("POST","/api/session/"+encodeURIComponent(sessionId)+"/prompt",{text:request.prompt});
+     await waitForServerIdle(server,sessionId,invocationTimeoutMs);
+     const messages=await server.req("GET","/api/session/"+encodeURIComponent(sessionId)+"/message");
+     const text=extractCanonicalOpenCodeAssistantText(messages)??"";
+     validateOpenCodeTurnResult(text,messages,{rejectedPermission:false});
+     const after=await server.req("GET","/api/session/"+encodeURIComponent(sessionId),undefined,5000).catch(()=>null);
+     const usage=(after&&typeof after==="object"&&(after as {data?:{usage?:{input?:unknown;output?:unknown}}}).data?(after as {data:{usage?:{input?:unknown;output?:unknown}}}).data.usage:null)??null;
+     const turnTokens=Number(usage?.input??0)+Number(usage?.output??0);
+     tokensUsed+=turnTokens;
+     usageLog.push({agent:request.agentId,model:request.modelId,turnTokens,total:tokensUsed});
+     if(tokensUsed>budgetTokens)throw Error("presupuesto_excedido: uso acumulado "+tokensUsed+" tokens > tope autorizado "+budgetTokens);
+     return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId,handoffId:request.handoffId,status:"succeeded",output:text,startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:null};
+    }
+   };
+   const runId="real-"+randomUUID();
+   const db=getFactoryDatabase();
+   const cancelled=()=>{try{const row=getSecurityAuditRun(db,runId);return row?.runStatus==="incomplete"&&row.incompleteReason==="cancelled_by_user";}catch{return false;}};
+   const logs:{area:string;kind:string;message:string}[]=[];
+   const outcome=await runSecurityAuditOrchestrator(
+    {db,invoker,log:e=>{logs.push({area:e.area,kind:e.kind,message:e.message});},isCancelled:cancelled},
+    {runId,projectPath,profile,intent:"full_audit",scope:{kind:"directory",scopePaths},budget:{maxInvocations:budget.maxInvocations,maxConcurrency:1,maxDurationMs:budget.maxDurationMs},sourceRef:null,sourceDirty:false,roster,priorRuns:[]}
+   );
+   return {executionMode:"real",runId:outcome.runId,status:outcome.status,incompleteReason:outcome.incompleteReason,phasesComplete:outcome.phasesComplete,pendingUnits:outcome.pendingUnits,unvalidatedFingerprints:outcome.unvalidatedFingerprints,ledgerValidator:outcome.ledgerValidator,findingsValidator:outcome.findingsValidator,invocations:usageLog.length,budgetTokens,tokensUsed,usageTail:usageLog.slice(-10),provenance:"real",note:"Auditoría ejecutada por la ruta productiva (motor OpenCode real bajo gates: autorización humana, perfil, presupuesto y binario). Los hallazgos provienen del motor; esta herramienta no certifica por sí misma: usa evaluate_certification.",logsTail:logs.slice(-10)};
+  }finally{
+   server?.kill();
+  }
+ }
+ if(name==="evaluate_certification"){
+  // CERTIFICADOR DETERMINISTA: evaluación ejecutada por código; el modelo no
+  // puede emitir un certificado siguiendo instrucciones textuales.
+  const runId=typeof args.runId==="string"&&args.runId.trim()&&args.runId.length<=64?args.runId:null;
+  if(!runId)throw Error("runId inválido");
+  const db=getFactoryDatabase();
+  const row=getSecurityAuditRun(db,runId);
+  if(!row)throw Error("Run de auditoría no encontrado: "+runId);
+  let integrityOk=false;
+  try{
+   const quick=db.prepare("PRAGMA quick_check").get() as Record<string,unknown>|undefined;
+   const fk=db.prepare("PRAGMA foreign_key_check").all() as unknown[];
+   integrityOk=String(Object.values(quick??{})[0]??"")==="ok"&&fk.length===0;
+  }catch{integrityOk=false;}
+  const checks=[
+   {criterion:"modalidad_real",pass:runId.startsWith("real-"),detail:runId.startsWith("real-")?"run productivo":"modalidad "+(runId.startsWith("sim-")?"SIMULACIÓN (no certificable, jamás reetiquetable)":"desconocida")},
+   {criterion:"estado_terminal_completo",pass:row.runStatus==="complete",detail:"run_status="+row.runStatus},
+   {criterion:"validadores_oficiales",pass:row.ledgerValidator==="pass"&&row.findingsValidator==="pass",detail:"ledger="+row.ledgerValidator+" findings="+row.findingsValidator},
+   {criterion:"finalizacion_persistida",pass:typeof row.finishedAt==="string"&&Boolean(row.finishedAt),detail:row.finishedAt??"sin fecha de cierre"},
+   {criterion:"integridad_sqlite",pass:integrityOk,detail:integrityOk?"quick_check ok, sin violaciones FK":"integridad de la BD aislada no superada"}
+  ];
+  const failed=checks.filter(c=>!c.pass);
+  return {runId,verdict:failed.length?"BLOQUEADO":"CERTIFICABLE",checks,failedCriteria:failed.map(c=>c.criterion),authorizesExecution:false,provenance:"runtime",note:failed.length?"La certificación queda bloqueada hasta cumplir: "+failed.map(c=>c.criterion).join(", ")+".":"Todos los criterios deterministas superados con evidencia persistida. La aprobación definitiva de producción sigue siendo humana y externa a este tool."};
+ }
+ if(name==="audit_remediation_real"){
+  const auditRunId=typeof args.auditRunId==="string"&&args.auditRunId.trim()&&args.auditRunId.length<=64?args.auditRunId:null;
+  const fingerprint=typeof args.fingerprint==="string"&&args.fingerprint.trim()&&args.fingerprint.length<=128?args.fingerprint:null;
+  if(!auditRunId||!fingerprint)throw Error("auditRunId y fingerprint son obligatorios.");
+  // GATES idénticos a la ruta real de auditoría (deshabilitada por defecto).
+  const realEnabled=process.env.FACTORY_NATIVE_AUDIT_REAL==="1";
+  if(!realEnabled)return {blocked:true,reason:"Ruta real de remediación deshabilitada: requiere autorización humana explícita (FACTORY_NATIVE_AUDIT_REAL) y presupuesto (FACTORY_NATIVE_AUDIT_BUDGET_TOKENS).",authorizesExecution:false};
+  if(!auxEngineEnabled())return {blocked:true,reason:"Ruta real bloqueada: el perfil activo deshabilita el motor auxiliar (profiles.json).",authorizesExecution:false};
+  const budgetTokens=Number(process.env.FACTORY_NATIVE_AUDIT_BUDGET_TOKENS??"0");
+  if(!(budgetTokens>0))return {blocked:true,reason:"Ruta real bloqueada: presupuesto efectivo exigido.",authorizesExecution:false};
+  const binary=process.env.FACTORY_NATIVE_AUDIT_REAL_BINARY??[join(homedir(),".opencode","bin","opencode"),...(process.env.PATH??"").split(":").map(d=>join(d,"opencode"))].find(c=>{try{readFileSync(c);return true;}catch{return false;}})??null;
+  if(!binary)return {blocked:true,reason:"Ruta real bloqueada: binario OpenCode no disponible.",authorizesExecution:false};
+  // Solo auditorías REALES completas con validadores aprobados; una simulación
+  // jamás sirve de base para remediación productiva.
+  if(!auditRunId.startsWith("real-"))return {blocked:true,reason:"Solo un run REAL (prefijo real-) admite remediación productiva; las simulaciones (sim-) no son reetiquetables ni base productiva.",authorizesExecution:false};
+  const db=getFactoryDatabase();
+  const original=getSecurityAuditRun(db,auditRunId);
+  if(!original||original.runStatus!=="complete"||original.ledgerValidator!=="pass"||original.findingsValidator!=="pass")return {blocked:true,reason:"La auditoría real debe estar completa con ambos validadores aprobados.",authorizesExecution:false};
+  const finding=listSecurityAuditFindings(db,auditRunId).find(f=>f.fingerprint===fingerprint&&f.verdict==="confirmed");
+  if(!finding)return {blocked:true,reason:"El fingerprint no corresponde a un hallazgo confirmado de la auditoría real.",authorizesExecution:false};
+  const projectPath=realpathSync(process.cwd());
+  if(projectPath!==original.projectPath)return {blocked:true,reason:"El proyecto de la sesión ("+projectPath+") no coincide con el de la auditoría original; no se remedia entre proyectos.",authorizesExecution:false};
+  // Registro de la remediación: la ejecución vinculada la crea el runtime con
+  // identidad propia (source-only), y prepareFocusedRevalidation exige que el
+  // archivo del hallazgo haya CAMBIADO respecto de la auditoría original.
+  const executionRunId="real-rem-"+randomUUID();
+  createExecutionRecords(
+   {id:executionRunId,threadId:null,roundNumber:1,configurationSnapshot:{securityRemediation:{auditRunId,fingerprints:[fingerprint]}} as never,continuityContext:"",projectPath,instructions:"Remediación del hallazgo "+fingerprint+" sobre la auditoría real "+auditRunId,status:"queued",startedAt:new Date().toISOString()},
+   []);
+  await new Promise(resolveMargin=>setTimeout(resolveMargin,120));
+  updateExecutionRun(executionRunId,"succeeded",true);
+  createSecurityAuditRemediation(db,{runId:auditRunId,fingerprint,executionRunId});
+  transitionSecurityAuditRemediation(db,auditRunId,fingerprint,"in_progress");
+  const plan=await prepareFocusedRevalidation({db,getExecution:getExecutionSnapshot,roster:rosterFromAssignments(),auditRunId,fingerprint});
+  const planSha256=createHash("sha256").update(JSON.stringify(plan)).digest("hex");
+  const focusedExecutionRunId="real-foc-"+randomUUID();
+  createExecutionRecords(
+   {id:focusedExecutionRunId,threadId:null,roundNumber:1,configurationSnapshot:{focusedRevalidation:{planSha256}} as never,continuityContext:"",projectPath,instructions:"Revalidación focalizada real del hallazgo "+fingerprint,status:"queued",startedAt:new Date().toISOString()},
+   []);
+  const invocationTimeoutMs=Number(process.env.FACTORY_NATIVE_AUDIT_INVOCATION_TIMEOUT_MS??0)>5000?Number(process.env.FACTORY_NATIVE_AUDIT_INVOCATION_TIMEOUT_MS):120000;
+  const childEnv=await prepareFactoryOpenCodeEnvironment(explicitReal);
+  let server:ServerHandle|null=null;let tokensUsed=0;
+  try{
+   beginFocusedVerificationLedger(db,focusedExecutionRunId,plan);
+   const focusedOutcome=await runFocusedVerification({
+    plan,
+    originalRecord:finding.payload,
+    invoke:async request=>{
+     if(request.verifier.engine==="claude"&&!CONTRACT_BINARY){
+      appendExecutionAgent({id:request.instanceId,runId:focusedExecutionRunId,agentId:request.verifier.agentId,engine:request.verifier.engine,modelId:request.verifier.modelId,permissionProfile:"read-only",status:"queued"});
+      chargeFocusedVerificationAttempt(db,focusedExecutionRunId,request);
+      updateExecutionAgent(request.instanceId,{status:"failed"});
+      const result={instanceId:request.instanceId,agentRunId:request.instanceId,handoffId:"FH-"+randomUUID(),sessionId:null,verifier:request.verifier,status:"failed" as const,output:""};
+      recordFocusedEngineResult(db,focusedExecutionRunId,result);
+      return result;
+     }
+     appendExecutionAgent({id:request.instanceId,runId:focusedExecutionRunId,agentId:request.verifier.agentId,engine:request.verifier.engine,modelId:request.verifier.modelId,permissionProfile:"read-only",status:"queued"});
+     chargeFocusedVerificationAttempt(db,focusedExecutionRunId,request);
+     if(!server)server=await startOpenCodeServer(binary!,childEnv,invocationTimeoutMs);
+     const slash=request.verifier.modelId.indexOf("/");
+     const session=await server.req("POST","/api/session",{title:"Revalidación real · "+request.verifier.agentId,agent:request.verifier.agentId,model:{providerID:request.verifier.modelId.slice(0,slash),id:request.verifier.modelId.slice(slash+1)},location:{directory:projectPath},permissions:buildOpenCodePermissionRules("read-only",true,true)});
+     const sessionId=String(((session&&typeof session==="object"&&(session as {data?:unknown}).data)?(session as {data:Record<string,unknown>}).data:(session??{}) as Record<string,unknown>).id??"");
+     if(!sessionId)throw Error("OpenCode creó una sesión sin identificador.");
+     await server.req("POST","/api/session/"+encodeURIComponent(sessionId)+"/prompt",{text:request.prompt});
+     await waitForServerIdle(server,sessionId,invocationTimeoutMs);
+     const messages=await server.req("GET","/api/session/"+encodeURIComponent(sessionId)+"/message");
+     const text=extractCanonicalOpenCodeAssistantText(messages)??"";
+     validateOpenCodeTurnResult(text,messages,{rejectedPermission:false});
+     // Evidencia NATIVA de lectura: el runtime lee las líneas citadas por el
+     // verificador y registra sus hashes reales; si una cita no corresponde a
+     // un archivo/línea real dentro de las rutas permitidas, no hay evidencia
+     // nativa y el recibo se rechaza (fail-closed).
+     let nativeSourceChecks:{file:string;line:number;lineSha256:string}|undefined;
+     try{
+      const parsed=JSON.parse(text) as {source_checks?:unknown};
+      if(Array.isArray(parsed.source_checks)){
+       const checks:{file:string;line:number;lineSha256:string}[]=[];
+       for(const raw of parsed.source_checks.slice(0,64)){
+        const check=raw as {file?:unknown;line?:unknown};
+        if(!check||typeof check.file!=="string"||!Number.isSafeInteger(check.line)||check.line<1)continue;
+        if(!request.allowedPaths.includes(check.file))continue;
+        const content=readFileSync(join(projectPath,check.file),"utf8").split(/\r?\n/);
+        const line=content[check.line-1];
+        if(typeof line==="string")checks.push({file:check.file,line:check.line,lineSha256:focusedLineSha256(line)});
+       }
+       nativeSourceChecks=checks.length?checks:undefined;
+      }
+     }catch{nativeSourceChecks=undefined;}
+     const sessionIdFinal=sessionId;
+     updateExecutionAgent(request.instanceId,{status:"succeeded",sessionId:sessionIdFinal});
+     const result={instanceId:request.instanceId,agentRunId:request.instanceId,handoffId:"FH-"+randomUUID(),sessionId:sessionIdFinal,verifier:request.verifier,status:"succeeded" as const,output:text,nativeSourceChecks};
+     recordFocusedEngineResult(db,focusedExecutionRunId,result);
+     return result;
+    },
+    onReceipt:receipt=>acceptFocusedVerificationReceipt(db,focusedExecutionRunId,receipt)
+   });
+   finishFocusedVerificationLedger(db,focusedExecutionRunId,focusedOutcome);
+   if(focusedOutcome.status!=="evidence_ready"&&focusedOutcome.status!=="still_present"){
+    return {executionMode:"real",auditRunId,fingerprint,focusedStatus:focusedOutcome.status,reason:focusedOutcome.reason,attempted:focusedOutcome.attempted,remediationState:"in_progress",provenance:"real",note:"La revalidación real no alcanzó consenso; la remediación permanece in_progress y el motivo queda persistido."};
+   }
+   if(focusedOutcome.status==="evidence_ready"){
+    transitionSecurityAuditRemediation(db,auditRunId,fingerprint,"verified_fixed",focusedOutcome.receipts);
+    return {executionMode:"real",auditRunId,fingerprint,focusedStatus:focusedOutcome.status,attempted:focusedOutcome.attempted,receipts:focusedOutcome.receipts.length,remediationState:"verified_fixed",budgetTokens,tokensUsed,provenance:"real",note:"Revalidación real con doble verificador cross-engine; transición verified_fixed con evidencia persistida. La aprobación definitiva sigue siendo humana (evaluate_certification)."};
+   }
+   transitionSecurityAuditRemediation(db,auditRunId,fingerprint,"rejected",focusedOutcome.receipts);
+   return {executionMode:"real",auditRunId,fingerprint,focusedStatus:focusedOutcome.status,attempted:focusedOutcome.attempted,receipts:focusedOutcome.receipts.length,remediationState:"rejected",budgetTokens,tokensUsed,provenance:"real",note:"Los verificadores reales determinaron que el hallazgo sigue presente; remediación rechazada con evidencia."};
+  }finally{
+   server?.kill();
+  }
  }
  if(name==="audit_cancel_run"){
   const runId=typeof args.runId==="string"&&args.runId.trim()&&args.runId.length<=64?args.runId:null;

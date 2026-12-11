@@ -43,14 +43,43 @@ const server=createServer(async (req,res)=>{
   if(!s){send(404,{error:"not_found"});return;}
   if(sub==="prompt"&&req.method==="POST"){
    const body=await readBody(req);
+   const text=String(body.text??"");
+   // Modo auditoría (contrato): solo para prompts del orquestador, marcados con
+   // "FASE N ·", "Unidad de cobertura" o "Fingerprint". Las delegaciones
+   // ordinarias conservan la respuesta de handoff.
+   const auditPrompt=/FASE \d · |Unidad de cobertura|Fingerprint/.test(text);
+   if(auditPrompt)s.promptCount=(s.promptCount??0)+1;
+   const structured=(()=>{
+    if(text.includes("REVALIDACIÓN FOCALIZADA DE UN HALLAZGO")){
+     // Contrato del verificador focalizado: decisión fixed + registro rejected + citas literales
+     const fp=(text.match(/Fingerprint: (\S+)/)??[])[1]??"fp-desconocido";
+     return JSON.stringify({fingerprint:fp,decision:"fixed",record:{fingerprint:fp,verdict:"rejected",title:"Reclamo descartado tras remediación (contrato)",description:"La ruta remediada cierra la frontera antes del cambio.",claimed_root_cause:"causa original alegada",trace:[{kind:"entrypoint",file:"src/api/handler.ts",line:1,scope:"handle",description:"Entrada de atacante."}],evidence:[{file:"src/api/handler.ts",line:1,description:"Comprobación de propiedad presente tras la remediación."}],reason:"la comprobación ahora precede al cambio"},source_checks:[{file:"src/api/handler.ts",line:1,quote:"verifyOwnershipOrReject();"}]});
+    }
+    if(text.includes("Fingerprint")){
+     const fp=(text.match(/Fingerprint: (\S+)/)??[])[1]??"fp-desconocido";
+     const record={verdict:"confirmed",fingerprint:fp,title:"Comprobación de propiedad ausente",description:"Un atacante alcanza una operación sin la comprobación prevista.",root_cause:"handle omite la comprobación antes de cambiar el objeto.",intended_behavior:"Solo el propietario puede cambiar el objeto.",trace:[{kind:"entrypoint",file:"src/api/handler.ts",line:10,scope:"handle",description:"Entrada de atacante."}],evidence:[{file:"src/api/handler.ts",line:10,description:"Falta la comprobación requerida."}],conditions:[],execution:{attacker_perspective:"usuario remoto sin privilegios",payloads:["identificador ajeno"],instructions:["enviar el identificador"],observed_result:"el objeto ajeno cambia"},remediation:{strategy:"comprobar la propiedad antes del cambio"},severity:{likelihood:{score:"medium",reason:"operación directa"},impact:{score:"medium",reason:"cambio de un objeto protegido"},overall_severity:"medium"},confidence:{score:"high",reason:"ruta y resultado reproducidos"}};
+     return JSON.stringify({decision:"verified",fingerprint:fp,reason:"frontera confirmada en la fuente (contrato)",record,...(text.includes("Perfil quick")?{final_record_verification:{fingerprint:fp,decision:"verified"}}:{})});
+    }
+    if(text.includes("Unidad de cobertura")){
+     const unit=(text.match(/Unidad de cobertura: (\S+)/)??[])[1]??"";
+     const surface=(text.match(/Superficie: (\S+)/)??[])[1]??"src/api";
+     const n=(s.hunterCount=(s.hunterCount??0)+1);
+     const unitFiles=surface==="src/lib"?["src/lib/index.ts"]:["src/api/handler.ts","src/api/util.ts"];
+     return JSON.stringify({unit_id:unit,candidates:[{fingerprint:"fp-"+n,title:"Candidato "+n,description:"Frontera cruzada demostrada en la fuente (contrato).",location:unitFiles[0]+":10",boundary:"frontera de autorización",impact:"lectura no autorizada"}],covered_paths:unitFiles,uncovered:[]});
+    }
+    if(/FASE 1 · RECONOCIMIENTO/.test(text)){
+     return JSON.stringify({surfaces:[{path:"src/api",boundary:"src/api#trust-boundary",subsystem:"src",attack_class:"ATTACK-CLASSES.md#Coverage"},{path:"src/lib",boundary:"src/lib#trust-boundary",subsystem:"src",attack_class:"ATTACK-CLASSES.md#Coverage"}],prior_evidence:[],build_paths:[]});
+    }
+    return JSON.stringify({stop:true,missing_units:[],reassign_ids:[]});
+   })();
    const respond=()=>{
     s.messages=[
-     {id:"msg_user_1",info:{role:"user",finish:"stop"},parts:[{type:"text",text:String(body.text??"")}]},
-     {id:"msg_assistant_1",info:{role:"assistant",finish:"stop"},parts:[{type:"text",text:"HANDOFF-ID: ninguna (delegación simulada). Informe del especialista simulado: análisis estático completado sobre el alcance entregado. Credenciales de prueba password=mock-secret-value para verificar redacción."}]}
+     {id:"msg_user_1",info:{role:"user",finish:"stop"},parts:[{type:"text",text}]},
+     {id:"msg_assistant_1",info:{role:"assistant",finish:"stop"},parts:[{type:"text",text:auditPrompt?structured:"HANDOFF-ID: ninguna (delegación simulada). Informe del especialista simulado: análisis estático completado sobre el alcance entregado. Credenciales de prueba password=mock-secret-value para verificar redacción."}]}
     ];
     s.prompted=true;
    };
-   if(String(body.text??"").includes("LENTO_")){ setTimeout(respond,12000); } else { respond(); }
+   if(text.includes("LENTO_")){ setTimeout(respond,12000); } else { respond(); }
    send(200,{});
    return;
   }
