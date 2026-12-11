@@ -249,32 +249,40 @@ class Pilot(unittest.TestCase):
     def test_receipts_post_tool_use(self):
         with tempfile.TemporaryDirectory() as state, tempfile.TemporaryDirectory() as d:
             env=dict(os.environ,XDG_STATE_HOME=state)
-            for i in range(3):
-                p=subprocess.run(["node",str(PLUGIN/"runtime"/"auditor-receipt.mjs")],input=json.dumps({"tool_name":"Bash","session_id":"sess-"+str(i),"cwd":d,"tool_input":{"command":"cat README.md password=hunter2secretvalue"},"tool_response":{"ok":True}}),text=True,capture_output=True,cwd=ROOT,timeout=10,env=env)
-                self.assertEqual(p.returncode,0)
-            receipts=pathlib.Path(state,"opencode-software-factory-native","receipts","receipts.jsonl")
-            self.assertTrue(receipts.is_file())
-            self.assertEqual(oct(receipts.stat().st_mode & 0o777),"0o600")  # permisos restrictivos
-            lines=[json.loads(x) for x in receipts.read_text().splitlines()]
-            self.assertEqual(len(lines),3)
-            for line in lines:
-                self.assertIn("[REDACTED]",line["receipt"]["inputSummary"])
-                self.assertNotIn("hunter2secretvalue",line["receipt"]["inputSummary"])
-                self.assertEqual(line["receipt"]["provenance"],"runtime")
-            self.assertEqual(lines[0]["prevHash"],"genesis")
-            for a,b in zip(lines,lines[1:]): self.assertEqual(b["prevHash"],a["entryHash"])  # cadena
-            # Verificación de cadena íntegra
+            # Dos sesiones aisladas: archivos propios por sesión
+            for session in ("sess-uno","sess-dos"):
+                for i in range(2):
+                    p=subprocess.run(["node",str(PLUGIN/"runtime"/"auditor-receipt.mjs")],input=json.dumps({"tool_name":"Bash","session_id":session,"cwd":d,"tool_input":{"command":"cat README.md password=hunter2secretvalue"},"tool_response":{"ok":True}}),text=True,capture_output=True,cwd=ROOT,timeout=10,env=env)
+                    self.assertEqual(p.returncode,0)
+            rdir=pathlib.Path(state,"opencode-software-factory-native","receipts")
+            files=sorted(rdir.glob("sess-*.jsonl"))
+            self.assertEqual([f.name for f in files],["sess-sess-dos.jsonl","sess-sess-uno.jsonl"])
+            for f in files:
+                self.assertEqual(oct(f.stat().st_mode & 0o777),"0o600")  # permisos restrictivos
+                lines=[json.loads(x) for x in f.read_text().splitlines()]
+                self.assertEqual(len(lines),2)
+                for line in lines:
+                    self.assertIn("[REDACTED]",line["receipt"]["inputSummary"])
+                    self.assertNotIn("hunter2secretvalue",line["receipt"]["inputSummary"])
+                    self.assertEqual(line["receipt"]["provenance"],"runtime")
+                self.assertEqual(lines[0]["prevHash"],"genesis")
+                self.assertEqual(lines[1]["prevHash"],lines[0]["entryHash"])  # cadena por sesión
+            # Verificación de TODAS las cadenas (por archivo/sesión)
             v=subprocess.run(["node",str(PLUGIN/"runtime"/"auditor-receipt.mjs")],input="{}",text=True,capture_output=True,cwd=ROOT,timeout=10,env=dict(env,FACTORY_RECEIPTS_VERIFY="1"))
             check=json.loads(v.stdout)
-            self.assertTrue(check["chainValid"]); self.assertEqual(check["entries"],3)
-            # Alteración detectada: se reemplaza una línea y la cadena se rompe
-            tampered=lines[1]["entryHash"]  # guardar
-            raw_lines=receipts.read_text().splitlines()
+            self.assertEqual(check["files"],2); self.assertTrue(check["allValid"])
+            self.assertTrue(all(c["entries"]==2 and c["chainValid"] for c in check["chains"]))
+            # Alteración en UNA sesión: esa cadena se rompe en el índice exacto, la otra sigue íntegra
+            target=files[1]
+            raw_lines=target.read_text().splitlines()
             raw_lines[1]=raw_lines[1].replace('"Bash"','"Edit"')
-            receipts.write_text("\n".join(raw_lines)+"\n")
+            target.write_text("\n".join(raw_lines)+"\n")
             v2=subprocess.run(["node",str(PLUGIN/"runtime"/"auditor-receipt.mjs")],input="{}",text=True,capture_output=True,cwd=ROOT,timeout=10,env=dict(env,FACTORY_RECEIPTS_VERIFY="1"))
             check2=json.loads(v2.stdout)
-            self.assertFalse(check2["chainValid"]); self.assertEqual(check2["firstAlteredIndex"],1)
+            self.assertFalse(check2["allValid"])
+            altered=[c for c in check2["chains"] if not c["chainValid"]]
+            self.assertEqual(len(altered),1); self.assertEqual(altered[0]["firstAlteredIndex"],1)
+            self.assertEqual(altered[0]["file"],"sess-sess-uno.jsonl")
     def test_effective_cancellation(self):
         mock=str(ROOT/"test"/"opencode-mock.mjs")
         with tempfile.TemporaryDirectory() as d:
@@ -350,6 +358,39 @@ class Pilot(unittest.TestCase):
             reviewer=[a for a in snap2["agents"] if a["agentId"]=="reviewer"][0]
             self.assertEqual(reviewer["status"],"failed")
             self.assertIn("delegation-budget-exceeded",{e["kind"] for e in snap2["events"]})
+    def test_orchestrated_flow(self):
+        # F4 funcional: el roster del planificador determinista alimenta una ronda
+        # REAL del ledger con delegaciones ejecutadas y cierre verificable.
+        # Claude Code coordina (aquí lo emula la prueba determinista); la fábrica
+        # aporta planificador, ledger y delegación — sin segundo orquestador.
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_OPENCODE_ENABLED="1",FACTORY_NATIVE_OPENCODE_MOCK=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="30000")
+            plan=rpc("planner.mjs",[tool(1,"plan_task",{"instructions":"Corrige un botón del formulario y verifica con las pruebas existentes"})],ROOT,env)
+            planBody=body(plan[0])
+            roster=planBody["roster"]["agents"]
+            self.assertEqual(roster,["implementer","tester"])  # nivel 2 determinista
+            first=rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Corrección del botón"})],ROOT,env)
+            tid=body(first[0])["threadId"]
+            runs=rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":roster})],ROOT,env)
+            rid=body(runs[0])["runId"]
+            self.assertEqual(body(runs[0])["roster"],roster)  # el roster sugerido ES la ronda ejecutada
+            db=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
+            for agent in roster:
+                db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES (?,'opencode','opencode-go/glm-5.3-flash','read-only','manual',1,datetime('now'))",(agent,))
+            db.commit(); db.close()
+            for agent in roster:
+                r=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":agent,"instructions":"Ejecuta tu rol: "+agent})],ROOT,env)
+                self.assertIn("HANDOFF-ID",body(r[0])["resultText"])
+            fin=rpc("ledger.mjs",[tool(1,"finish_run",{"runId":rid,"status":"succeeded","note":"Ronda completada según el roster del planificador"})],ROOT,env)
+            self.assertEqual(body(fin[0])["status"],"succeeded")
+            run=rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,env)
+            snap=body(run[0])
+            self.assertTrue(all(a["status"]=="succeeded" for a in snap["agents"]))
+            self.assertEqual([a["agentId"] for a in snap["agents"]],roster)
+            usage=rpc("ledger.mjs",[tool(1,"get_usage",{"threadId":tid})],ROOT,env)
+            self.assertEqual(body(usage[0])["delegationsExecuted"],len(roster))
+            self.assertEqual(body(usage[0])["structuredUsageEvents"],len(roster))
     def test_real_audit_route_and_certifier(self):
         mock=str(ROOT/"test"/"opencode-mock.mjs")
         with tempfile.TemporaryDirectory() as d:
