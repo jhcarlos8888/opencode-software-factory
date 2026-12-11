@@ -305,6 +305,51 @@ class Pilot(unittest.TestCase):
             self.assertEqual(arch["status"],"cancelled")
             self.assertIn("delegation-cancelled-effective",{e["kind"] for e in snap["events"]})
             self.assertIsNotNone(proc.poll())  # el proceso del delegate terminó
+    def test_real_engine_route(self):
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        with tempfile.TemporaryDirectory() as d:
+            # a) Ruta real activa sin presupuesto efectivo: bloqueada con motivo exacto
+            env_nb=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_OPENCODE_REAL="1")
+            first=rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Ruta real"})],ROOT,env_nb)
+            tid=body(first[0])["threadId"]
+            runs=rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect"]})],ROOT,env_nb)
+            rid=body(runs[0])["runId"]
+            db=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
+            db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES ('architect','opencode','opencode-go/deepseek-v4.1-flash','read-only','manual',1,datetime('now'))")
+            db.commit(); db.close()
+            blocked=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":"x"})],ROOT,env_nb)
+            blockedBody=body(blocked[0])
+            self.assertTrue(blockedBody["blocked"]); self.assertIn("presupuesto efectivo",blockedBody["reason"])
+            # b) Ruta real completa contra binario de contrato (productiva en cableado, sin cuota):
+            #    presupuesto declarado, modo real, telemetría con tope, HANDOFF observado
+            env_real=dict(env_nb,FACTORY_NATIVE_OPENCODE_BUDGET_TOKENS="100000",FACTORY_NATIVE_OPENCODE_REAL_BINARY=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="30000")
+            ok=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":"Analiza (ruta real)"})],ROOT,env_real)
+            result=body(ok[0])
+            self.assertEqual(result["mode"],"real")
+            self.assertEqual(result["budgetTokens"],100000)
+            self.assertIn("HANDOFF-ID",result["resultText"])
+            run=rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,env_real)
+            snap=body(run[0])
+            usage=[e for e in snap["events"] if e["kind"]=="usage-tokens"][0]
+            usageRecord=json.loads(usage["message"])
+            self.assertEqual(usageRecord["mode"],"real"); self.assertEqual(usageRecord["budgetTokens"],100000)
+            executed=[e for e in snap["events"] if e["kind"]=="delegation-executed"][0]
+            self.assertIn("real (productiva)",executed["message"])
+            # c) Presupuesto excedido: agente failed y exceso registrado
+            env_tight=dict(env_nb,FACTORY_NATIVE_OPENCODE_BUDGET_TOKENS="1",FACTORY_NATIVE_OPENCODE_REAL_BINARY=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="30000")
+            runs2=rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["reviewer"]})],ROOT,env_tight)
+            rid2=body(runs2[0])["runId"]
+            db=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
+            db.execute("INSERT OR REPLACE INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES ('reviewer','opencode','opencode-go/deepseek-v4.1-flash','read-only','manual',1,datetime('now'))")
+            db.commit(); db.close()
+            over=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid2,"agentId":"reviewer","instructions":"x"})],ROOT,env_tight)
+            overBody=body(over[0])
+            self.assertTrue(overBody["budgetExceeded"])
+            run2=rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid2})],ROOT,env_tight)
+            snap2=body(run2[0])
+            reviewer=[a for a in snap2["agents"] if a["agentId"]=="reviewer"][0]
+            self.assertEqual(reviewer["status"],"failed")
+            self.assertIn("delegation-budget-exceeded",{e["kind"] for e in snap2["events"]})
     def test_remediation_cycle(self):
         with tempfile.TemporaryDirectory() as d:
             env=dict(os.environ,FACTORY_STATE_DIR=d)

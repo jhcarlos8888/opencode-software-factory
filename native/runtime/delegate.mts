@@ -102,7 +102,7 @@ function authoritativeModel(agentId:string,provided:unknown):string{
 const defs=[
  {name:"delegate_status",description:"Estado del adaptador OpenCode auxiliar (preparación validada; ejecución bloqueada).",inputSchema:{type:"object",properties:{},additionalProperties:false}},
  {name:"prepare_delegation",description:"Valida y registra una delegación OpenCode read-only para una ronda activa; devuelve el contrato exacto sin ejecutar nada.",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},agentId:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},instructions:{type:"string",minLength:1,maxLength:20000},modelId:{type:"string",minLength:1,maxLength:128}},required:["runId","agentId","instructions"],additionalProperties:false}},
- {name:"run_delegation",description:"Ejecuta una delegación OpenCode read-only contra un proceso controlado (FACTORY_NATIVE_OPENCODE_ENABLED + FACTORY_NATIVE_OPENCODE_MOCK); sin ambos, queda bloqueada por presupuesto.",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},agentId:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},instructions:{type:"string",minLength:1,maxLength:20000}},required:["runId","agentId","instructions"],additionalProperties:false}}
+ {name:"run_delegation",description:"Ejecuta una delegación OpenCode read-only. Ruta real (productiva): FACTORY_NATIVE_OPENCODE_REAL + presupuesto efectivo + binario real, deshabilitada por defecto. Ruta de simulación: FACTORY_NATIVE_OPENCODE_ENABLED + FACTORY_NATIVE_OPENCODE_MOCK (pruebas controladas). Sin gates, bloqueada por presupuesto.",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},agentId:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},instructions:{type:"string",minLength:1,maxLength:20000}},required:["runId","agentId","instructions"],additionalProperties:false}}
 ];
 
 async function call(name:unknown,a:unknown){
@@ -144,14 +144,44 @@ async function call(name:unknown,a:unknown){
    addExecutionEvent(runId,"delegate","delegation-blocked",reason);
    return {runId,agentId,blocked:true,reason,authorizesExecution:false};
   }
-  const enabled=process.env.FACTORY_NATIVE_OPENCODE_ENABLED==="1";
-  const controlledBinary=process.env.FACTORY_NATIVE_OPENCODE_MOCK;
-  if(!enabled||!controlledBinary){
-   const reason=!enabled
-    ?"Bloqueada: FACTORY_NATIVE_OPENCODE_ENABLED no está activo; la ejecución de motores requiere autorización expresa de presupuesto."
-    :"Bloqueada: sin FACTORY_NATIVE_OPENCODE_MOCK, la ejecución real contra proveedores requiere autorización expresa de presupuesto y paridad de seguridad certificada.";
-   addExecutionEvent(runId,"delegate","delegation-blocked",reason);
-   return {runId,agentId,blocked:true,reason,authorizesExecution:false};
+  // RUTA REAL (productiva) — separada del flag de simulación. Deshabilitada
+  // por defecto. Requiere TODOS los gates: autorización humana confiable
+  // (env FACTORY_NATIVE_OPENCODE_REAL fijado por el operador), presupuesto
+  // efectivo declarado (tokens), binario OpenCode real disponible y proyecto
+  // permitido (el cwd del runtime, ya verificado por el ledger). El perfil
+  // autorizado ya se verificó arriba. Nunca se ejecuta el motor real con el
+  // flag de simulación.
+  const realEnabled=process.env.FACTORY_NATIVE_OPENCODE_REAL==="1";
+  const realBudgetTokens=Number(process.env.FACTORY_NATIVE_OPENCODE_BUDGET_TOKENS??"0");
+  const realBinary=process.env.FACTORY_NATIVE_OPENCODE_REAL_BINARY??opencodeBinaryPath();
+  let engineBinary:string|null=null;
+  let engineMode:"real"|"controlled"="controlled";
+  let engineChildEnv:Record<string,string>|null=null;
+  if(realEnabled){
+   if(!(realBudgetTokens>0)){
+    const reason="Bloqueada (ruta real): FACTORY_NATIVE_OPENCODE_REAL está activo pero sin presupuesto efectivo; fija FACTORY_NATIVE_OPENCODE_BUDGET_TOKENS con el tope autorizado.";
+    addExecutionEvent(runId,"delegate","delegation-blocked",reason);
+    return {runId,agentId,blocked:true,reason,authorizesExecution:false};
+   }
+   if(!realBinary){
+    const reason="Bloqueada (ruta real): binario OpenCode no disponible en PATH ni ~/.opencode/bin.";
+    addExecutionEvent(runId,"delegate","delegation-blocked",reason);
+    return {runId,agentId,blocked:true,reason,authorizesExecution:false};
+   }
+   engineBinary=realBinary;engineMode="real";
+   engineChildEnv=await prepareFactoryOpenCodeEnvironment(explicitReal);
+  }else{
+   // Ruta de simulación (pruebas controladas): nunca ejecuta el motor real.
+   const enabled=process.env.FACTORY_NATIVE_OPENCODE_ENABLED==="1";
+   const controlledBinary=process.env.FACTORY_NATIVE_OPENCODE_MOCK;
+   if(!enabled||!controlledBinary){
+    const reason=!enabled
+     ?"Bloqueada: FACTORY_NATIVE_OPENCODE_ENABLED no está activo; la ejecución de motores requiere autorización expresa de presupuesto."
+     :"Bloqueada: sin FACTORY_NATIVE_OPENCODE_MOCK, la ejecución real contra proveedores requiere autorización expresa de presupuesto y paridad de seguridad certificada (usa la ruta real con sus gates).";
+    addExecutionEvent(runId,"delegate","delegation-blocked",reason);
+    return {runId,agentId,blocked:true,reason,authorizesExecution:false};
+   }
+   engineBinary=controlledBinary;engineMode="controlled";engineChildEnv={};
   }
   if(!("instructions" in args))throw Error("instructions es obligatorio para ejecutar una delegación.");
   // Prevención de ejecuciones duplicadas (tras los bloqueos de autorización):
@@ -167,7 +197,7 @@ async function call(name:unknown,a:unknown){
   let port=0,sessionId="",finalText="",authHeader="";
   try{
    port=await freePort();
-   child=spawn(controlledBinary,["serve","--hostname","127.0.0.1","--port",String(port),"--print-logs"],{cwd:process.cwd(),stdio:["ignore","pipe","pipe"]});
+   child=spawn(engineBinary!,["serve","--hostname","127.0.0.1","--port",String(port),"--print-logs"],{cwd:process.cwd(),env:engineChildEnv?{...process.env,...engineChildEnv}:process.env,stdio:["ignore","pipe","pipe"]});
    const password=await new Promise<string>((resolvePassword,rejectPassword)=>{
     const child_=child!;let buffer="";
     const timer=setTimeout(()=>rejectPassword(Error("Tiempo de espera agotado para la contraseña del servidor OpenCode controlado.")),10000);
@@ -231,17 +261,27 @@ async function call(name:unknown,a:unknown){
    validateOpenCodeTurnResult(finalText,messages,{rejectedPermission:false});
    const after=await req("GET","/api/session/"+encodeURIComponent(sessionId),undefined,5000).catch(()=>null);
    const usage=after&&typeof after==="object"&&(after as {data?:{usage?:unknown}}).data?(after as {data:{usage?:unknown}}).data.usage??null:null;
+   // Ruta real: presupuesto efectivo verificado contra el uso observado del turno.
+   if(engineMode==="real"){
+    const inputTokens=Number((usage as {input?:unknown}|null)?.input??0)||0;
+    const outputTokens=Number((usage as {output?:unknown}|null)?.output??0)||0;
+    if(inputTokens+outputTokens>realBudgetTokens){
+     updateExecutionAgent(executionId,{status:"failed",error:"presupuesto_excedido",finishedAt:new Date().toISOString()});
+     addExecutionEvent(runId,"delegate","delegation-budget-exceeded","Presupuesto efectivo excedido: uso "+(inputTokens+outputTokens)+" tokens > tope autorizado "+realBudgetTokens+".");
+     return {runId,agentId,engine:"opencode",modelId,sessionId,budgetExceeded:true,usage,provenance:"runtime",note:"El turno se completó pero excedió el tope autorizado; el agente queda failed y el exceso queda registrado."};
+    }
+   }
    updateExecutionAgent(executionId,{sessionId,status:"succeeded",startedAt,finishedAt:new Date().toISOString()});
-   addExecutionEvent(runId,"delegate","delegation-executed","Ejecución controlada completada (provenance runtime): engine=opencode agent="+agentId+" model="+modelId+" session="+sessionId);
+   addExecutionEvent(runId,"delegate","delegation-executed","Ejecución "+(engineMode==="real"?"real (productiva)":"controlada")+" completada (provenance runtime): engine=opencode agent="+agentId+" model="+modelId+" session="+sessionId);
    // Telemetría estructurada: evento dedicado cuyo mensaje ES JSON puro
    // (sin regex sobre texto libre para extraer métricas).
-   addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"opencode",agent:agentId,model:modelId,sessionId,mode:"observed-controlled",usage:usage??null}));
+   addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"opencode",agent:agentId,model:modelId,sessionId,mode:engineMode==="real"?"real":"observed-controlled",...(engineMode==="real"?{budgetTokens:realBudgetTokens}:{}),usage:usage??null}));
    addExecutionEvent(runId,"delegate","handoff-observed",redactSecrets(finalText.slice(0,12000)));
-   return {runId,agentId,engine:"opencode",modelId,sessionId,usage,provenance:"observed",resultText:finalText.slice(0,4000),note:"Salida observada por el runtime vía HTTP del proceso controlado; identidad auténtica de sesión persistida; no es certificación humana."};
+   return {runId,agentId,engine:"opencode",modelId,sessionId,mode:engineMode,usage,budgetTokens:engineMode==="real"?realBudgetTokens:undefined,provenance:"observed",resultText:finalText.slice(0,4000),note:"Salida observada por el runtime vía HTTP del proceso "+(engineMode==="real"?"real (productivo)":"controlado")+"; identidad auténtica de sesión persistida; no es certificación humana."};
   }catch(error){
    try{if(sessionId&&port&&authHeader)await fetch("http://127.0.0.1:"+port+"/api/session/"+encodeURIComponent(sessionId)+"/interrupt",{method:"POST",headers:{Authorization:authHeader},signal:AbortSignal.timeout(3000)});}catch{}
    updateExecutionAgent(executionId,{status:"failed",error:redactSecrets(String(error).slice(0,500)),finishedAt:new Date().toISOString()});
-   addExecutionEvent(runId,"delegate","delegation-failed","Fallo de ejecución controlada (provenance runtime): "+redactSecrets(String(error).slice(0,1000)));
+   addExecutionEvent(runId,"delegate","delegation-failed","Fallo de ejecución "+(engineMode==="real"?"real":"controlada")+" (provenance runtime): "+redactSecrets(String(error).slice(0,1000)));
    throw error;
   }finally{
    child?.kill("SIGTERM");
