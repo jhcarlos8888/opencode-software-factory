@@ -2046,6 +2046,20 @@ async function executeRun(
     // Reviewer must start after Tester so it can independently verify the real test result.
     // Discovery remains parallel across engines; OpenCode agents stay sequential.
     let securityAuditOutcome: SecurityAuditOutcome | null = null;
+    // Fase 4: el plan de olas efectivo se deriva del roster seleccionado
+    // conservando el orden canónico de dependencias; se registra para
+    // auditoría. La ejecución itera EXECUTION_WAVES con filtrado por
+    // selección, de modo que el orden, la concurrencia entre motores y la
+    // serialización por motor quedan garantizados por el mecanismo
+    // certificado existente (sin cambios de concurrencia). En la modalidad
+    // security-audit el perfil adaptativo es null y este registro no aplica.
+    if (workflow.adaptive?.enabled) {
+      const effectiveWaves = deriveWavePlan(eligible.map((item) => item.agentId));
+      addLog(state.runId, "ORCHESTRATOR", "info",
+        "Plan de olas adaptativo: " + (effectiveWaves.length
+          ? effectiveWaves.map((wave) => wave.id + " [" + wave.agentIds.join(", ") + "]").join(" · ")
+          : "sin olas: roster vacío tras la admisión") + ".");
+    }
     if (securityAudit) {
       // Rama explícita de auditoría: mismos motores, cancelación, decisiones,
       // logs y redacción, pero sin olas tradicionales.
@@ -2121,19 +2135,6 @@ async function executeRun(
           completion: outcome.completion
         }));
     } else {
-      if (workflow.adaptive?.enabled) {
-        // Fase 4: el plan de olas efectivo se deriva del roster seleccionado
-        // conservando el orden canónico de dependencias; se registra para
-        // auditoría. La ejecución itera EXECUTION_WAVES con filtrado por
-        // selección, de modo que el orden, la concurrencia entre motores y la
-        // serialización por motor quedan garantizados por el mecanismo
-        // certificado existente (sin cambios de concurrencia).
-        const effectiveWaves = deriveWavePlan(eligible.map((item) => item.agentId));
-        addLog(state.runId, "ORCHESTRATOR", "info",
-          "Plan de olas adaptativo: " + (effectiveWaves.length
-            ? effectiveWaves.map((wave) => wave.id + " [" + wave.agentIds.join(", ") + "]").join(" · ")
-            : "sin olas: roster vacío tras la admisión") + ".");
-      }
       for (const wave of EXECUTION_WAVES) {
         await runWave(wave.id, [...wave.agentIds]);
       }
