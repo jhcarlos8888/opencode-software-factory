@@ -20,6 +20,9 @@ class Pilot(unittest.TestCase):
         pre=hooks["hooks"]["PreToolUse"][0]
         self.assertEqual(pre["matcher"],"Bash|Edit|Write|MultiEdit|NotebookEdit")
         self.assertEqual(pre["hooks"][0]["onFailure"],"block")  # fail-closed ante fallo del runner
+        marketplace=json.loads((PLUGIN.parent/"marketplace.json").read_text())
+        self.assertEqual(marketplace["plugins"][0]["source"],"./factory")  # instalación reversible documentada
+        self.assertIn("Uninstall / rollback",(PLUGIN/"README.md").read_text())
     def test_planner(self):
         result=rpc("planner.mjs",[msg(1,"initialize"),msg(2,"tools/list"),tool(3,"plan_task",{"instructions":"Explícame este método"}),tool(4,"plan_task",{"instructions":"Corrige un botón","fullTeam":True}),tool(5,"plan_task",{"instructions":"x","fullTeam":"true"}),tool(6,"execute",{}),tool(7,"pilot_status",{}),tool(8,"detect_audit_intent",{"text":"full security audit del proyecto"}),tool(9,"detect_audit_intent",{"text":"fix the vulnerabilities found"}),tool(10,"detect_audit_intent",{"text":"revisa la seguridad del login"}),tool(11,"detect_audit_intent",{"text":"full security audit and fix the findings"}),tool(12,"detect_audit_intent",{"text":""})],ROOT)
         self.assertEqual({t["name"] for t in result[1]["result"]["tools"]},{"plan_task","pilot_status","detect_audit_intent"})

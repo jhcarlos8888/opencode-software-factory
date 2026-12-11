@@ -43,5 +43,8 @@ def main():
         hashes={str(p.relative_to(stage)):hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(stage.rglob("*")) if p.is_file()}
         (stage/"inventory.json").write_text(json.dumps({"skills":catalog,"sha256":hashes},indent=2)+"\n")
         stage.rename(DEST)
-    print("Built",DEST,"with",len(catalog),"preserved skills")
+    marketplace=DEST.parent/"marketplace.json"
+    if not marketplace.exists():
+        marketplace.write_text(json.dumps({"name":"factory-local","owner":{"name":"OpenCode Software Factory"},"plugins":[{"name":"factory","source":"./factory"}]},indent=2)+"\n")
+    print("Built",DEST,"with",len(catalog),"preserved skills; marketplace:",marketplace)
 if __name__=="__main__": main()
