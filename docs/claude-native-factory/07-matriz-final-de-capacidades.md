@@ -1,0 +1,59 @@
+# Matriz final de capacidades — Claude Native Factory
+
+Fecha: 2026-12-11. Base de evaluación: commits hasta `d47b390` + regresión legada re-ejecutada (exit 0, 687 comprobaciones, 26 PASS de verify-factory).
+
+Niveles (excluyentes y honestos — una capacidad se reporta en su nivel MÁXIMO alcanzado):
+
+- **I** = Implementado (código existe, sin verificación completa)
+- **VL** = Verificado localmente (pruebas deterministas offline: 16/16 en `native/test_pilot.py`)
+- **VS** = Verificado mediante simulación (E2E con mocks/procesos controlados, sin gasto)
+- **VR** = Verificado en sesión real de Claude Code (`--plugin-dir`, sondas documentadas)
+- **C** = Certificado (verificación integral con evidencia persistida; aún nada llega aquí con motores reales)
+- **BA** = Bloqueado por autorización explícita pendiente del usuario
+
+## Capacidades
+
+| Capacidad | Nivel | Evidencia |
+|---|---|---|
+| Carga de agentes con restricción efectiva de tools | **VR** | Sonda 2 (sesión real, solo MCP filesystem; guarda de traversal activa) |
+| Skills nativas invocables | **VR** | Sonda 3 (`/factory:status`) |
+| Comandos `/factory:*` (9) + 2 skills | **VL+VR** | Sondas 3 y 7; aserciones de inventario |
+| Planificador adaptativo (roster/olas deterministas) | **VL** | `test_planner` + plan_task reutiliza `planTask` real |
+| Detección de intención de seguridad | **VL** | 4 casos deterministas (full_audit/remediation/ambigüedad→clarificación) |
+| Ledger aislado (fail-closed de BD, autoridad de proyecto por runtime, procedencia declared/runtime/observed/simulated) | **VL** | `test_ledger*`: symlink rechazado, proyecto ajeno rechazado, redacción en vivo |
+| Run ledger (rondas, cancelar/finiquitar, recuperación) | **VL** | `test_run_ledger` (roster inválido, ronda cerrada, recuperación) |
+| Handoffs con mecanismos originales (SHA-256/longitudes, identidad real de destinatario) | **VL** | `test_handoff_integrity_usage`: `toAgentRunId` real del roster, descriptor consultable |
+| Integridad SQLite (quick_check/foreign_key_check) | **VL** | `verify_integrity` sobre BD aislada |
+| Uso observado (JSON estructurado, sin regex) | **VL** | evento `usage-tokens` + `get_usage` con modos (real=bloqueado, simulado=sin consumo) |
+| Inventario de grants (solo lectura) | **VL** | `list_grants` desde `historicalPermissionInventory` real; cambios = humanos |
+| Auditor PreToolUse: matcher universal, catálogo cerrado, contención canónica | **VR** | Son­das 5/6/8: `.env` denegado, escritura externa denegada, WebFetch interceptado, ask estructural |
+| Política Git (commit/push/merge/rebase/reset/revert/tag → ask explícito) | **VL** | aserción `git push origin main` → `permissionDecision:"ask"` |
+| Recibos PostToolUse (JSONL inmutable, redactado, estado propio) | **VL** | `test_receipts_post_tool_use` |
+| Delegación OpenCode: preparación validada (ronda, roster, modelo de asignaciones) | **VL** | `test_delegate` |
+| Delegación OpenCode: cliente real contra proceso controlado (sesión auténtica, validación de turno, uso) | **VS** | `test_delegate_execution_mock` (mock `opencode serve`) |
+| Cancelación inter-proceso efectiva (interrupt + DELETE + SIGTERM) | **VS** | `test_effective_cancellation` (mock lento cancelado a los ~3 s desde otra sesión) |
+| Perfiles multiproveedor (`profiles.json` editable por el usuario, bloqueo por perfil) | **VL** | `test_profiles_functional` (perfil anthropic bloquea delegación con flags activos) |
+| Auditoría de seguridad: orquestador real completo en simulación (6 fases, validadores oficiales, presupuestos con reservas) | **VS** | `test_audit_simulation` (fixture temporal; persistencia aislada) |
+| Identidad de simulación persistida (`executionMode` en consulta; sim-* nunca se reetiqueta) | **VL** | `audit_get_run` con nota explícita |
+| Marketplace local con estructura oficial | **VL** | `claude plugin validate native/dist --strict` PASS |
+| Builder reproducible (esbuild local del lockfile) | **VL** | build + 16/16 tras reconstrucción |
+| Regresión legada intacta | **VL** | `npm run verify` exit 0 (dos veces; 687 ✔, 26 PASS) |
+| Instalación/desinstalación reales del marketplace | **BA** | denegada por el clasificador de permisos: registra configuración global persistente; requiere tu autorización explícita |
+| Ejecución real de delegaciones OpenCode (proveedor real) | **BA** | flag + presupuesto pendientes |
+| Auditoría de seguridad con motores reales (real audit) | **BA** | presupuesto + paridad certificada pendientes |
+| Perfiles por ejecución con grants auto-permitidos | **BA** (diseño registrado) | no existe callback de aprobación humana hacia el hook; requiere siembra explícita del usuario o SDK — no se implementa por argumentos del modelo |
+| Sandbox bwrap | **BA** (el orquestador lo rechaza fail-closed: `sandbox_not_implemented`) | integración productiva pendiente |
+| Remediación/revalidación nativa (`security-audit-focused-*`) | **I** (módulos reutilizados en el backend; no expuestos nativamente) | siguiente slice |
+| `/factory:certify` | **I** (sin declarar) | exige evidencias auténticas de F9 real |
+| Retirada de la UI (Fase 12) | **I** (prohibida hasta paridad) | — |
+
+## Pruebas que requieren tu autorización explícita
+
+| # | Prueba | Modelos que usaría | Presupuesto máximo estimado | Evidencia que producirá |
+|---|---|---|---|---|
+| 1 | Instalación/desinstalación real del marketplace local (`claude plugin marketplace add native/dist` → `plugin install factory@factory-local` → uso → `uninstall` → `marketplace remove`) | ninguno (sin LLM) | 0 tokens | configuración tocada y restaurada (diff antes/después), lista de plugins con y sin el plugin, artefacto instalado íntegro |
+| 2 | Delegación real a OpenCode (una ronda, un especialista, p. ej. architect sobre un proyecto de prueba) | `opencode-go/deepseek-v4.1-flash` (asignación autoritativa) | ≈1 llamada corta: <20k tokens de entrada+salida | sessionId auténtica, eventos estructurados, uso real observado (`usage-tokens` modo real), handoff con hash, verificación de identidad/timeout/cancelación |
+| 3 | Auditoría de seguridad real perfil quick (proyecto de prueba pequeño) | roster quick según asignaciones (7 invocaciones mínimas, 12 tope del presupuesto) | ≈12 invocaciones cortas: <200k tokens totales | run `real-*` con fases 1–6, coverage ledger, hallazgos con validadores oficiales, reportes y presupuestos gastados persistidos |
+| 4 | Sesión real extendida con el plugin instalado (si autorizas 1) usando los comandos `/factory:*` end-to-end | tu gateway actual (glm-5.3/deepseek) | variable según uso; acotable con `--max-turns` | evidencia de UX nativa completa |
+
+Sin estas autorizaciones, el resto del sistema queda verificado en los niveles VL/VS/VR descritos arriba.
