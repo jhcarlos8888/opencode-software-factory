@@ -2,33 +2,50 @@ import {createInterface} from "node:readline";
 import {randomUUID} from "node:crypto";
 import {homedir} from "node:os";
 import {join,resolve} from "node:path";
+import {mkdirSync,realpathSync} from "node:fs";
 import {realpath,stat} from "node:fs/promises";
 
-// Fase 2 — fachada de persistencia (slice 1).
-// Fail-closed: el ledger exige un directorio de estado EXPLÍCITO y aislado
-// antes de importar el módulo de base de datos (que abre la BD al cargar).
-// Nunca debe tocar el estado activo de la fábrica ni aceptar autorización
-// desde argumentos del modelo: aquí solo se persisten tareas, informes y
-// evidencias con redacción; autorizaciones, ejecución, cancelación y
-// delegación quedan pendientes de fases certificadas.
+// Fase 2 — fachada de persistencia nativa (slice 2: run ledger, procedencia,
+// autoridad de runtime y aislamiento canónico).
+// Fail-closed de BD: exige FACTORY_STATE_DIR EXPLÍCITO, canónico (sin
+// symlinks) y SIN solapamiento con el estado activo de la fábrica, en
+// cualquier dirección, comparando rutas reales (realpath), no textuales.
+// Autoridad: el proyecto de una tarea es el directorio real del proceso
+// (runtime), nunca un argumento del modelo. Procedencia: todo contenido
+// proporcionado por el modelo se persiste como "declarado"; solo los
+// registros generados por el runtime (IDs, tiempos, estados de ronda)
+// llevan provenance "runtime". Ninguna operación de este ledger autoriza
+// escritura, shell, cancelación de procesos ni certificación.
 const ACTIVE_STATE_ROOT=resolve(join(homedir(),".local","state","opencode-software-factory"));
 const explicitStateDir=process.env.FACTORY_STATE_DIR?resolve(process.env.FACTORY_STATE_DIR):null;
 if(!explicitStateDir)throw Error("FACTORY_STATE_DIR debe definirse explícitamente con un directorio aislado para el ledger nativo; se rechaza arrancar contra el estado por defecto de la fábrica.");
-if(explicitStateDir===ACTIVE_STATE_ROOT||explicitStateDir.startsWith(ACTIVE_STATE_ROOT+resolve("/")))throw Error("FACTORY_STATE_DIR apunta al estado activo de la fábrica; el ledger nativo se niega (fail-closed).");
-const {createWorkThread,getWorkThreadSnapshot,listWorkThreadHistory,addWorkMessage}=await import("../../control-center/src/api/database.js");
+mkdirSync(explicitStateDir,{recursive:true,mode:0o700});
+const explicitReal=realpathSync(explicitStateDir);
+if(explicitReal!==explicitStateDir)throw Error("FACTORY_STATE_DIR contiene enlaces simbólicos; el ledger nativo exige una ruta canónica (fail-closed).");
+const activeReal=(()=>{try{return realpathSync(ACTIVE_STATE_ROOT);}catch{return ACTIVE_STATE_ROOT;}})();
+const SEP=resolve("/");
+if(explicitReal===activeReal||explicitReal.startsWith(activeReal+SEP)||activeReal.startsWith(explicitReal+SEP))throw Error("FACTORY_STATE_DIR se solapa con el estado activo de la fábrica; el ledger nativo se niega (fail-closed).");
+const {createWorkThread,getWorkThreadSnapshot,listWorkThreadHistory,addWorkMessage,createExecutionRecords,getExecutionSnapshot,updateExecutionRun,addExecutionEvent,markUnfinishedExecutionsInterrupted,recoverMetricsOnlySummaries}=await import("../../control-center/src/api/database.js");
 const {redactSecrets}=await import("../../control-center/src/api/redaction.js");
 
 const SPECIALISTS=new Set(["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]);
-const ENGINES=new Set(["opencode","claude"]);
-const MAX_CONTENT=30000,MAX_OBJECTIVE=20000,MAX_SOURCE=200,MESSAGES_RETURNED=40,MESSAGE_CHARS_RETURNED=4000;
+const RUN_FINISH=new Set(["succeeded","failed"]);
+const MAX_CONTENT=30000,MAX_OBJECTIVE=20000,MAX_SOURCE=200,MAX_INSTRUCTIONS=20000,MAX_AREA=100,MAX_KIND=64,MAX_EVENT=12000,MESSAGES_RETURNED=40,MESSAGE_CHARS_RETURNED=4000,EVENTS_RETURNED=50,EVENT_CHARS_RETURNED=4000;
+const DECLARED_NOTE="[declarado por el modelo — no verificado por el runtime]";
 
 const defs=[
  {name:"ledger_status",description:"Estado del ledger de persistencia nativa (experimental, aislado).",inputSchema:{type:"object",properties:{},additionalProperties:false}},
- {name:"create_task",description:"Crea una tarea de trabajo persistente (work thread) con objetivo redactado.",inputSchema:{type:"object",properties:{objective:{type:"string",minLength:1,maxLength:20000},projectPath:{type:"string",minLength:1,maxLength:4096}},required:["objective"],additionalProperties:false}},
- {name:"get_task",description:"Consulta una tarea persistente con sus mensajes y evidencias recientes.",inputSchema:{type:"object",properties:{threadId:{type:"string",minLength:1,maxLength:64}},required:["threadId"],additionalProperties:false}},
+ {name:"create_task",description:"Crea una tarea persistente para el proyecto de esta sesión (autoridad del runtime, no del argumento).",inputSchema:{type:"object",properties:{objective:{type:"string",minLength:1,maxLength:20000},projectPath:{type:"string",minLength:1,maxLength:4096}},required:["objective"],additionalProperties:false}},
+ {name:"get_task",description:"Consulta una tarea persistente con mensajes recientes y su procedencia.",inputSchema:{type:"object",properties:{threadId:{type:"string",minLength:1,maxLength:64}},required:["threadId"],additionalProperties:false}},
  {name:"list_threads",description:"Lista hasta 100 tareas persistidas, la más reciente primero.",inputSchema:{type:"object",properties:{},additionalProperties:false}},
- {name:"record_specialist_report",description:"Persiste el informe de un especialista real de la fábrica (lista cerrada). No es una autorización.",inputSchema:{type:"object",properties:{threadId:{type:"string",minLength:1,maxLength:64},agentId:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},engine:{type:"string",enum:["opencode","claude"]},modelId:{type:"string",minLength:1,maxLength:128},content:{type:"string",minLength:1,maxLength:30000}},required:["threadId","agentId","content"],additionalProperties:false}},
- {name:"record_evidence",description:"Persiste evidencia de ejecución con fuente declarada y redacción de secretos.",inputSchema:{type:"object",properties:{threadId:{type:"string",minLength:1,maxLength:64},source:{type:"string",minLength:1,maxLength:200},content:{type:"string",minLength:1,maxLength:30000}},required:["threadId","source","content"],additionalProperties:false}}
+ {name:"record_specialist_report",description:"Persiste el informe DECLARADO de un especialista real (lista cerrada). No es hecho certificado.",inputSchema:{type:"object",properties:{threadId:{type:"string",minLength:1,maxLength:64},agentId:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},engine:{type:"string",enum:["opencode","claude"]},modelId:{type:"string",minLength:1,maxLength:128},content:{type:"string",minLength:1,maxLength:30000}},required:["threadId","agentId","content"],additionalProperties:false}},
+ {name:"record_evidence",description:"Persiste evidencia DECLARADA con fuente y redacción. No equivale a recibo auténtico del runtime.",inputSchema:{type:"object",properties:{threadId:{type:"string",minLength:1,maxLength:64},source:{type:"string",minLength:1,maxLength:200},content:{type:"string",minLength:1,maxLength:30000}},required:["threadId","source","content"],additionalProperties:false}},
+ {name:"start_run",description:"Registra una ronda de consulta (run ledger) con roster de especialistas reales. El runId lo genera el runtime.",inputSchema:{type:"object",properties:{threadId:{type:"string",minLength:1,maxLength:64},roster:{type:"array",items:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},minItems:1,maxItems:7},instructions:{type:"string",minLength:1,maxLength:20000}},required:["threadId","roster"],additionalProperties:false}},
+ {name:"get_run",description:"Consulta el snapshot de una ronda: agentes, estados y eventos con procedencia.",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64}},required:["runId"],additionalProperties:false}},
+ {name:"record_run_evidence",description:"Adjunta evidencia DECLARADA a una ronda activa (evento de ejecución con redacción).",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},area:{type:"string",minLength:1,maxLength:100},kind:{type:"string",minLength:1,maxLength:64},message:{type:"string",minLength:1,maxLength:12000},agentRunId:{type:"string",minLength:1,maxLength:64}},required:["runId","area","kind","message"],additionalProperties:false}},
+ {name:"cancel_run",description:"Marca una ronda activa como cancelada (registro del runtime).",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64}},required:["runId"],additionalProperties:false}},
+ {name:"finish_run",description:"Cierra una ronda activa con estado final succeeded o failed (registro del runtime).",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},status:{type:"string",enum:["succeeded","failed"]},note:{type:"string",minLength:1,maxLength:12000}},required:["runId","status"],additionalProperties:false}},
+ {name:"recover_state",description:"Recuperación de arranque: marca ejecuciones interrumpidas y recupera resúmenes de métricas.",inputSchema:{type:"object",properties:{},additionalProperties:false}}
 ];
 
 function text(v:unknown,max:number):string{
@@ -36,13 +53,20 @@ function text(v:unknown,max:number):string{
  return v;
 }
 function threadIdOf(v:unknown):string{return text(v,64);}
-async function canonicalProjectPath(v:unknown):Promise<string>{
- const raw=text(v,4096);
- const absolute=resolve(raw);
+async function sessionProjectRoot():Promise<string>{
+ const absolute=resolve(process.cwd());
  const canonical=await realpath(absolute).catch(()=>null);
- if(!canonical||canonical!==absolute)throw Error("La ruta del proyecto debe ser canónica y existir; no se aceptan symlinks ni rutas resueltas distintas.");
+ if(!canonical)throw Error("El directorio de la sesión no es legible (fail-closed).");
  const info=await stat(canonical);
- if(!info.isDirectory())throw Error("La ruta del proyecto debe ser un directorio real.");
+ if(!info.isDirectory())throw Error("El directorio de la sesión no es un directorio real.");
+ return canonical;
+}
+async function authorizedProjectPath(v:unknown):Promise<string>{
+ const canonical=await sessionProjectRoot();
+ if(v===undefined||v===null)return canonical;
+ const raw=text(v,4096);
+ const candidate=await realpath(resolve(raw)).catch(()=>null);
+ if(!candidate||candidate!==canonical)throw Error("La sesión solo puede registrar el proyecto donde corre el runtime ("+canonical+"); un argumento del modelo no es autoridad de proyecto.");
  return canonical;
 }
 function requireActiveThread(threadId:string){
@@ -51,9 +75,18 @@ function requireActiveThread(threadId:string){
  if(snapshot.thread.status!=="active")throw Error("La tarea no está activa: "+threadId);
  return snapshot;
 }
+function requireRunnableRun(runId:string){
+ const snapshot=getExecutionSnapshot(runId);
+ if(!snapshot)throw Error("Ronda no encontrada: "+runId);
+ if(!["queued","running","waiting"].includes(snapshot.run.status))throw Error("La ronda ya está cerrada ("+snapshot.run.status+"): "+runId);
+ return snapshot;
+}
 function boundedMessage(m:{id:string;kind:string;content:string;createdAt:string;role:string}){
  const full=m.content.length>MESSAGE_CHARS_RETURNED;
  return {id:m.id,role:m.role,kind:m.kind,createdAt:m.createdAt,truncated:full,content:full?m.content.slice(0,MESSAGE_CHARS_RETURNED)+"…":m.content};
+}
+function provenanceOf(kind:string):string{
+ return kind==="specialist-report"||kind==="evidence"?"declared":"runtime";
 }
 
 async function call(name:unknown,a:unknown){
@@ -61,22 +94,22 @@ async function call(name:unknown,a:unknown){
  const args=a as Record<string,unknown>;
  if(name==="ledger_status"){
   if(Object.keys(args).length)throw Error("Unexpected arguments");
-  return {mode:"experimental-persistence",stateDir:explicitStateDir,authorizesExecution:false,available:["work-threads","specialist-reports","evidence","redaction","recovery-query"],pending:["authorizations","run-ledger","budgets","cancel","continue","opencode-delegation","certification"]};
+  return {mode:"experimental-persistence",stateDir:explicitReal,authorizesExecution:false,available:["work-threads","specialist-reports","evidence","redaction","run-ledger","recovery","provenance-separation"],pending:["authorizations","budgets","opencode-delegation","certification"]};
  }
  if(name==="create_task"){
   const objective=redactSecrets(text(args.objective,MAX_OBJECTIVE));
-  const projectPath="projectPath"in args?await canonicalProjectPath(args.projectPath):process.cwd();
+  const projectPath=await authorizedProjectPath("projectPath"in args?args.projectPath:undefined);
   const id=randomUUID();
   createWorkThread({id,projectPath,objective});
   const snapshot=getWorkThreadSnapshot(id);
   if(!snapshot)throw Error("La tarea no se pudo persistir.");
-  return {threadId:id,thread:snapshot.thread,message:"Tarea persistida en la base aislada. Esto no autoriza ejecución alguna."};
+  return {threadId:id,thread:snapshot.thread,provenance:"runtime",message:"Tarea persistida en la base aislada. Esto no autoriza ejecución alguna."};
  }
  if(name==="get_task"){
   const snapshot=getWorkThreadSnapshot(threadIdOf(args.threadId));
   if(!snapshot)throw Error("Tarea no encontrada.");
-  const messages=snapshot.messages.slice(-MESSAGES_RETURNED).map(boundedMessage);
-  return {thread:snapshot.thread,messageCount:snapshot.messages.length,messages};
+  const messages=snapshot.messages.slice(-MESSAGES_RETURNED).map(m=>({...boundedMessage(m),provenance:provenanceOf(m.kind)}));
+  return {thread:snapshot.thread,messageCount:snapshot.messages.length,messages,rounds:snapshot.rounds.map(r=>({runId:r.run.id,status:r.run.status,roundNumber:r.run.roundNumber,provenance:"runtime"}))};
  }
  if(name==="list_threads"){
   if(Object.keys(args).length)throw Error("Unexpected arguments");
@@ -88,20 +121,77 @@ async function call(name:unknown,a:unknown){
   if(!SPECIALISTS.has(agentId))throw Error("Especialista no reconocido; la lista de agentes reales es cerrada.");
   requireActiveThread(threadId);
   const engine="engine"in args?text(args.engine,16):null;
-  if(engine!==null&&!ENGINES.has(engine))throw Error("Motor no reconocido.");
+  if(engine!==null&&!["opencode","claude"].includes(engine))throw Error("Motor no reconocido.");
   const modelId="modelId"in args?redactSecrets(text(args.modelId,128)):null;
   const content=redactSecrets(text(args.content,MAX_CONTENT));
-  const header="[especialista "+agentId+(engine?" · "+engine+(modelId?"/"+modelId:""):"")+"]";
+  const header="[especialista "+agentId+(engine?" · "+engine+(modelId?"/"+modelId:""):"")+"] "+DECLARED_NOTE;
   const record=addWorkMessage(threadId,null,1,"assistant",header+"\n"+content,"specialist-report");
-  return {messageId:record.id,createdAt:record.createdAt,note:"Informe persistido con redacción. No constituye autorización ni verificación ejecutada."};
+  return {messageId:record.id,createdAt:record.createdAt,provenance:"declared",note:"Informe declarado persistido con redacción. No es un hecho certificado ni una autorización."};
  }
  if(name==="record_evidence"){
   const threadId=threadIdOf(args.threadId);
   requireActiveThread(threadId);
   const source=redactSecrets(text(args.source,MAX_SOURCE));
   const content=redactSecrets(text(args.content,MAX_CONTENT));
-  const record=addWorkMessage(threadId,null,1,"system","[fuente "+source+"]\n"+content,"evidence");
-  return {messageId:record.id,createdAt:record.createdAt,note:"Evidencia persistida con redacción. No constituye verificación ejecutada."};
+  const record=addWorkMessage(threadId,null,1,"system","[fuente "+source+"] "+DECLARED_NOTE+"\n"+content,"evidence");
+  return {messageId:record.id,createdAt:record.createdAt,provenance:"declared",note:"Evidencia declarada persistida con redacción. No es un recibo auténtico del runtime."};
+ }
+ if(name==="start_run"){
+  const threadId=threadIdOf(args.threadId);
+  const snapshot=requireActiveThread(threadId);
+  if(!Array.isArray(args.roster)||!args.roster.length||args.roster.length>7)throw Error("Roster inválido.");
+  const roster=args.roster.map(x=>text(x,64));
+  if(new Set(roster).size!==roster.length||roster.some(x=>!SPECIALISTS.has(x)))throw Error("El roster debe contener especialistas reales sin duplicados.");
+  const projectPath=await sessionProjectRoot();
+  const instructions="instructions"in args?redactSecrets(text(args.instructions,MAX_INSTRUCTIONS)):redactSecrets(snapshot.thread.objective);
+  const runId=randomUUID();
+  const roundNumber=snapshot.rounds.length+1;
+  createExecutionRecords(
+   {id:runId,threadId,roundNumber,configurationSnapshot:null,continuityContext:"",projectPath,instructions,status:"running",startedAt:new Date().toISOString()},
+   roster.map(agentId=>({id:randomUUID(),agentId,engine:"claude" as const,modelId:"claude-session",permissionProfile:"read-only" as const,status:"queued" as const}))
+  );
+  addExecutionEvent(runId,"ledger","run-started","Ronda de consulta registrada por el runtime; roster: "+roster.join(", "));
+  return {runId,roundNumber,roster,provenance:"runtime",note:"Ronda registrada; no autoriza ejecución. Usa record_run_evidence para adjuntar evidencia declarada."};
+ }
+ if(name==="get_run"){
+  const snapshot=getExecutionSnapshot(threadIdOf(args.runId));
+  if(!snapshot)throw Error("Ronda no encontrada.");
+  const agents=snapshot.agents.map(a=>({id:a.id,agentId:a.agentId,engine:a.engine,modelId:a.modelId,permissionProfile:a.permissionProfile,status:a.status,provenance:"runtime"}));
+  const events=snapshot.events.slice(-EVENTS_RETURNED).map(e=>({id:e.id,agentRunId:e.agentRunId,createdAt:e.createdAt,area:e.area,kind:e.kind,message:e.message.length>EVENT_CHARS_RETURNED?e.message.slice(0,EVENT_CHARS_RETURNED)+"…":e.message,provenance:e.kind==="run-started"||e.kind==="run-finished"||e.kind==="run-cancelled"?"runtime":"declared"}));
+  return {run:snapshot.run,agents,events};
+ }
+ if(name==="record_run_evidence"){
+  const runId=threadIdOf(args.runId);
+  requireRunnableRun(runId);
+  const area=redactSecrets(text(args.area,MAX_AREA));
+  const kind=redactSecrets(text(args.kind,MAX_KIND));
+  const message=redactSecrets(text(args.message,MAX_EVENT));
+  const agentRunId="agentRunId"in args?text(args.agentRunId,64):null;
+  addExecutionEvent(runId,area,kind,DECLARED_NOTE+"\n"+message,agentRunId);
+  return {runId,provenance:"declared",note:"Evidencia declarada adjuntada a la ronda con redacción."};
+ }
+ if(name==="cancel_run"){
+  const runId=threadIdOf(args.runId);
+  requireRunnableRun(runId);
+  updateExecutionRun(runId,"cancelled",true);
+  addExecutionEvent(runId,"ledger","run-cancelled","Ronda cancelada por registro del runtime.");
+  return {runId,status:"cancelled",provenance:"runtime"};
+ }
+ if(name==="finish_run"){
+  const runId=threadIdOf(args.runId);
+  requireRunnableRun(runId);
+  const status=text(args.status,16);
+  if(!RUN_FINISH.has(status))throw Error("Estado final inválido; usa succeeded o failed.");
+  const note="note"in args?redactSecrets(text(args.note,MAX_EVENT)):null;
+  updateExecutionRun(runId,status,true);
+  addExecutionEvent(runId,"ledger","run-finished","Ronda cerrada por el runtime con estado "+status+(note?" — "+note:""));
+  return {runId,status,provenance:"runtime"};
+ }
+ if(name==="recover_state"){
+  if(Object.keys(args).length)throw Error("Unexpected arguments");
+  markUnfinishedExecutionsInterrupted();
+  const recovered=recoverMetricsOnlySummaries();
+  return {interrupted:true,metricsSummariesRecovered:recovered,provenance:"runtime"};
  }
  throw Error("Unknown or disabled tool");
 }

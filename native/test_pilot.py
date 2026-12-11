@@ -51,7 +51,7 @@ class Pilot(unittest.TestCase):
                 tool(4,"create_task",{"objective":"Objetivo de prueba con password=hunter2secretvalue dentro"}),
                 tool(5,"create_task",{"objective":"x","projectPath":"no/existe/dir"}),
                 tool(6,"execute",{})],ROOT,env)
-            self.assertEqual({t["name"] for t in first[1]["result"]["tools"]},{"ledger_status","create_task","get_task","list_threads","record_specialist_report","record_evidence"})
+            self.assertEqual({t["name"] for t in first[1]["result"]["tools"]},{"ledger_status","create_task","get_task","list_threads","record_specialist_report","record_evidence","start_run","get_run","record_run_evidence","cancel_run","finish_run","recover_state"})
             self.assertFalse(body(first[2])["authorizesExecution"])
             thread=body(first[3])
             self.assertIn("[REDACTED]",thread["thread"]["objective"])
@@ -73,34 +73,99 @@ class Pilot(unittest.TestCase):
             task=body(second[4])
             self.assertEqual(task["messageCount"],2)
             self.assertIn("[especialista architect · claude/glm-5.3]",task["messages"][0]["content"])
+            self.assertIn("declarado por el modelo",task["messages"][0]["content"])
+            self.assertEqual(task["messages"][0]["provenance"],"declared")
             self.assertNotIn("sk-abcdefghij1234567890abcd",task["messages"][0]["content"])
             self.assertIn("[REDACTED]",task["messages"][0]["content"])
             self.assertIn("[fuente revisión estática]",task["messages"][1]["content"])
+            self.assertEqual(task["messages"][1]["provenance"],"declared")
             self.assertGreaterEqual(len(body(second[5])["threads"]),1)
+    def test_ledger_authority_and_isolation(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as other:
+            env=dict(os.environ,FACTORY_STATE_DIR=d)
+            # Autoridad: un argumento de proyecto ajeno al cwd del runtime se rechaza
+            r=rpc("ledger.mjs",[tool(1,"create_task",{"objective":"x","projectPath":other})],ROOT,env)
+            self.assertTrue(r[0]["result"]["isError"]); self.assertIn("autoridad",r[0]["result"]["content"][0]["text"])
+            # Aislamiento canónico: FACTORY_STATE_DIR vía symlink se rechaza (fail-closed)
+            link=os.path.join(tempfile.mkdtemp(),"state-link"); os.symlink(d,link)
+            with self.assertRaises(subprocess.CalledProcessError):
+                rpc("ledger.mjs",[msg(1,"initialize")],ROOT,dict(os.environ,FACTORY_STATE_DIR=link))
+            os.unlink(link)
+    def test_run_ledger(self):
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,FACTORY_STATE_DIR=d)
+            first=rpc("ledger.mjs",[msg(1,"initialize"),tool(2,"ledger_status",{}),tool(3,"create_task",{"objective":"Ronda de prueba"})],ROOT,env)
+            status=body(first[1])
+            self.assertIn("run-ledger",status["available"]); self.assertIn("provenance-separation",status["available"])
+            self.assertEqual(body(first[2])["provenance"],"runtime")
+            tid=body(first[2])["threadId"]
+            r=rpc("ledger.mjs",[
+                tool(1,"start_run",{"threadId":"missing","roster":["architect"]}),
+                tool(2,"start_run",{"threadId":tid,"roster":["falso-agente"]}),
+                tool(3,"start_run",{"threadId":tid,"roster":["architect","architect"]}),
+                tool(4,"start_run",{"threadId":tid,"roster":[]}),
+                tool(5,"start_run",{"threadId":tid,"roster":["architect","tester"]})],ROOT,env)
+            for i in range(4): self.assertTrue(r[i]["result"]["isError"])
+            run=body(r[4]); rid=run["runId"]
+            self.assertEqual(run["provenance"],"runtime"); self.assertEqual(run["roster"],["architect","tester"])
+            second=rpc("ledger.mjs",[
+                tool(1,"record_run_evidence",{"runId":rid,"area":"revisión","kind":"hallazgo","message":"token=sk-abcdefghij1234567890abcd y texto"}),
+                tool(2,"get_run",{"runId":rid}),
+                tool(3,"cancel_run",{"runId":rid}),
+                tool(4,"record_run_evidence",{"runId":rid,"area":"revisión","kind":"hallazgo","message":"ya cerrada"}),
+                tool(5,"finish_run",{"runId":rid,"status":"succeeded"}),
+                tool(6,"get_task",{"threadId":tid}),
+                tool(7,"recover_state",{}),
+                tool(8,"get_run",{"runId":"no-existe"})],ROOT,env)
+            ev=body(second[0]); self.assertEqual(ev["provenance"],"declared")
+            snapshot=body(second[1])
+            self.assertEqual({a["agentId"] for a in snapshot["agents"]},{"architect","tester"})
+            self.assertEqual(snapshot["run"]["status"],"running")
+            self.assertTrue(all(a["provenance"]=="runtime" for a in snapshot["agents"]))
+            kinds={e["kind"] for e in snapshot["events"]}
+            self.assertIn("run-started",kinds); self.assertIn("hallazgo",kinds)
+            declared=[e for e in snapshot["events"] if e["provenance"]=="declared"]
+            self.assertIn("[REDACTED]",declared[0]["message"])
+            self.assertNotIn("sk-abcdefghij1234567890abcd",declared[0]["message"])
+            cancelled=body(second[2]); self.assertEqual(cancelled["status"],"cancelled")
+            self.assertTrue(second[3]["result"]["isError"])  # ronda cerrada: no se acepta evidencia
+            self.assertTrue(second[4]["result"]["isError"])  # cerrada: no se puede finalizar de nuevo
+            task=body(second[5])
+            self.assertEqual(task["rounds"][0]["status"],"cancelled"); self.assertEqual(task["rounds"][0]["provenance"],"runtime")
+            recovered=body(second[6]); self.assertEqual(recovered["provenance"],"runtime")
+            self.assertTrue(second[7]["result"]["isError"])
     def hook(self,payload):
         p=subprocess.run(["node",str(PLUGIN/"runtime"/"auditor-hook.mjs")],input=payload,text=True,capture_output=True,cwd=ROOT,timeout=10)
         return p.returncode,p.stderr
     def test_auditor_hook(self):
-        def t(name,inp): return self.hook(json.dumps({"tool_name":name,"tool_input":inp}))
+        def t(name,inp,cwd=None): return self.hook(json.dumps({"tool_name":name,"tool_input":inp,"cwd":cwd or str(ROOT)}))
         # Denegaciones efectivas (exit 2 + motivo del Auditor)
         for rc,err in [t("Write",{"file_path":".env","content":"x"}),
                        t("Edit",{"file_path":"~/.ssh/config"}),
                        t("Write",{"file_path":"keys/prod.pem"}),
                        t("NotebookEdit",{"notebook_path":".aws/notebook"}),
+                       t("Write",{"file_path":"/tmp/otro-proyecto/fuera.ts"}),  # fuera del proyecto (hallazgo 1)
                        t("Write",{}),
+                       self.hook(json.dumps({"tool_name":"Write","tool_input":{"file_path":"src/main.ts"}})),  # sin cwd => fail-closed
                        t("Bash",{"command":"cat .env"}),
                        t("Bash",{"command":"rm -rf ~/.ssh/known_hosts"}),
                        t("Bash",{"command":"claude --dangerously-skip-permissions"}),
+                       t("Bash",{"command":"sudo apt-get install x"}),  # política madura: control de procesos
+                       t("Bash",{"command":"git config --global user.name x"}),  # política madura: config global
                        t("Bash",{"command":"cat config","dangerouslyDisableSandbox":True}),
                        t("Bash",{}),
+                       t("SomeUnknownTool",{"x":1}),  # catálogo cerrado (hallazgo 2)
                        t("",{}),
                        self.hook("no es json")]:
             self.assertEqual(rc,2,err); self.assertIn("[Auditor Software Factory]",err)
-        # Permitidos (exit 0)
+        # Permitidos o en cola humana nativa (exit 0)
         for rc,_ in [t("Write",{"file_path":"src/main.ts","content":"x"}),
                      t("Edit",{"file_path":"README.md"}),
                      t("Bash",{"command":"ls -la"}),
                      t("Bash",{"command":"npm test"}),
-                     t("Read",{})]:
+                     t("Read",{}),
+                     t("Task",{"description":"delegación"}),
+                     t("mcp__plugin_factory_filesystem__read_file",{"path":"README.md"}),
+                     t("mcp__otro_servidor__alguna_tool",{})]:  # MCP ajeno: cola humana, no silencioso
             self.assertEqual(rc,0)
 if __name__=="__main__": unittest.main()
