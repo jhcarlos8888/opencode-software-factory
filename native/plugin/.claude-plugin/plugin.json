@@ -1,0 +1,8 @@
+{
+  "name": "factory",
+  "version": "0.1.0",
+  "description": "Software Factory native Claude Code integration — experimental read-only pilot",
+  "author": {
+    "name": "Software Factory"
+  }
+}

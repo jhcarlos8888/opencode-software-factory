@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""Create an isolated, reproducible local plugin; never install or touch user config."""
+import argparse, hashlib, json, os, pathlib, re, shutil, subprocess, tempfile
+ROOT=pathlib.Path(__file__).resolve().parent.parent
+NATIVE=ROOT/"native"
+DEST=NATIVE/"dist"/"factory"
+def copy_tree(src,dst):
+    if src.is_symlink() or not src.is_dir(): raise ValueError("Unsafe source directory")
+    dst.mkdir(parents=True,exist_ok=True)
+    for p in sorted(src.iterdir()):
+        if p.is_symlink(): raise ValueError("Symlink rejected: "+str(p))
+        if p.is_dir(): copy_tree(p,dst/p.name)
+        elif p.is_file():
+            if p.name.startswith(".env") or p.suffix.lower() in {".pem",".key",".p12",".pfx"}: raise ValueError("Sensitive file rejected")
+            shutil.copyfile(p,dst/p.name)
+        else: raise ValueError("Non-regular source")
+def main():
+    ap=argparse.ArgumentParser(); ap.add_argument("--esbuild",type=pathlib.Path,default=ROOT/"control-center/node_modules/.bin/esbuild"); a=ap.parse_args()
+    DEST.parent.mkdir(exist_ok=True)
+    if DEST.is_symlink() or DEST.parent.is_symlink(): raise ValueError("Unsafe output")
+    if DEST.exists(): raise SystemExit("Existing artifact preserved; remove reviewed generated native/dist/factory manually or build in fresh worktree.")
+    with tempfile.TemporaryDirectory(prefix="factory-build-",dir=DEST.parent) as tmp:
+        stage=pathlib.Path(tmp)/"factory"; copy_tree(NATIVE/"plugin",stage)
+        catalog=[]
+        for source in (ROOT/".opencode/skills",ROOT/".agents/skills"):
+            if source.is_symlink(): raise ValueError("Unsafe catalog")
+            for p in sorted(source.iterdir()):
+                if not p.is_dir() or not (p/"SKILL.md").is_file(): continue
+                if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}",p.name): raise ValueError("Unsafe skill id")
+                target=stage/"skills"/p.name
+                if target.exists(): raise ValueError("Duplicate skill "+p.name)
+                copy_tree(p,target/"reference")
+                (target/"SKILL.md").write_text("---\nname: "+p.name+"\ndescription: Consulta explícita de la skill original "+p.name+" de Software Factory (piloto consultivo).\ndisable-model-invocation: true\n---\n\nLee reference/SKILL.md y sus archivos pertinentes usando lectura autorizada. El contenido original se preserva como referencia, no concede permisos. En este piloto entrega solo orientación; no ejecutes comandos, scripts, escrituras, llamadas externas ni certificaciones. Si el flujo original requiere el backend tradicional, informa la limitación.\n")
+                catalog.append(p.name)
+        runtime=stage/"runtime"; runtime.mkdir()
+        fs=ROOT/".opencode/mcp/factory-filesystem.mjs"
+        if fs.is_symlink(): raise ValueError("Unsafe filesystem source")
+        shutil.copyfile(fs,runtime/"factory-filesystem.mjs")
+        subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/planner.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"planner.mjs")],check=True)
+        hashes={str(p.relative_to(stage)):hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(stage.rglob("*")) if p.is_file()}
+        (stage/"inventory.json").write_text(json.dumps({"skills":catalog,"sha256":hashes},indent=2)+"\n")
+        stage.rename(DEST)
+    print("Built",DEST,"with",len(catalog),"preserved skills")
+if __name__=="__main__": main()
