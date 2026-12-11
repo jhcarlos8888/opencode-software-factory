@@ -2,6 +2,9 @@ import {createInterface} from "node:readline";
 import {homedir} from "node:os";
 import {join,resolve} from "node:path";
 import {accessSync,constants,mkdirSync,realpathSync} from "node:fs";
+import {spawn,type ChildProcess} from "node:child_process";
+import {createServer as netServer} from "node:net";
+import {request as httpRequest} from "node:http";
 
 // Fase 5 — OpenCode como motor auxiliar (slice 1: preparación validada).
 // Contrato: la delegación se PREPARA con validación determinista completa
@@ -20,10 +23,12 @@ if(explicitReal!==explicitStateDir)throw Error("FACTORY_STATE_DIR contiene enlac
 const activeReal=(()=>{try{return realpathSync(ACTIVE_STATE_ROOT);}catch{return ACTIVE_STATE_ROOT;}})();
 const SEP=resolve("/");
 if(explicitReal===activeReal||explicitReal.startsWith(activeReal+SEP)||activeReal.startsWith(explicitReal+SEP))throw Error("FACTORY_STATE_DIR se solapa con el estado activo de la fábrica; delegate se niega (fail-closed).");
-const {getExecutionSnapshot,listAssignments,addExecutionEvent}=await import("../../control-center/src/api/database.js");
+const {getExecutionSnapshot,listAssignments,addExecutionEvent,updateExecutionAgent}=await import("../../control-center/src/api/database.js");
 const {redactSecrets}=await import("../../control-center/src/api/redaction.js");
 const {buildOpenCodePermissionRules}=await import("../../control-center/src/api/opencode-permissions.js");
 const {prepareFactoryOpenCodeEnvironment,factoryOpenCodeDatabasePath}=await import("../../control-center/src/api/opencode-environment.js");
+const {extractCanonicalOpenCodeAssistantText}=await import("../../control-center/src/api/orchestration.js");
+const {validateOpenCodeTurnResult}=await import("../../control-center/src/api/opencode-turn-result.js");
 
 const SPECIALISTS=new Set(["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]);
 const MAX_INSTRUCTIONS=20000;
@@ -44,6 +49,22 @@ function requireActiveRun(runId:string){
  if(!["queued","running","waiting"].includes(snapshot.run.status))throw Error("La ronda no está activa ("+snapshot.run.status+"): "+runId);
  return snapshot;
 }
+function freePort():Promise<number>{return new Promise((resolve,reject)=>{const s=netServer();s.on("error",reject);s.listen(0,"127.0.0.1",()=>{const p=(s.address()as{port:number}).port;s.close(()=>resolve(p));});});}
+function waitForIdle(port:number,auth:string,sessionId:string,timeoutMs:number):Promise<void>{
+ return new Promise((resolve,reject)=>{
+  let timer:NodeJS.Timeout|undefined=setTimeout(()=>{timer=undefined;request.destroy();reject(Error("Tiempo de espera agotado de la delegación controlada."));},timeoutMs);
+  const settle=(fn:()=>void)=>{if(timer)clearTimeout(timer);fn();};
+  const request=httpRequest(new URL("http://127.0.0.1:"+port+"/api/experimental/session/"+encodeURIComponent(sessionId)+"/wait"),{method:"POST",headers:{Authorization:auth,Accept:"application/json"}},res=>{
+   const chunks:Buffer[]=[];
+   res.on("data",c=>chunks.push(Buffer.isBuffer(c)?c:Buffer.from(c)));
+   res.on("error",e=>settle(()=>reject(e)));
+   res.on("aborted",()=>settle(()=>reject(Error("OpenCode cerró inesperadamente la espera de finalización de sesión."))));
+   res.on("end",()=>{const st=res.statusCode??0;settle(()=>{st<200||st>=300?reject(Error("OpenCode API HTTP "+st+" en wait")):resolve();});});
+  });
+  request.on("error",e=>settle(()=>reject(e)));
+  request.end();
+ });
+}
 function authoritativeModel(agentId:string,provided:unknown):string{
  const assignments=listAssignments().filter(a=>a.engine==="opencode"&&a.agentId===agentId&&a.enabled);
  if(!assignments.length)throw Error("No hay asignación OpenCode habilitada para el especialista "+agentId+"; no se delega sin modelo autoritativo.");
@@ -55,7 +76,7 @@ function authoritativeModel(agentId:string,provided:unknown):string{
 const defs=[
  {name:"delegate_status",description:"Estado del adaptador OpenCode auxiliar (preparación validada; ejecución bloqueada).",inputSchema:{type:"object",properties:{},additionalProperties:false}},
  {name:"prepare_delegation",description:"Valida y registra una delegación OpenCode read-only para una ronda activa; devuelve el contrato exacto sin ejecutar nada.",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},agentId:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},instructions:{type:"string",minLength:1,maxLength:20000},modelId:{type:"string",minLength:1,maxLength:128}},required:["runId","agentId","instructions"],additionalProperties:false}},
- {name:"run_delegation",description:"Ejecución real: bloqueada en este slice y sujeta a presupuesto autorizado.",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},agentId:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]}},required:["runId","agentId"],additionalProperties:false}}
+ {name:"run_delegation",description:"Ejecuta una delegación OpenCode read-only contra un proceso controlado (FACTORY_NATIVE_OPENCODE_ENABLED + FACTORY_NATIVE_OPENCODE_MOCK); sin ambos, queda bloqueada por presupuesto.",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},agentId:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},instructions:{type:"string",minLength:1,maxLength:20000}},required:["runId","agentId","instructions"],additionalProperties:false}}
 ];
 
 async function call(name:unknown,a:unknown){
@@ -84,9 +105,73 @@ async function call(name:unknown,a:unknown){
   const runId=text(args.runId,64);
   const agentId=text(args.agentId,64);
   if(!SPECIALISTS.has(agentId))throw Error("Especialista no reconocido; la lista es cerrada.");
-  requireActiveRun(runId);
-  addExecutionEvent(runId,"delegate","delegation-blocked",EXECUTION_BLOCK);
-  return {runId,agentId,blocked:true,reason:EXECUTION_BLOCK,authorizesExecution:false};
+  const snapshot=requireActiveRun(runId);
+  const rosterAgent=snapshot.agents.find(a=>a.agentId===agentId);
+  if(!rosterAgent)throw Error("El especialista no pertenece al roster autorizado de esta ronda.");
+  const modelId=authoritativeModel(agentId,undefined);
+  const enabled=process.env.FACTORY_NATIVE_OPENCODE_ENABLED==="1";
+  const controlledBinary=process.env.FACTORY_NATIVE_OPENCODE_MOCK;
+  if(!enabled||!controlledBinary){
+   const reason=!enabled
+    ?"Bloqueada: FACTORY_NATIVE_OPENCODE_ENABLED no está activo; la ejecución de motores requiere autorización expresa de presupuesto."
+    :"Bloqueada: sin FACTORY_NATIVE_OPENCODE_MOCK, la ejecución real contra proveedores requiere autorización expresa de presupuesto y paridad de seguridad certificada.";
+   addExecutionEvent(runId,"delegate","delegation-blocked",reason);
+   return {runId,agentId,blocked:true,reason,authorizesExecution:false};
+  }
+  if(!("instructions" in args))throw Error("instructions es obligatorio para ejecutar una delegación.");
+  const instructions=redactSecrets(text(args.instructions,MAX_INSTRUCTIONS));
+  const timeoutMs=Number(process.env.FACTORY_NATIVE_OPENCODE_TIMEOUT_MS??0)>1000?Number(process.env.FACTORY_NATIVE_OPENCODE_TIMEOUT_MS):90000;
+  const startedAt=new Date().toISOString();
+  let child:ChildProcess|null=null;
+  let port=0,sessionId="",finalText="",authHeader="";
+  try{
+   port=await freePort();
+   child=spawn(controlledBinary,["serve","--hostname","127.0.0.1","--port",String(port),"--print-logs"],{cwd:process.cwd(),stdio:["ignore","pipe","pipe"]});
+   const password=await new Promise<string>((resolvePassword,rejectPassword)=>{
+    const child_=child!;let buffer="";
+    const timer=setTimeout(()=>rejectPassword(Error("Tiempo de espera agotado para la contraseña del servidor OpenCode controlado.")),10000);
+    const consume=(chunk:Buffer)=>{buffer=(buffer+chunk.toString("utf8")).slice(-4000);const m=buffer.match(/server password\s+([^\s]+)/i);if(m){clearTimeout(timer);resolvePassword(m[1]!);}};
+    child_.stdout?.on("data",consume);child_.stderr?.on("data",consume);
+    child_.on("exit",()=>{clearTimeout(timer);rejectPassword(Error("El proceso OpenCode controlado terminó antes de publicar su contraseña."));});
+   });
+   const auth="Basic "+Buffer.from("opencode:"+password).toString("base64");
+   authHeader=auth;
+   const req=async(method:string,path:string,body?:unknown,ms:number=timeoutMs)=>{
+    const response=await fetch("http://127.0.0.1:"+port+path,{method,headers:{Authorization:auth,"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(ms)});
+    if(!response.ok)throw Error("OpenCode API HTTP "+response.status+" en "+path);
+    return response.json().catch(()=>null);
+   };
+   let infoOk=false,lastInfoError:unknown=null;
+   for(let attempt=0;attempt<6&&!infoOk;attempt+=1){
+    try{await req("GET","/api/info",undefined,3000);infoOk=true;}
+    catch(error){lastInfoError=error;await new Promise(r=>setTimeout(r,500));}
+   }
+   if(!infoOk)throw Error("El servidor OpenCode controlado no respondió /api/info: "+String(lastInfoError??"sin detalle"));
+   const slash=modelId.indexOf("/");
+   if(slash<=0||slash===modelId.length-1)throw Error("El identificador "+modelId+" no tiene formato proveedor/modelo.");
+   const session=await req("POST","/api/session",{title:"Factory native · "+agentId,agent:agentId,model:{providerID:modelId.slice(0,slash),id:modelId.slice(slash+1)},location:{directory:process.cwd()},permissions:buildOpenCodePermissionRules("read-only",true,true)});
+   const sessionData=session&&typeof session==="object"&&(session as {data?:unknown}).data&&typeof (session as {data?:unknown}).data==="object"?(session as {data:Record<string,unknown>}).data:(session??{}) as Record<string,unknown>;
+   sessionId=String(sessionData.id??"");
+   if(!sessionId)throw Error("OpenCode creó una sesión sin identificador; no se persiste una ejecución sin identidad.");
+   await req("POST","/api/session/"+encodeURIComponent(sessionId)+"/prompt",{text:instructions+"\n\nEntrega obligatoria: comienza tu respuesta con tu HANDOFF-ID o declara su ausencia."});
+   await waitForIdle(port,auth,sessionId,timeoutMs);
+   const messages=await req("GET","/api/session/"+encodeURIComponent(sessionId)+"/message");
+   finalText=extractCanonicalOpenCodeAssistantText(messages)??"";
+   validateOpenCodeTurnResult(finalText,messages,{rejectedPermission:false});
+   const after=await req("GET","/api/session/"+encodeURIComponent(sessionId),undefined,5000).catch(()=>null);
+   const usage=after&&typeof after==="object"&&(after as {data?:{usage?:unknown}}).data?(after as {data:{usage?:unknown}}).data.usage??null:null;
+   updateExecutionAgent(rosterAgent.id,{sessionId,status:"succeeded",startedAt,finishedAt:new Date().toISOString()});
+   addExecutionEvent(runId,"delegate","delegation-executed","Ejecución controlada completada (provenance runtime): engine=opencode agent="+agentId+" model="+modelId+" session="+sessionId+(usage?" usage="+JSON.stringify(usage):""));
+   addExecutionEvent(runId,"delegate","handoff-observed",redactSecrets(finalText.slice(0,12000)));
+   return {runId,agentId,engine:"opencode",modelId,sessionId,usage,provenance:"observed",resultText:finalText.slice(0,4000),note:"Salida observada por el runtime vía HTTP del proceso controlado; identidad auténtica de sesión persistida; no es certificación humana."};
+  }catch(error){
+   try{if(sessionId&&port&&authHeader)await fetch("http://127.0.0.1:"+port+"/api/session/"+encodeURIComponent(sessionId)+"/interrupt",{method:"POST",headers:{Authorization:authHeader},signal:AbortSignal.timeout(3000)});}catch{}
+   updateExecutionAgent(rosterAgent.id,{status:"failed",error:redactSecrets(String(error).slice(0,500)),finishedAt:new Date().toISOString()});
+   addExecutionEvent(runId,"delegate","delegation-failed","Fallo de ejecución controlada (provenance runtime): "+redactSecrets(String(error).slice(0,1000)));
+   throw error;
+  }finally{
+   child?.kill("SIGTERM");
+  }
  }
  throw Error("Unknown or disabled tool");
 }

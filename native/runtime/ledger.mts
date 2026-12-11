@@ -156,8 +156,9 @@ async function call(name:unknown,a:unknown){
  if(name==="get_run"){
   const snapshot=getExecutionSnapshot(threadIdOf(args.runId));
   if(!snapshot)throw Error("Ronda no encontrada.");
-  const agents=snapshot.agents.map(a=>({id:a.id,agentId:a.agentId,engine:a.engine,modelId:a.modelId,permissionProfile:a.permissionProfile,status:a.status,provenance:"runtime"}));
-  const events=snapshot.events.slice(-EVENTS_RETURNED).map(e=>({id:e.id,agentRunId:e.agentRunId,createdAt:e.createdAt,area:e.area,kind:e.kind,message:e.message.length>EVENT_CHARS_RETURNED?e.message.slice(0,EVENT_CHARS_RETURNED)+"…":e.message,provenance:e.kind==="run-started"||e.kind==="run-finished"||e.kind==="run-cancelled"?"runtime":"declared"}));
+  const agents=snapshot.agents.map(a=>({id:a.id,agentId:a.agentId,engine:a.engine,modelId:a.modelId,permissionProfile:a.permissionProfile,status:a.status,sessionId:a.sessionId,provenance:"runtime"}));
+  const RUNTIME_KINDS=new Set(["run-started","run-finished","run-cancelled","delegation-prepared","delegation-executed","delegation-blocked","delegation-failed"]);
+  const events=snapshot.events.slice(-EVENTS_RETURNED).map(e=>({id:e.id,agentRunId:e.agentRunId,createdAt:e.createdAt,area:e.area,kind:e.kind,message:e.message.length>EVENT_CHARS_RETURNED?e.message.slice(0,EVENT_CHARS_RETURNED)+"…":e.message,provenance:e.kind==="handoff-observed"?"observed":RUNTIME_KINDS.has(e.kind)?"runtime":"declared"}));
   return {run:snapshot.run,agents,events};
  }
  if(name==="record_run_evidence"){

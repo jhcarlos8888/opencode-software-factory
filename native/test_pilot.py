@@ -182,6 +182,45 @@ class Pilot(unittest.TestCase):
     def test_delegate_fail_closed(self):
         with self.assertRaises(subprocess.CalledProcessError):
             rpc("delegate.mjs",[msg(1,"initialize")],ROOT)  # sin FACTORY_STATE_DIR: se niega
+    def test_delegate_execution_mock(self):
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_OPENCODE_ENABLED="1",FACTORY_NATIVE_OPENCODE_MOCK=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="30000")
+            first=rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Delegación ejecutable"})],ROOT,env)
+            tid=body(first[0])["threadId"]
+            runs=rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect"]})],ROOT,env)
+            rid=body(runs[0])["runId"]
+            db=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
+            db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES ('architect','opencode','opencode-go/deepseek-v4.1-flash','read-only','manual',1,datetime('now'))")
+            db.commit(); db.close()
+            # Especialista ajeno al roster autorizado: rechazado
+            bad=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"tester","instructions":"x"})],ROOT,env)
+            self.assertTrue(bad[0]["result"]["isError"]); self.assertIn("roster",bad[0]["result"]["content"][0]["text"])
+            # E2E simulada contra el proceso controlado
+            ok=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":"Analiza el alcance con password=hunter2secretvalue"})],ROOT,env)
+            result=body(ok[0])
+            self.assertEqual(result["engine"],"opencode")
+            self.assertEqual(result["modelId"],"opencode-go/deepseek-v4.1-flash")
+            self.assertEqual(result["sessionId"],"sess_mock_1")
+            self.assertEqual(result["provenance"],"observed")
+            self.assertIn("HANDOFF-ID",result["resultText"])
+            # Sin flag: bloqueada con motivo explícito y persistida
+            env_off=dict(os.environ,FACTORY_STATE_DIR=d)
+            blocked=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":"x"})],ROOT,env_off)
+            self.assertTrue(body(blocked[0])["blocked"]); self.assertIn("presupuesto",body(blocked[0])["reason"])
+            # Identidad y eventos persistidos con procedencia y redacción
+            run=rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,env)
+            snap=body(run[0])
+            arch=[a for a in snap["agents"] if a["agentId"]=="architect"][0]
+            self.assertEqual(arch["status"],"succeeded"); self.assertEqual(arch["sessionId"],"sess_mock_1")
+            kinds={e["kind"] for e in snap["events"]}
+            self.assertIn("delegation-executed",kinds); self.assertIn("handoff-observed",kinds); self.assertIn("delegation-blocked",kinds)
+            handoff=[e for e in snap["events"] if e["kind"]=="handoff-observed"][0]
+            self.assertEqual(handoff["provenance"],"observed")
+            self.assertIn("[REDACTED]",handoff["message"]); self.assertNotIn("mock-secret-value",handoff["message"])
+            executed=[e for e in snap["events"] if e["kind"]=="delegation-executed"][0]
+            self.assertEqual(executed["provenance"],"runtime")
+            self.assertIn("session=sess_mock_1",executed["message"])
     def hook(self,payload):
         p=subprocess.run(["node",str(PLUGIN/"runtime"/"auditor-hook.mjs")],input=payload,text=True,capture_output=True,cwd=ROOT,timeout=10)
         return p.returncode,p.stderr,p.stdout
