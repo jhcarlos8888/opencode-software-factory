@@ -646,6 +646,19 @@ export interface ExecutionConfigurationSnapshot {
   /** Remediación explícita vinculada al run de auditoría de origen. */
   securityRemediation?: { auditRunId: string; fingerprints: string[] };
   focusedRevalidation?: { planSha256:string; auditRunId:string; fingerprint:string };
+  /**
+   * Fase 7 (adaptive harness): perfil experimental resuelto para esta ronda.
+   * Ausente en ejecuciones tradicionales y en todos los registros históricos
+   * (campo aditivo; no modifica contratos existentes).
+   */
+  adaptiveHarness?: {
+    enabled: boolean;
+    promptDedup: boolean;
+    selectiveHandoffs: boolean;
+    adaptiveRoster: boolean;
+  };
+  /** Nivel 1-4 del roster adaptativo, solo cuando adaptiveRoster se aplicó. */
+  adaptiveTier?: number;
 }
 export interface WorkThreadRecord {
   id: string;

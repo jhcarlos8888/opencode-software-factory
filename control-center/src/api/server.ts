@@ -776,7 +776,11 @@ app.get<{ Params: { runId: string } }>("/api/executions/:runId", async (request,
   return { execution };
 });
 
-app.post<{ Body: { path?: unknown; instructions?: unknown; instructionFile?: unknown; preflightDepth?: unknown; taskDepth?: unknown; auditorScope?: unknown; directMode?: unknown } }>("/api/executions", async (request, reply) => {
+app.post<{ Body: { path?: unknown; instructions?: unknown; instructionFile?: unknown; preflightDepth?: unknown; taskDepth?: unknown; auditorScope?: unknown; directMode?: unknown; adaptiveHarness?: unknown } }>("/api/executions", async (request, reply) => {
+  const adaptiveHarness = request.body?.adaptiveHarness;
+  if (adaptiveHarness !== undefined && typeof adaptiveHarness !== "boolean") {
+    return reply.code(400).send({ error: "adaptiveHarness admite exclusivamente true o false." });
+  }
   let instructionFile;
   try {
     instructionFile = validateInstructionFile(request.body?.instructionFile);
@@ -867,7 +871,7 @@ app.post<{ Body: { path?: unknown; instructions?: unknown; instructionFile?: unk
     const savedFile = instructionFile ? saveWorkInstructionFile(threadId, 1, instructionFile) : null;
     addWorkMessage(threadId, null, 1, "user", effectiveInstructions, "initial-instruction");
     const result = await startExecution(projectPath, effectiveInstructions, factoryRoot, taskDepth as "quick" | "focused" | "deep" | undefined, {
-      threadId, roundNumber: 1, auditorScope, directMode,
+      threadId, roundNumber: 1, auditorScope, directMode, adaptiveHarness,
       instructionFileContext: savedFile ? formatInstructionFilePrompt([savedFile]) : "",
       instructionFilePlanningText: savedFile?.content ?? "",
       instructionFileMetadata: savedFile
@@ -890,8 +894,12 @@ app.post<{ Body: { path?: unknown; instructions?: unknown; instructionFile?: unk
 
 app.post<{
   Params: { threadId: string };
-  Body: { instructions?: unknown; instructionFile?: unknown; reuseInstructionFileId?: unknown; taskDepth?: unknown; auditorScope?: unknown; directMode?: unknown };
+  Body: { instructions?: unknown; instructionFile?: unknown; reuseInstructionFileId?: unknown; taskDepth?: unknown; auditorScope?: unknown; directMode?: unknown; adaptiveHarness?: unknown };
 }>("/api/work-threads/:threadId/continue", async (request, reply) => {
+  const adaptiveHarness = request.body?.adaptiveHarness;
+  if (adaptiveHarness !== undefined && typeof adaptiveHarness !== "boolean") {
+    return reply.code(400).send({ error: "adaptiveHarness admite exclusivamente true o false." });
+  }
   const workflow = getWorkThreadSnapshot(request.params.threadId);
   if (!workflow) return reply.code(404).send({ error: "Proceso de trabajo no encontrado." });
   if (workflow.rounds.some(round => round.run.configurationSnapshot?.focusedRevalidation || round.run.configurationSnapshot?.securityAudit)) {
@@ -972,7 +980,7 @@ app.post<{
       factoryRoot,
       taskDepth as "quick" | "focused" | "deep" | undefined,
       {
-        threadId: request.params.threadId, roundNumber, continuityContext, auditorScope, directMode,
+        threadId: request.params.threadId, roundNumber, continuityContext, auditorScope, directMode, adaptiveHarness,
         instructionFileContext: savedFile ? formatInstructionFilePrompt([savedFile]) : "",
         instructionFilePlanningText: savedFile?.content ?? "",
         instructionFileMetadata: savedFile
