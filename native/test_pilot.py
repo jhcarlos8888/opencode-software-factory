@@ -16,7 +16,10 @@ class Pilot(unittest.TestCase):
         self.assertEqual(len(list((PLUGIN/"agents").glob("*.md"))),7)
         self.assertEqual(sorted(p.name for p in (PLUGIN/"commands").glob("*.md")),["review.md"])
         for skill in ("plan","status","workflow"): self.assertTrue((PLUGIN/"skills"/skill/"SKILL.md").is_file())
-        self.assertFalse((PLUGIN/"hooks").exists())
+        hooks=json.loads((PLUGIN/"hooks"/"hooks.json").read_text())
+        pre=hooks["hooks"]["PreToolUse"][0]
+        self.assertEqual(pre["matcher"],"Bash|Edit|Write|MultiEdit|NotebookEdit")
+        self.assertEqual(pre["hooks"][0]["onFailure"],"block")  # fail-closed ante fallo del runner
     def test_planner(self):
         result=rpc("planner.mjs",[msg(1,"initialize"),msg(2,"tools/list"),tool(3,"plan_task",{"instructions":"Explícame este método"}),tool(4,"plan_task",{"instructions":"Corrige un botón","fullTeam":True}),tool(5,"plan_task",{"instructions":"x","fullTeam":"true"}),tool(6,"execute",{}),tool(7,"pilot_status",{})],ROOT)
         self.assertEqual({t["name"] for t in result[1]["result"]["tools"]},{"plan_task","pilot_status"})
@@ -74,4 +77,30 @@ class Pilot(unittest.TestCase):
             self.assertIn("[REDACTED]",task["messages"][0]["content"])
             self.assertIn("[fuente revisión estática]",task["messages"][1]["content"])
             self.assertGreaterEqual(len(body(second[5])["threads"]),1)
+    def hook(self,payload):
+        p=subprocess.run(["node",str(PLUGIN/"runtime"/"auditor-hook.mjs")],input=payload,text=True,capture_output=True,cwd=ROOT,timeout=10)
+        return p.returncode,p.stderr
+    def test_auditor_hook(self):
+        def t(name,inp): return self.hook(json.dumps({"tool_name":name,"tool_input":inp}))
+        # Denegaciones efectivas (exit 2 + motivo del Auditor)
+        for rc,err in [t("Write",{"file_path":".env","content":"x"}),
+                       t("Edit",{"file_path":"~/.ssh/config"}),
+                       t("Write",{"file_path":"keys/prod.pem"}),
+                       t("NotebookEdit",{"notebook_path":".aws/notebook"}),
+                       t("Write",{}),
+                       t("Bash",{"command":"cat .env"}),
+                       t("Bash",{"command":"rm -rf ~/.ssh/known_hosts"}),
+                       t("Bash",{"command":"claude --dangerously-skip-permissions"}),
+                       t("Bash",{"command":"cat config","dangerouslyDisableSandbox":True}),
+                       t("Bash",{}),
+                       t("",{}),
+                       self.hook("no es json")]:
+            self.assertEqual(rc,2,err); self.assertIn("[Auditor Software Factory]",err)
+        # Permitidos (exit 0)
+        for rc,_ in [t("Write",{"file_path":"src/main.ts","content":"x"}),
+                     t("Edit",{"file_path":"README.md"}),
+                     t("Bash",{"command":"ls -la"}),
+                     t("Bash",{"command":"npm test"}),
+                     t("Read",{})]:
+            self.assertEqual(rc,0)
 if __name__=="__main__": unittest.main()
