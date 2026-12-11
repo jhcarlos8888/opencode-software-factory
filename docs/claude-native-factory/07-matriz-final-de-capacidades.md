@@ -28,13 +28,15 @@ Niveles (excluyentes y honestos — una capacidad se reporta en su nivel MÁXIMO
 | Inventario de grants (solo lectura) | **VL** | `list_grants` desde `historicalPermissionInventory` real; cambios = humanos |
 | Auditor PreToolUse: matcher universal, catálogo cerrado, contención canónica | **VR** | Son­das 5/6/8: `.env` denegado, escritura externa denegada, WebFetch interceptado, ask estructural |
 | Política Git (commit/push/merge/rebase/reset/revert/tag → ask explícito) | **VL** | aserción `git push origin main` → `permissionDecision:"ask"` |
-| Recibos PostToolUse (JSONL inmutable, redactado, estado propio) | **VL** | `test_receipts_post_tool_use` |
+| Recibos PostToolUse con detección de alteraciones (cadena hash, dir 0700/archivo 0600, identificación de sesión, modo verificación) — propiedad honesta: append-only best-effort tamper-evident, NO inmutabilidad de SO | **VL** | `test_receipts_post_tool_use` (cadena, permisos, verificación íntegra y alteración detectada en el índice exacto) |
 | Delegación OpenCode: preparación validada (ronda, roster, modelo de asignaciones) | **VL** | `test_delegate` |
-| Delegación OpenCode: cliente real contra proceso controlado (sesión auténtica, validación de turno, uso) | **VS** | `test_delegate_execution_mock` (mock `opencode serve`) |
+| Delegación OpenCode: cliente real contra proceso controlado (sesión auténtica, validación de turno, uso) — con prevención de ejecuciones duplicadas (solo queued/failed reintentables) | **VS** | `test_delegate_execution_mock` (mock `opencode serve`; duplicado rechazado) |
 | Cancelación inter-proceso efectiva (interrupt + DELETE + SIGTERM) | **VS** | `test_effective_cancellation` (mock lento cancelado a los ~3 s desde otra sesión) |
 | Perfiles multiproveedor (`profiles.json` editable por el usuario, bloqueo por perfil) | **VL** | `test_profiles_functional` (perfil anthropic bloquea delegación con flags activos) |
-| Auditoría de seguridad: orquestador real completo en simulación (6 fases, validadores oficiales, presupuestos con reservas) | **VS** | `test_audit_simulation` (fixture temporal; persistencia aislada) |
-| Identidad de simulación persistida (`executionMode` en consulta; sim-* nunca se reetiqueta) | **VL** | `audit_get_run` con nota explícita |
+| Auditoría de seguridad: orquestador real completo en simulación (6 fases, validadores oficiales, presupuestos con reservas) — perfiles quick/standard/deep con presupuestos por perfil (perfil desconocido: fail-closed) | **VS** | `test_audit_simulation` + `test_audit_profiles_and_cancel` |
+| Identidad de simulación persistida (`executionMode` en consulta; sim-* nunca se reetiqueta) | **VL** | `audit_get_run` con nota explícita; aserción de nota |
+| Cancelación inter-proceso de auditorías (`cancelled_by_user` detectado por el orquestador en curso) | **VS** | `test_audit_effective_cancel` (run lento cancelado desde otra sesión; doble cancelación rechazada) |
+| Remediación y revalidación completas (hallazgo confirmado → cambio → ejecución vinculada → plan → doble verificador cross-engine con evidencia nativa → `verified_fixed` con recibos) | **VS** | `test_remediation_cycle` (módulos originales `security-audit-focused-*`; BD aislada con evidencia persistida) |
 | Marketplace local con estructura oficial | **VL** | `claude plugin validate native/dist --strict` PASS |
 | Builder reproducible (esbuild local del lockfile) | **VL** | build + 16/16 tras reconstrucción |
 | Regresión legada intacta | **VL** | `npm run verify` exit 0 (dos veces; 687 ✔, 26 PASS) |
@@ -43,8 +45,7 @@ Niveles (excluyentes y honestos — una capacidad se reporta en su nivel MÁXIMO
 | Auditoría de seguridad con motores reales (real audit) | **BA** | presupuesto + paridad certificada pendientes |
 | Perfiles por ejecución con grants auto-permitidos | **BA** (diseño registrado) | no existe callback de aprobación humana hacia el hook; requiere siembra explícita del usuario o SDK — no se implementa por argumentos del modelo |
 | Sandbox bwrap | **BA** (el orquestador lo rechaza fail-closed: `sandbox_not_implemented`) | integración productiva pendiente |
-| Remediación/revalidación nativa (`security-audit-focused-*`) | **I** (módulos reutilizados en el backend; no expuestos nativamente) | siguiente slice |
-| `/factory:certify` | **I** (sin declarar) | exige evidencias auténticas de F9 real |
+| `/factory:certify` | **VL** | respaldo real con rechazo obligatorio: simulaciones → BLOQUEADO — SIMULACIÓN (sim-* no reetiquetables); cambios sin evidencia runtime-observada → BLOQUEADO; integridad y revisión exigidas |
 | Retirada de la UI (Fase 12) | **I** (prohibida hasta paridad) | — |
 
 ## Pruebas que requieren tu autorización explícita
