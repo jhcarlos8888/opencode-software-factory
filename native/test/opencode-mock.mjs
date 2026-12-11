@@ -43,11 +43,14 @@ const server=createServer(async (req,res)=>{
   if(!s){send(404,{error:"not_found"});return;}
   if(sub==="prompt"&&req.method==="POST"){
    const body=await readBody(req);
-   s.prompted=true;
-   s.messages=[
-    {id:"msg_user_1",info:{role:"user",finish:"stop"},parts:[{type:"text",text:String(body.text??"")}]},
-    {id:"msg_assistant_1",info:{role:"assistant",finish:"stop"},parts:[{type:"text",text:"HANDOFF-ID: ninguna (delegación simulada). Informe del especialista simulado: análisis estático completado sobre el alcance entregado. Credenciales de prueba password=mock-secret-value para verificar redacción."}]}
-   ];
+   const respond=()=>{
+    s.messages=[
+     {id:"msg_user_1",info:{role:"user",finish:"stop"},parts:[{type:"text",text:String(body.text??"")}]},
+     {id:"msg_assistant_1",info:{role:"assistant",finish:"stop"},parts:[{type:"text",text:"HANDOFF-ID: ninguna (delegación simulada). Informe del especialista simulado: análisis estático completado sobre el alcance entregado. Credenciales de prueba password=mock-secret-value para verificar redacción."}]}
+    ];
+    s.prompted=true;
+   };
+   if(String(body.text??"").includes("LENTO_")){ setTimeout(respond,12000); } else { respond(); }
    send(200,{});
    return;
   }

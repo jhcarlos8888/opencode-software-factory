@@ -91,6 +91,9 @@ async function decide(name:unknown,input:unknown,cwd:unknown):Promise<Verdict>{
   if(typeof command!=="string"||!command.trim())return deny("Comando shell ilegible; se deniega (fail-closed).");
   if(/[\r\n\x00]/.test(command))return deny("Se deniegan comandos con saltos de línea o caracteres de control.");
   if(command.includes("--dangerously-skip-permissions"))return deny("Se deniega la elisión de permisos de la sesión.");
+  // Política Git de la fábrica: las operaciones de historial nunca se
+  // auto-permiten; requieren aprobación humana explícita (ask estructural).
+  if(/^\s*git\s+(?:commit|push|merge|rebase|reset|revert|tag)\b/.test(command))return ask("Política Git de la fábrica: la operación de historial ("+command.trim().split(/\s+/).slice(0,2).join(" ")+") requiere aprobación humana explícita.");
   for(const token of command.split(/[\s"']+/).map(t=>t.trim()).filter(Boolean)){
    const looksLikePath=token.includes("/")||token.startsWith("~")||token.startsWith(".");
    if(looksLikePath&&isSensitiveFilesystemPath(token))return deny("Comando bloqueado: referencia a ruta sensible ("+token+").");

@@ -189,14 +189,47 @@ async function call(name:unknown,a:unknown){
    sessionId=String(sessionData.id??"");
    if(!sessionId)throw Error("OpenCode creó una sesión sin identificador; no se persiste una ejecución sin identidad.");
    await req("POST","/api/session/"+encodeURIComponent(sessionId)+"/prompt",{text:instructions+"\n\nEntrega obligatoria: comienza tu respuesta con tu HANDOFF-ID o declara su ausencia."});
-   await waitForIdle(port,auth,sessionId,timeoutMs);
+   // Cancelación EFECTIVA inter-proceso: el ledger es la fuente de verdad;
+   // si otra sesión marca la ronda como cancelada, se interrumpe la sesión
+   // real del motor y se termina el proceso — no basta con el estado en SQLite.
+   let cancelledByLedger=false;
+   let stopPoller=false;
+   const cancelPoller=(async()=>{
+    for(;;){
+     if(stopPoller)return;
+     await new Promise(r=>setTimeout(r,1000));
+     if(stopPoller)return;
+     let status:string|null=null;
+     try{ const snapshot=getExecutionSnapshot(runId); status=snapshot?.run.status??null; }catch{ status=null; }
+     if(status==="cancelled"){
+      cancelledByLedger=true;
+      try{ await fetch("http://127.0.0.1:"+port+"/api/session/"+encodeURIComponent(sessionId)+"/interrupt",{method:"POST",headers:{Authorization:auth},signal:AbortSignal.timeout(3000)});}catch{}
+      try{ await fetch("http://127.0.0.1:"+port+"/api/session/"+encodeURIComponent(sessionId),{method:"DELETE",headers:{Authorization:auth},signal:AbortSignal.timeout(3000)});}catch{}
+      child?.kill("SIGTERM");
+      return;
+     }
+    }
+   })();
+   try{
+    await Promise.race([waitForIdle(port,auth,sessionId,timeoutMs),cancelPoller]);
+   }finally{
+    stopPoller=true;
+   }
+   if(cancelledByLedger){
+    updateExecutionAgent(rosterAgent.id,{status:"cancelled",finishedAt:new Date().toISOString()});
+    addExecutionEvent(runId,"delegate","delegation-cancelled-effective","Cancelación efectiva: sesión del motor interrumpida (interrupt), sesión eliminada y proceso terminado tras cancel_run registrado en el ledger por otra sesión.");
+    return {runId,agentId,engine:"opencode",modelId,sessionId,cancelledEffective:true,provenance:"runtime",note:"El motor externo fue interrumpido y terminado; el estado SQLite coincide con la cancelación real."};
+   }
    const messages=await req("GET","/api/session/"+encodeURIComponent(sessionId)+"/message");
    finalText=extractCanonicalOpenCodeAssistantText(messages)??"";
    validateOpenCodeTurnResult(finalText,messages,{rejectedPermission:false});
    const after=await req("GET","/api/session/"+encodeURIComponent(sessionId),undefined,5000).catch(()=>null);
    const usage=after&&typeof after==="object"&&(after as {data?:{usage?:unknown}}).data?(after as {data:{usage?:unknown}}).data.usage??null:null;
    updateExecutionAgent(rosterAgent.id,{sessionId,status:"succeeded",startedAt,finishedAt:new Date().toISOString()});
-   addExecutionEvent(runId,"delegate","delegation-executed","Ejecución controlada completada (provenance runtime): engine=opencode agent="+agentId+" model="+modelId+" session="+sessionId+(usage?" usage="+JSON.stringify(usage):""));
+   addExecutionEvent(runId,"delegate","delegation-executed","Ejecución controlada completada (provenance runtime): engine=opencode agent="+agentId+" model="+modelId+" session="+sessionId);
+   // Telemetría estructurada: evento dedicado cuyo mensaje ES JSON puro
+   // (sin regex sobre texto libre para extraer métricas).
+   addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"opencode",agent:agentId,model:modelId,sessionId,mode:"observed-controlled",usage:usage??null}));
    addExecutionEvent(runId,"delegate","handoff-observed",redactSecrets(finalText.slice(0,12000)));
    return {runId,agentId,engine:"opencode",modelId,sessionId,usage,provenance:"observed",resultText:finalText.slice(0,4000),note:"Salida observada por el runtime vía HTTP del proceso controlado; identidad auténtica de sesión persistida; no es certificación humana."};
   }catch(error){

@@ -118,7 +118,12 @@ async function call(name:unknown,a:unknown){
   if(!runId)throw Error("runId inválido");
   const row=getSecurityAuditRun(getFactoryDatabase(),runId);
   if(!row)throw Error("Run de auditoría no encontrado: "+runId);
-  return {runId:row.runId,status:row.runStatus,profile:row.profile,projectPath:row.projectPath,sourceRef:row.sourceRef,sourceDirty:row.sourceDirty,provenance:"runtime",note:"Registro persistido por el orquestador en la BD aislada; procedencia runtime."};
+  // Modalidad de ejecución persistida junto al registro: los runId "sim-*"
+  // SOLO los genera audit_run_simulated. Una simulación permanece
+  // identificada como tal en consulta, recuperación y exportación; no puede
+  // reetiquetarse como auditoría real.
+  const executionMode=runId.startsWith("sim-")?"simulation":(runId.startsWith("real-")?"real":"unknown");
+  return {runId:row.runId,status:row.runStatus,profile:row.profile,projectPath:row.projectPath,sourceRef:row.sourceRef,sourceDirty:row.sourceDirty,executionMode,provenance:"runtime",note:"Registro persistido por el orquestador en la BD aislada. La procedencia runtime describe el REGISTRO; la modalidad de ejecución ("+executionMode+") describe cómo se produjo: una simulación no equivale a una auditoría real y así permanece en toda su trazabilidad."};
  }
  throw Error("Unknown or disabled tool");
 }

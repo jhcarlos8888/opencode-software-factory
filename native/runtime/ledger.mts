@@ -208,15 +208,20 @@ async function call(name:unknown,a:unknown){
   const snapshot=requireRunnableRun(runId);
   const from=snapshot.agents.find(a=>a.agentId===agentId);
   if(!from)throw Error("El especialista de origen no pertenece al roster de la ronda.");
+  // Identidad REAL del destinatario: debe pertenecer a la ronda autorizada y
+  // el descriptor lleva su agentRunId, motor y modelo reales — nunca un
+  // identificador aleatorio como sustituto de identidad auténtica.
+  const to=snapshot.agents.find(a=>a.agentId===toAgent);
+  if(!to)throw Error("El destinatario no pertenece al roster autorizado de la ronda; no se fabrica una identidad de destino.");
   const content=redactSecrets(text(args.content,MAX_CONTENT));
   const handoffId=createHandoffId(agentId,runId);
   const handoffOutput=prepareHandoffOutput(content,handoffId);
   const descriptor=createHandoffDescriptor(
    {agentRunId:from.id,agentId,engine:from.engine as "opencode"|"claude",modelId:from.modelId,sessionId:from.sessionId,status:from.status as "queued"|"running"|"waiting"|"succeeded"|"failed"|"cancelled"|"interrupted"|"skipped",startedAt:from.startedAt,finishedAt:from.finishedAt,handoffId,output:content,handoffOutput},
-   toAgent,randomUUID(),"claude");
+   toAgent,to.id,to.engine as "opencode"|"claude");
   updateExecutionAgent(from.id,{handoffOut:[descriptor],handoffOutput});
-  addExecutionEvent(runId,"ledger","handoff-recorded","Handoff "+handoffId+" registrado con integridad SHA-256 (contenido declarado y redactado) hacia "+toAgent+".");
-  return {handoffId,sha256:handoffOutput.sha256,contentLength:handoffOutput.contentLength,truncated:handoffOutput.truncated,sourceIdentityVerified:handoffOutput.sourceIdentityVerified,contentIdVerified:descriptor.contentIdVerified,provenance:"declared",note:"Contenido declarado por el modelo; la integridad del registro (hash, longitudes, identidad del ID) la verifica el runtime con los mecanismos originales de orchestration.ts."};
+  addExecutionEvent(runId,"ledger","handoff-recorded","Handoff "+handoffId+" registrado con integridad SHA-256 (contenido declarado y redactado) hacia "+toAgent+" (agentRunId real de la ronda).");
+  return {handoffId,sha256:handoffOutput.sha256,contentLength:handoffOutput.contentLength,truncated:handoffOutput.truncated,sourceIdentityVerified:handoffOutput.sourceIdentityVerified,contentIdVerified:descriptor.contentIdVerified,toAgentRunId:to.id,toEngine:to.engine,toModelId:to.modelId,provenance:"declared",note:"Contenido declarado por el modelo; la integridad del registro (hash, longitudes, identidad del ID) la verifica el runtime con los mecanismos originales de orchestration.ts. El hash verifica integridad del contenido, no autenticidad de las afirmaciones."};
  }
  if(name==="verify_integrity"){
   if(Object.keys(args).length)throw Error("Unexpected arguments");
@@ -229,16 +234,24 @@ async function call(name:unknown,a:unknown){
   const threadId=threadIdOf(args.threadId);
   const snapshot=getWorkThreadSnapshot(threadId);
   if(!snapshot)throw Error("Tarea no encontrada.");
-  let delegations=0;let inputTotal=0;let outputTotal=0;
+  let delegations=0;let inputTotal=0;let outputTotal=0;let usageEvents=0;
   for(const round of snapshot.rounds){
    for(const event of round.events){
-    if(event.kind!=="delegation-executed")continue;
-    delegations+=1;
-    const match=event.message.match(/usage=(\{[^}]*\})/);
-    if(match){try{const usage=JSON.parse(match[1]!) as {input?:unknown;output?:unknown};inputTotal+=Number(usage.input??0)||0;outputTotal+=Number(usage.output??0)||0;}catch{/* uso parcial sin formato: se ignora sin inventar */}}
+    if(event.kind==="delegation-executed"){delegations+=1;continue;}
+    // Telemetría estructurada: el mensaje ES JSON puro (sin regex sobre texto).
+    if(event.kind!=="usage-tokens")continue;
+    try{
+     const record=JSON.parse(event.message) as {mode?:unknown;usage?:{input?:unknown;output?:unknown}|null};
+     if(record.mode!=="observed-controlled")continue;
+     usageEvents+=1;
+     if(record.usage&&typeof record.usage==="object"){
+      inputTotal+=Number((record.usage as {input?:unknown}).input??0)||0;
+      outputTotal+=Number((record.usage as {output?:unknown}).output??0)||0;
+     }
+    }catch{/* telemetría ilegible: se ignora sin inventar cifras */}
    }
   }
-  return {threadId,rounds:snapshot.rounds.length,delegationsExecuted:delegations,observedUsage:{input:inputTotal,output:outputTotal},provenance:"runtime",note:"Uso observado de procesos controlados (delegaciones). Presupuestos de proveedor y de auditoría: Fase 9; nada se simula aquí."};
+  return {threadId,rounds:snapshot.rounds.length,delegationsExecuted:delegations,structuredUsageEvents:usageEvents,observedUsage:{input:inputTotal,output:outputTotal},modes:{observed:"procesos controlados (JSON estructurado)",real:"bloqueado — requiere autorización de presupuesto",simulated:"sin consumo: el invoker determinista de la auditoría no gasta tokens",unknown:"no reportado"},provenance:"runtime",note:"Uso observado de procesos controlados vía eventos usage-tokens (JSON puro). Presupuestos de proveedor y de auditoría: Fase 9; nada se simula aquí."};
  }
  if(name==="list_grants"){
   if(Object.keys(args).length)throw Error("Unexpected arguments");

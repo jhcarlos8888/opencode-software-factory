@@ -1,4 +1,4 @@
-import hashlib,json,os,pathlib,sqlite3,subprocess,tempfile,unittest
+import hashlib,json,os,pathlib,sqlite3,subprocess,tempfile,time,unittest
 ROOT=pathlib.Path(__file__).resolve().parent
 PLUGIN=ROOT/"dist/factory"
 def rpc(script,requests,cwd,env=None):
@@ -19,6 +19,8 @@ class Pilot(unittest.TestCase):
         hooks=json.loads((PLUGIN/"hooks"/"hooks.json").read_text())
         pre=hooks["hooks"]["PreToolUse"][0]
         self.assertEqual(pre["matcher"],"*")  # cobertura total: toda herramienta pasa por el Auditor
+        post=hooks["hooks"]["PostToolUse"][0]
+        self.assertEqual(post["matcher"],"*")  # recibos auténticos tras cada ejecución
         self.assertEqual(pre["hooks"][0]["onFailure"],"block")  # fail-closed ante fallo del runner
         marketplace=json.loads((PLUGIN.parent/".claude-plugin"/"marketplace.json").read_text())
         self.assertEqual(marketplace["plugins"][0]["source"],"./factory")  # estructura oficial de marketplace
@@ -223,7 +225,7 @@ class Pilot(unittest.TestCase):
                 tool(7,"get_run",{"runId":rid}),
                 tool(8,"list_grants",{})],ROOT,env)
             self.assertTrue(third[0]["result"]["isError"])
-            self.assertFalse(third[1]["result"]["isError"])  # destino real fuera del roster: registrado
+            self.assertTrue(third[1]["result"]["isError"])  # destino fuera del roster: identidad real exigida
             handoff=body(third[2])
             self.assertTrue(handoff["handoffId"].startswith("HANDOFF-ARCHITECT-"))
             self.assertEqual(len(handoff["sha256"]),64)
@@ -240,7 +242,51 @@ class Pilot(unittest.TestCase):
             self.assertIn("humana",grants["note"])
             run=body(third[6])
             arch=[a for a in run["agents"] if a["agentId"]=="architect"][0]
+            rev=[a for a in run["agents"] if a["agentId"]=="reviewer"][0]
             self.assertTrue(arch["handoffOut"]); self.assertIn("contentSha256",arch["handoffOut"][0])
+            self.assertEqual(arch["handoffOut"][0]["toAgentRunId"],rev["id"])  # identidad REAL del destinatario
+            self.assertEqual(arch["handoffOut"][0]["toAgent"],"reviewer")
+    def test_receipts_post_tool_use(self):
+        with tempfile.TemporaryDirectory() as state, tempfile.TemporaryDirectory() as d:
+            p=subprocess.run(["node",str(PLUGIN/"runtime"/"auditor-receipt.mjs")],input=json.dumps({"tool_name":"Bash","cwd":d,"tool_input":{"command":"cat README.md password=hunter2secretvalue"},"tool_response":{"ok":True}}),text=True,capture_output=True,cwd=ROOT,timeout=10,env=dict(os.environ,XDG_STATE_HOME=state))
+            self.assertEqual(p.returncode,0)
+            receipts=pathlib.Path(state,"opencode-software-factory-native","receipts","receipts.jsonl")
+            self.assertTrue(receipts.is_file())
+            line=json.loads(receipts.read_text().splitlines()[-1])
+            self.assertEqual(line["tool"],"Bash"); self.assertEqual(line["provenance"],"runtime")
+            self.assertIn("[REDACTED]",line["inputSummary"])
+            self.assertNotIn("hunter2secretvalue",line["inputSummary"])
+    def test_effective_cancellation(self):
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_OPENCODE_ENABLED="1",FACTORY_NATIVE_OPENCODE_MOCK=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="60000")
+            first=rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Cancelación efectiva"})],ROOT,env)
+            tid=body(first[0])["threadId"]
+            runs=rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect"]})],ROOT,env)
+            rid=body(runs[0])["runId"]
+            db=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
+            db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES ('architect','opencode','opencode-go/deepseek-v4.1-flash','read-only','manual',1,datetime('now'))")
+            db.commit(); db.close()
+            proc=subprocess.Popen(["node",str(PLUGIN/"runtime"/"delegate.mjs")],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,cwd=ROOT,env=env)
+            proc.stdin.write(json.dumps({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}})+"\n")
+            proc.stdin.write(json.dumps({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_delegation","arguments":{"runId":rid,"agentId":"architect","instructions":"LENTO_ análisis lento para probar cancelación"}}})+"\n")
+            proc.stdin.close()
+            # Otra sesión cancela la ronda mientras el motor controlado sigue trabajando
+            time.sleep(3)
+            cancelled=rpc("ledger.mjs",[tool(1,"cancel_run",{"runId":rid})],ROOT,env)
+            self.assertEqual(body(cancelled[0])["status"],"cancelled")
+            out,_=proc.communicate(timeout=45)
+            self.assertIsNotNone(out)
+            last=[json.loads(x) for x in out.splitlines()][-1]
+            payload=json.loads(last["result"]["content"][0]["text"])
+            self.assertTrue(payload["cancelledEffective"])  # interrupción REAL del proceso, no solo estado en SQLite
+            run=rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,env)
+            snap=body(run[0])
+            arch=[a for a in snap["agents"] if a["agentId"]=="architect"][0]
+            self.assertEqual(arch["status"],"cancelled")
+            self.assertIn("delegation-cancelled-effective",{e["kind"] for e in snap["events"]})
+            # El proceso del delegate terminó (sin huérfanos en su lado); el mock fue terminado por SIGTERM
+            self.assertIsNotNone(proc.poll())
     def test_audit_simulation(self):
         with tempfile.TemporaryDirectory() as d:
             env=dict(os.environ,FACTORY_STATE_DIR=d)
@@ -302,6 +348,17 @@ class Pilot(unittest.TestCase):
             executed=[e for e in snap["events"] if e["kind"]=="delegation-executed"][0]
             self.assertEqual(executed["provenance"],"runtime")
             self.assertIn("session=sess_mock_1",executed["message"])
+            # Telemetría estructurada: el mensaje ES JSON puro (sin regex sobre texto libre)
+            usageEvent=[e for e in snap["events"] if e["kind"]=="usage-tokens"][0]
+            usageRecord=json.loads(usageEvent["message"])
+            self.assertEqual(usageRecord["mode"],"observed-controlled")
+            self.assertEqual(usageRecord["sessionId"],"sess_mock_1")
+            self.assertEqual(usageRecord["usage"],{"input":1234,"output":567})
+            usageTotals=rpc("ledger.mjs",[tool(1,"get_usage",{"threadId":tid})],ROOT,env)
+            totals=body(usageTotals[0])
+            self.assertEqual(totals["structuredUsageEvents"],1)
+            self.assertEqual(totals["observedUsage"],{"input":1234,"output":567})
+            self.assertIn("bloqueado",totals["modes"]["real"])
     def hook(self,payload):
         p=subprocess.run(["node",str(PLUGIN/"runtime"/"auditor-hook.mjs")],input=payload,text=True,capture_output=True,cwd=ROOT,timeout=10)
         return p.returncode,p.stderr,p.stdout
@@ -337,6 +394,7 @@ class Pilot(unittest.TestCase):
               t("mcp__plugin_factory_ledger__record_evidence",{"threadId":"x","source":"s","content":"c"}),
               t("mcp__plugin_factory_delegate__run_delegation",{"runId":"x","agentId":"architect"}),
               t("mcp__plugin_factory_audit__audit_run_simulated",{}),
+              t("Bash",{"command":"git push origin main"}),  # política Git: ask explícito
               t("mcp__otro_servidor__alguna_tool",{})]
         for rc,err,out in asks:
             self.assertEqual(rc,0); decision=json.loads(out)["hookSpecificOutput"]
