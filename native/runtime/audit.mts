@@ -1,0 +1,136 @@
+import {createInterface} from "node:readline";
+import {randomUUID} from "node:crypto";
+import {homedir} from "node:os";
+import {join,resolve} from "node:path";
+import {mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync} from "node:fs";
+import {tmpdir} from "node:os";
+
+// Fase 9 — flujo especializado de auditoría de seguridad, NATIVO.
+// Reutiliza el orquestador real (security-audit-orchestrator.ts) con su
+// interfaz inyectable SecurityAuditAgentInvoker. Este servidor expone:
+//  - audit_status: capacidades.
+//  - audit_run_simulated: run COMPLETO del orquestador real (reconocimiento,
+//    coverage ledger, hunters, críticos, verificación, consolidación,
+//    presupuestos, reportes) contra un fixture temporal, con un invoker
+//    DETERMINISTA etiquetado como simulación (sin motores, sin LLM, sin gasto).
+//    El run persiste en las tablas security_audit_* de la BD aislada.
+//  - audit_run_real: BLOQUEADA hasta autorización expresa de presupuesto y
+//    paridad de seguridad certificada.
+//  - audit_get_run: consulta del run persistido (procedencia runtime).
+// La política source-only se mantiene; el orquestador rechaza sandbox
+// (sandbox_not_implemented) por diseño — no se elude.
+const ACTIVE_STATE_ROOT=resolve(join(homedir(),".local","state","opencode-software-factory"));
+const explicitStateDir=process.env.FACTORY_STATE_DIR?resolve(process.env.FACTORY_STATE_DIR):null;
+if(!explicitStateDir)throw Error("FACTORY_STATE_DIR debe definirse explícitamente con un directorio aislado; audit se niega a arrancar contra el estado por defecto.");
+mkdirSync(explicitStateDir,{recursive:true,mode:0o700});
+const explicitReal=realpathSync(explicitStateDir);
+if(explicitReal!==explicitStateDir)throw Error("FACTORY_STATE_DIR contiene enlaces simbólicos; se exige ruta canónica (fail-closed).");
+const activeReal=(()=>{try{return realpathSync(ACTIVE_STATE_ROOT);}catch{return ACTIVE_STATE_ROOT;}})();
+const SEP=resolve("/");
+if(explicitReal===activeReal||explicitReal.startsWith(activeReal+SEP)||activeReal.startsWith(explicitReal+SEP))throw Error("FACTORY_STATE_DIR se solapa con el estado activo de la fábrica; audit se niega (fail-closed).");
+const {getFactoryDatabase}=await import("../../control-center/src/api/database.js");
+const {runSecurityAuditOrchestrator}=await import("../../control-center/src/api/security-audit-orchestrator.js");
+const {getSecurityAuditRun}=await import("../../control-center/src/api/security-audit-persistence.js");
+import type {SecurityAuditAgentInvoker,SecurityAuditInvocationRequest,SecurityAuditInvocationResult,SecurityAuditRosterEntry} from "../../control-center/src/api/security-audit-orchestrator.js";
+
+const REAL_BLOCK="Ejecución real de auditoría bloqueada: requiere autorización expresa de presupuesto y paridad de seguridad certificada (Fases 3/5). La ruta simulada usa el mismo orquestador sin motores.";
+
+function officialRecord(fingerprint:string){
+ const source={kind:"entrypoint",file:"src/api/handler.ts",line:10,scope:"handle",description:"Entrada de atacante."};
+ const evidence={file:"src/api/handler.ts",line:10,description:"Falta la comprobación requerida."};
+ return {verdict:"confirmed" as const,fingerprint,title:"Comprobación de propiedad ausente",description:"Un atacante alcanza una operación sin la comprobación prevista.",root_cause:"handle omite la comprobación antes de cambiar el objeto.",intended_behavior:"Solo el propietario puede cambiar el objeto.",trace:[source],evidence:[evidence],conditions:[],execution:{attacker_perspective:"usuario remoto sin privilegios",payloads:["identificador ajeno"],instructions:["enviar el identificador"],observed_result:"el objeto ajeno cambia"},remediation:{strategy:"comprobar la propiedad antes del cambio"},severity:{likelihood:{score:"medium",reason:"operación directa"},impact:{score:"medium",reason:"cambio de un objeto protegido"},overall_severity:"medium"},confidence:{score:"high",reason:"ruta y resultado reproducidos"}};
+}
+function simulatedOutput(request:SecurityAuditInvocationRequest,hunterIndex:()=>number):string{
+ if(request.phase===1)return JSON.stringify({surfaces:[
+  {path:"src/api",boundary:"src/api#trust-boundary",subsystem:"src",attack_class:"ATTACK-CLASSES.md#Coverage"},
+  {path:"src/lib",boundary:"src/lib#trust-boundary",subsystem:"src",attack_class:"ATTACK-CLASSES.md#Coverage"}],prior_evidence:[],build_paths:[]});
+ if(request.phase===2&&request.role==="hunter"){
+  const n=hunterIndex();
+  const unitMatch=request.prompt.match(/Unidad de cobertura: (\S+)/);
+  const surface=request.prompt.match(/Superficie: (\S+)/)?.[1]??"src/api";
+  const unitFiles=surface==="src/lib"?["src/lib/index.ts"]:["src/api/handler.ts","src/api/util.ts"];
+  return JSON.stringify({unit_id:unitMatch?unitMatch[1]:"",candidates:[{fingerprint:`fp-${n}`,title:`Candidato ${n}`,description:"Frontera cruzada demostrada en la fuente (simulación).",location:`${unitFiles[0]}:10`,boundary:"frontera de autorización",impact:"lectura no autorizada"}],covered_paths:unitFiles,uncovered:[]});
+ }
+ if(request.phase===2)return JSON.stringify({stop:true,missing_units:[],reassign_ids:[]});
+ if(request.phase===3){
+  const fingerprint=request.prompt.match(/Fingerprint: (\S+)/)?.[1]??"fp-desconocido";
+  return JSON.stringify({decision:"verified",fingerprint,reason:"frontera confirmada en la fuente (simulación)",record:officialRecord(fingerprint),final_record_verification:{fingerprint,decision:"verified"}});
+ }
+ const fingerprint=request.prompt.match(/Fingerprint: (\S+)/)?.[1]??"fp-desconocido";
+ return JSON.stringify({decision:"verified",fingerprint,reason:"registro independiente confirmado (simulación)"});
+}
+function simulatedInvoker():{invoker:SecurityAuditAgentInvoker;requests:SecurityAuditInvocationRequest[]}{
+ const requests:SecurityAuditInvocationRequest[]=[];let hunter=0;
+ return {requests,invoker:{
+  async invoke(request):Promise<SecurityAuditInvocationResult>{
+   requests.push(request);
+   return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:`sim-${request.instanceId}`,handoffId:request.handoffId,status:"succeeded",output:simulatedOutput(request,()=>{hunter+=1;return hunter;}),startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:null};
+  }
+ }};
+}
+function rosterFor():SecurityAuditRosterEntry[]{
+ const engineByAgent:Record<string,"opencode"|"claude">={architect:"opencode",reverse:"claude",implementer:"opencode",reviewer:"claude",build:"opencode",tester:"claude","cloud-arbiter":"opencode"};
+ return (["architect","build","implementer","reviewer","tester","reverse","cloud-arbiter"] as const).map(agentId=>({agentId,engine:engineByAgent[agentId]!,modelId:engineByAgent[agentId]==="opencode"?"opencode-go/mimo-v2.6-flash":"anthropic/claude-sonnet-4-5"}));
+}
+
+const defs=[
+ {name:"audit_status",description:"Estado del flujo de auditoría de seguridad nativo (simulación disponible; real bloqueada).",inputSchema:{type:"object",properties:{},additionalProperties:false}},
+ {name:"audit_run_simulated",description:"Ejecuta el orquestador real completo (reconocimiento, cobertura, hunters, críticos, verificación, consolidación, presupuestos, reportes) contra un fixture temporal con invoker determinista; sin motores ni gasto.",inputSchema:{type:"object",properties:{},additionalProperties:false}},
+ {name:"audit_run_real",description:"Ejecución real contra motores: bloqueada hasta autorización de presupuesto y paridad certificada.",inputSchema:{type:"object",properties:{},additionalProperties:false}},
+ {name:"audit_get_run",description:"Consulta un run de auditoría persistido en la BD aislada (procedencia runtime).",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64}},required:["runId"],additionalProperties:false}}
+];
+
+async function call(name:unknown,a:unknown){
+ if(!a||typeof a!=="object"||Array.isArray(a))throw Error("Invalid arguments");
+ const args=a as Record<string,unknown>;
+ if(name==="audit_status"){
+  if(Object.keys(args).length)throw Error("Unexpected arguments");
+  return {mode:"security-audit-native",realExecution:false,authorizesExecution:false,simulation:{orchestrator:"real (security-audit-orchestrator.ts)",policy:"source-only",profile:"quick",budget:{maxInvocations:12,maxConcurrency:1}},blocked:REAL_BLOCK};
+ }
+ if(name==="audit_run_simulated"){
+  if(Object.keys(args).length)throw Error("Unexpected arguments");
+  const fixture=mkdtempSync(join(tmpdir(),"factory-native-audit-fixture-"));
+  try{
+   mkdirSync(join(fixture,"src","api"),{recursive:true});
+   mkdirSync(join(fixture,"src","lib"),{recursive:true});
+   writeFileSync(join(fixture,"src","api","handler.ts"),"export const handle = () => 1;\n");
+   writeFileSync(join(fixture,"src","api","util.ts"),"export const util = () => 2;\n");
+   writeFileSync(join(fixture,"src","lib","index.ts"),"export const lib = () => 3;\n");
+   writeFileSync(join(fixture,"README.md"),"readme\n");
+   const {invoker,requests}=simulatedInvoker();
+   const logs:{area:string;kind:string;message:string}[]=[];
+   const runId="sim-"+randomUUID();
+   const outcome=await runSecurityAuditOrchestrator(
+    {db:getFactoryDatabase(),invoker,log:e=>{logs.push({area:e.area,kind:e.kind,message:e.message});},isCancelled:()=>false},
+    {runId,projectPath:fixture,profile:"quick",intent:"full_audit",scope:{kind:"directory",scopePaths:["src/api","src/lib"]},budget:{maxInvocations:12,maxConcurrency:1,maxDurationMs:600000},sourceRef:null,sourceDirty:false,roster:rosterFor(),priorRuns:[]}
+   );
+   return {simulation:true,runId:outcome.runId,status:outcome.status,incompleteReason:outcome.incompleteReason,phasesComplete:outcome.phasesComplete,pendingUnits:outcome.pendingUnits,unvalidatedFingerprints:outcome.unvalidatedFingerprints,ledgerValidator:outcome.ledgerValidator,findingsValidator:outcome.findingsValidator,invocations:requests.length,invocationsByPhase:requests.reduce<Record<string,number>>((acc,r)=>{acc[String(r.phase)]=(acc[String(r.phase)]??0)+1;return acc;},{}),engines:[...new Set(requests.map(r=>r.engine))],provenance:"simulated",note:"Orquestador real ejecutado con invoker determinista sobre fixture temporal; persistido en la BD aislada. NO es certificación: la ejecución real sigue bloqueada.",blocked:REAL_BLOCK,logsTail:logs.slice(-10)};
+  }finally{
+   rmSync(fixture,{recursive:true,force:true});
+  }
+ }
+ if(name==="audit_run_real"){
+  if(Object.keys(args).length)throw Error("Unexpected arguments");
+  return {blocked:true,reason:REAL_BLOCK,authorizesExecution:false};
+ }
+ if(name==="audit_get_run"){
+  const runId=typeof args.runId==="string"&&args.runId.trim()&&args.runId.length<=64?args.runId:null;
+  if(!runId)throw Error("runId inválido");
+  const row=getSecurityAuditRun(getFactoryDatabase(),runId);
+  if(!row)throw Error("Run de auditoría no encontrado: "+runId);
+  return {runId:row.runId,status:row.runStatus,profile:row.profile,projectPath:row.projectPath,sourceRef:row.sourceRef,sourceDirty:row.sourceDirty,provenance:"runtime",note:"Registro persistido por el orquestador en la BD aislada; procedencia runtime."};
+ }
+ throw Error("Unknown or disabled tool");
+}
+
+const send=(m:unknown)=>process.stdout.write(JSON.stringify(m)+"\n");
+for await(const line of createInterface({input:process.stdin,crlfDelay:Infinity})){
+ let m;try{if(line.length>200000)throw Error();m=JSON.parse(line);}catch{send({jsonrpc:"2.0",id:null,error:{code:-32700,message:"Invalid request"}});continue;}
+ if(!m||m.jsonrpc!=="2.0"||typeof m.method!=="string"||!("id" in m))continue;
+ const reply=(result:unknown)=>send({jsonrpc:"2.0",id:m.id,result});
+ if(m.method==="initialize")reply({protocolVersion:m.params?.protocolVersion??"2024-11-05",capabilities:{tools:{}},serverInfo:{name:"factory-audit",version:"0.1.0"}});
+ else if(m.method==="ping")reply({});
+ else if(m.method==="tools/list")reply({tools:defs});
+ else if(m.method==="tools/call"){try{reply({isError:false,content:[{type:"text",text:JSON.stringify(await call(m.params?.name,m.params?.arguments??{}))}]});}catch(e){reply({isError:true,content:[{type:"text",text:e instanceof Error?e.message:"Rejected"}]});}}
+ else send({jsonrpc:"2.0",id:m.id,error:{code:-32601,message:"Method not found"}});
+}

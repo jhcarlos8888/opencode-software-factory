@@ -40,6 +40,18 @@ def main():
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/ledger.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"ledger.mjs")],check=True)
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/auditor-hook.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"auditor-hook.mjs")],check=True)
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/delegate.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"delegate.mjs")],check=True)
+        subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/audit.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"audit.mjs"),
+            # El orquestador resuelve los validadores oficiales relativos a import.meta.url
+            # (tres niveles hacia .opencode/skills/security-audit). El bundle vive en
+            # runtime/audit.mjs, así que se desplaza la base dos niveles ficticios hacia
+            # abajo para que apunte a la copia oficial empaquetada junto al plugin.
+            "--banner:js=import.meta.url=new URL(\"./_validators/_shim/audit.mjs\",import.meta.url).href;"],check=True)
+        validators=stage/".opencode"/"skills"/"security-audit"
+        validators.mkdir(parents=True)
+        for name in ("validate-findings.cjs","validate-coverage-ledger.cjs","report-schema.json"):
+            source=ROOT/".opencode"/"skills"/"security-audit"/name
+            if source.is_symlink() or not source.is_file(): raise ValueError("Missing official validator: "+name)
+            shutil.copyfile(source,validators/name)
         hashes={str(p.relative_to(stage)):hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(stage.rglob("*")) if p.is_file()}
         (stage/"inventory.json").write_text(json.dumps({"skills":catalog,"sha256":hashes},indent=2)+"\n")
         stage.rename(DEST)

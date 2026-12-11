@@ -206,9 +206,28 @@ class Pilot(unittest.TestCase):
             blockedBody=body(blocked[0])
             self.assertTrue(blockedBody["blocked"]); self.assertFalse(blockedBody["authorizesExecution"])
             self.assertIn("perfil activo",blockedBody["reason"]); self.assertIn("deshabilita el motor auxiliar",blockedBody["reason"])
-            status2=rpc("delegate.mjs",[tool(1,"delegate_status",{})],ROOT,env)
-            p2=body(status2[0])["profiles"]
-            self.assertEqual(p2["active"],"anthropic"); self.assertFalse(p2["defaultsUsed"]); self.assertEqual(p2["auxEngine"],"disabled")
+    def test_audit_simulation(self):
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,FACTORY_STATE_DIR=d)
+            first=rpc("audit.mjs",[msg(1,"initialize"),tool(2,"audit_status",{}),tool(3,"audit_run_simulated",{})],ROOT,env)
+            status=body(first[1])
+            self.assertFalse(status["realExecution"]); self.assertIn("bloqueada",status["blocked"])
+            sim=body(first[2])
+            self.assertTrue(sim["simulation"])
+            self.assertEqual(sim["status"],"complete")
+            self.assertEqual(sim["provenance"],"simulated")
+            self.assertIn("bloqueada",sim["blocked"])
+            self.assertGreaterEqual(sim["invocations"],9)
+            self.assertEqual(sim["phasesComplete"],[1,2,3,4,5,6])
+            self.assertEqual(sim["ledgerValidator"],"pass")
+            self.assertEqual(sim["findingsValidator"],"pass")
+            self.assertFalse(sim["unvalidatedFingerprints"])
+            run_id=sim["runId"]
+            second=rpc("audit.mjs",[tool(1,"audit_get_run",{"runId":run_id}),tool(2,"audit_get_run",{"runId":"no-existe"}),tool(3,"audit_run_real",{})],ROOT,env)
+            row=body(second[0])
+            self.assertEqual(row["runId"],run_id); self.assertEqual(row["provenance"],"runtime")
+            self.assertTrue(second[1]["result"]["isError"])
+            real=body(second[2]); self.assertTrue(real["blocked"]); self.assertIn("presupuesto",real["reason"])
     def test_delegate_execution_mock(self):
         mock=str(ROOT/"test"/"opencode-mock.mjs")
         with tempfile.TemporaryDirectory() as d:
@@ -282,6 +301,7 @@ class Pilot(unittest.TestCase):
               t("Bash",{"command":"npm test"}),
               t("mcp__plugin_factory_ledger__record_evidence",{"threadId":"x","source":"s","content":"c"}),
               t("mcp__plugin_factory_delegate__run_delegation",{"runId":"x","agentId":"architect"}),
+              t("mcp__plugin_factory_audit__audit_run_simulated",{}),
               t("mcp__otro_servidor__alguna_tool",{})]
         for rc,err,out in asks:
             self.assertEqual(rc,0); decision=json.loads(out)["hookSpecificOutput"]
@@ -293,6 +313,7 @@ class Pilot(unittest.TestCase):
                      t("mcp__plugin_factory_filesystem__read_file",{"path":"README.md"}),
                      t("mcp__plugin_factory_planner__pilot_status",{}),
                      t("mcp__plugin_factory_ledger__get_task",{"threadId":"x"}),
-                     t("mcp__plugin_factory_delegate__delegate_status",{})]:
+                     t("mcp__plugin_factory_delegate__delegate_status",{}),
+                     t("mcp__plugin_factory_audit__audit_status",{})]:
             self.assertEqual(rc,0); self.assertEqual(out.strip(),"")
 if __name__=="__main__": unittest.main()

@@ -3,7 +3,7 @@ import {planTask} from "../../control-center/src/api/task-planner.js";
 import {adaptiveRosterFromPlan,deriveWavePlan} from "../../control-center/src/api/adaptive-harness.js";
 import {requiresFullTeamInstructions} from "../../control-center/src/api/orchestration.js";
 import {detectSecurityAuditIntent} from "../../control-center/src/api/security-audit-intent.js";
-const status={mode:"experimental-read-only",coordinator:"claude-code",available:["adaptive-planning","project-rooted-filesystem","advisory-agents","isolated-persistence-ledger","auditor-invariant-hooks","run-ledger","opencode-delegation-preparation","security-intent-detection","provider-profiles"],pending:["auditor-hook-parity","opencode-delegation-execution","execution-and-certification"],authorizesExecution:false};
+const status={mode:"experimental-read-only",coordinator:"claude-code",available:["adaptive-planning","project-rooted-filesystem","advisory-agents","isolated-persistence-ledger","auditor-invariant-hooks","run-ledger","opencode-delegation-preparation","security-intent-detection","provider-profiles","security-audit-simulation"],pending:["auditor-hook-parity","opencode-delegation-execution","security-audit-real-execution"],authorizesExecution:false};
 const defs=[
  {name:"pilot_status",description:"Report experimental native integration capabilities.",inputSchema:{type:"object",properties:{},additionalProperties:false}},
  {name:"plan_task",description:"Recommend specialists from existing deterministic factory planner; never execute.",inputSchema:{type:"object",properties:{instructions:{type:"string",minLength:1,maxLength:20000},fullTeam:{type:"boolean"}},required:["instructions"],additionalProperties:false}},
