@@ -60,7 +60,7 @@ class Pilot(unittest.TestCase):
                 tool(4,"create_task",{"objective":"Objetivo de prueba con password=hunter2secretvalue dentro"}),
                 tool(5,"create_task",{"objective":"x","projectPath":"no/existe/dir"}),
                 tool(6,"execute",{})],ROOT,env)
-            self.assertEqual({t["name"] for t in first[1]["result"]["tools"]},{"ledger_status","create_task","get_task","list_threads","record_specialist_report","record_evidence","start_run","get_run","record_run_evidence","cancel_run","finish_run","recover_state","record_handoff","verify_integrity","get_usage"})
+            self.assertEqual({t["name"] for t in first[1]["result"]["tools"]},{"ledger_status","create_task","get_task","list_threads","record_specialist_report","record_evidence","start_run","get_run","record_run_evidence","cancel_run","finish_run","recover_state","record_handoff","verify_integrity","get_usage","list_grants"})
             self.assertFalse(body(first[2])["authorizesExecution"])
             thread=body(first[3])
             self.assertIn("[REDACTED]",thread["thread"]["objective"])
@@ -220,7 +220,8 @@ class Pilot(unittest.TestCase):
                 tool(4,"verify_integrity",{}),
                 tool(5,"get_usage",{"threadId":tid}),
                 tool(6,"get_usage",{"threadId":"no-existe"}),
-                tool(7,"get_run",{"runId":rid})],ROOT,env)
+                tool(7,"get_run",{"runId":rid}),
+                tool(8,"list_grants",{})],ROOT,env)
             self.assertTrue(third[0]["result"]["isError"])
             self.assertFalse(third[1]["result"]["isError"])  # destino real fuera del roster: registrado
             handoff=body(third[2])
@@ -233,7 +234,10 @@ class Pilot(unittest.TestCase):
             usage=body(third[4])
             self.assertEqual(usage["rounds"],1); self.assertEqual(usage["delegationsExecuted"],0)
             self.assertEqual(usage["observedUsage"],{"input":0,"output":0})
-            self.assertTrue(third[5]["result"]["isError"])
+            grants=body(third[7])
+            self.assertEqual(grants["provenance"],"runtime")
+            self.assertEqual(grants["grants"]["scanned"],0); self.assertEqual(grants["grants"]["groups"],[])
+            self.assertIn("humana",grants["note"])
             run=body(third[6])
             arch=[a for a in run["agents"] if a["agentId"]=="architect"][0]
             self.assertTrue(arch["handoffOut"]); self.assertIn("contentSha256",arch["handoffOut"][0])

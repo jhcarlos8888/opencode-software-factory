@@ -28,6 +28,7 @@ if(explicitReal===activeReal||explicitReal.startsWith(activeReal+SEP)||activeRea
 const {createWorkThread,getWorkThreadSnapshot,listWorkThreadHistory,addWorkMessage,createExecutionRecords,getExecutionSnapshot,getFactoryDatabase,updateExecutionRun,updateExecutionAgent,addExecutionEvent,markUnfinishedExecutionsInterrupted,recoverMetricsOnlySummaries}=await import("../../control-center/src/api/database.js");
 const {redactSecrets}=await import("../../control-center/src/api/redaction.js");
 const {createHandoffId,prepareHandoffOutput,createHandoffDescriptor}=await import("../../control-center/src/api/orchestration.js");
+const {historicalPermissionInventory}=await import("../../control-center/src/api/auditor-registry.js");
 
 const SPECIALISTS=new Set(["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]);
 const RUN_FINISH=new Set(["succeeded","failed"]);
@@ -49,7 +50,8 @@ const defs=[
  {name:"recover_state",description:"Recuperación de arranque: marca ejecuciones interrumpidas y recupera resúmenes de métricas.",inputSchema:{type:"object",properties:{},additionalProperties:false}},
  {name:"record_handoff",description:"Registra un handoff con descriptor original e integridad SHA-256 (contenido declarado por el modelo, integridad verificada por el runtime).",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},agentId:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},toAgent:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},content:{type:"string",minLength:1,maxLength:30000}},required:["runId","agentId","toAgent","content"],additionalProperties:false}},
  {name:"verify_integrity",description:"Integridad de la BD aislada: PRAGMA quick_check y foreign_key_check (procedencia runtime).",inputSchema:{type:"object",properties:{},additionalProperties:false}},
- {name:"get_usage",description:"Uso observado de una tarea: rondas, delegaciones ejecutadas y uso agregado de procesos controlados (procedencia runtime).",inputSchema:{type:"object",properties:{threadId:{type:"string",minLength:1,maxLength:64}},required:["threadId"],additionalProperties:false}}
+ {name:"get_usage",description:"Uso observado de una tarea: rondas, delegaciones ejecutadas y uso agregado de procesos controlados (procedencia runtime).",inputSchema:{type:"object",properties:{threadId:{type:"string",minLength:1,maxLength:64}},required:["threadId"],additionalProperties:false}},
+ {name:"list_grants",description:"Inventario histórico de decisiones de permiso del registro del Auditor (solo lectura; los cambios de grants son humanos).",inputSchema:{type:"object",properties:{},additionalProperties:false}}
 ];
 
 function text(v:unknown,max:number):string{
@@ -237,6 +239,11 @@ async function call(name:unknown,a:unknown){
    }
   }
   return {threadId,rounds:snapshot.rounds.length,delegationsExecuted:delegations,observedUsage:{input:inputTotal,output:outputTotal},provenance:"runtime",note:"Uso observado de procesos controlados (delegaciones). Presupuestos de proveedor y de auditoría: Fase 9; nada se simula aquí."};
+ }
+ if(name==="list_grants"){
+  if(Object.keys(args).length)throw Error("Unexpected arguments");
+  const inventory=historicalPermissionInventory(getFactoryDatabase());
+  return {grants:inventory,provenance:"runtime",note:"Inventario histórico de decisiones de permiso (solo lectura). Los cambios de grants permanecen como operación humana: ninguna herramienta nativa acepta autorización desde argumentos del modelo."};
  }
  throw Error("Unknown or disabled tool");
 }
