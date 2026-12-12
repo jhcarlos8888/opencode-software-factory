@@ -277,11 +277,15 @@ async function runClaudeReal(runId:string,agentId:string,args:Record<string,unkn
    command={file:spec.file,args:spec.args};spawnEnv={};
    appendSandboxReceipt(explicitReal,{kind:"delegate-claude-real",agentId,model:agent.modelId,projectPath:projectReal,access:sandboxGrant.access,network:sandboxGrant.network,unshareNet:spec.unshareNet,envKeys:spec.envKeys,binary:process.execPath,grantId:sandboxGrant.id,executorRoot:spec.executorRoot});
   }
-  // Paridad MCP (Misión III §7): Context7 adjunto por agente en el hijo SDK
-  // SOLO con grant loopback-only (con network=none el hijo no tiene red y el
-  // servidor HTTP sería inalcanzable: no se adjunta). Playwright/REA no se
-  // adjuntan al hijo: el sandbox no enlaza el caché de navegadores ni el
-  // runtime REA del host (frontera documentada en 16/17-mision-iii).
+  // Paridad MCP (Misión III §7): Context7 se ADJUNTA por agente en el hijo
+  // SDK salvo grant network=none (sin red sería inalcanzable). Evidencia
+  // 2026-12-12: el adjunto no rompe la delegación (modo real, uso conocido),
+  // pero el modelo hijo Ember no llegó a despachar la herramienta MCP en
+  // ninguna corrida (toolsUsed solo Glob/Read/Grep; comportamiento de
+  // exposición del SDK no resuelto) — su certificación vigente es en
+  // coordinador/subagentes del plugin, NO en hijos delegados. Playwright/REA
+  // tampoco se adjuntan al hijo: el sandbox no enlaza el caché de navegadores
+  // ni el runtime REA del host (fronteras en 17-mision-iii).
   const CONTEXT7_AGENTS=new Set(["architect","build","implementer","reviewer","reverse","tester"]);
   const attachContext7=CONTEXT7_AGENTS.has(agentId)&&sandboxGrant?.network!=="none";
   const context7Tools=["mcp__context7__resolve-library-id","mcp__context7__query-docs"];

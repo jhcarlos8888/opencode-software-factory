@@ -98,7 +98,12 @@ export async function runClaudeNative(req:ClaudeNativeRequest,queryFn?:ClaudeQue
    const claudeExe=resolveClaudeExecutable();
    const stream=sdkQuery({prompt,options:{
     model:r.modelId,cwd:r.cwd,tools:r.tools,disallowedTools:r.disallowedTools,
-    allowedTools:r.tools,permissionMode:readOnly?"plan":"dontAsk",abortController:ac,
+    // Read-only: tools cerradas (sin Write/Edit/Bash; solo MCP adjuntos
+    // explícitos) + sandbox RO del padre. permissionMode "default" (no
+    // "plan"): el modo plan impide EJECUTAR incluso lecturas MCP adjuntas
+    // (Context7 verificado 2026-12-12: el hijo solo narraba el plan); la
+    // clausura real la dan allowedTools + sandbox + validación post-hoc.
+    allowedTools:r.tools,permissionMode:readOnly?"default":"dontAsk",abortController:ac,
     env:sdkChildEnv(),settingSources:[],skills:[],maxTurns:25,
     ...(req.mcpServers?{mcpServers:req.mcpServers}:{}),
     ...(claudeExe?{pathToClaudeCodeExecutable:claudeExe}:{}),

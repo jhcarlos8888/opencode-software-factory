@@ -114,6 +114,12 @@ export function buildSandboxCommand(opts:{binary:string;args:string[];projectPat
  const a:string[]=["--die-with-parent","--new-session","--unshare-user","--unshare-pid","--unshare-uts","--hostname","factory-sandbox","--clearenv"];
  if(effectiveUnshareNet)a.push("--unshare-net");
  for(const dir of ["/usr","/bin","/lib","/lib64"]){if(existsSync(dir))a.push("--ro-bind",dir,dir);}
+ // /etc solo lectura: resolv.conf + certificados TLS del sistema. Sin él,
+ // DNS/TLS externos fallan dentro del sandbox (EAI_AGAIN verificado con
+ // Context7 adjunto al hijo delegado) aunque la red esté compartida
+ // (grant loopback-only). No añade egress: la red ya era la del host en
+ // ese modo; solo hace funcional la infraestructura (DNS/certificados).
+ if(existsSync("/etc"))a.push("--ro-bind","/etc","/etc");
  a.push("--proc","/proc","--dev","/dev","--tmpfs","/tmp");
  const bindMode=opts.grant.access==="rw"?"--bind":"--ro-bind";
  a.push(bindMode,projectCanon,projectCanon);
