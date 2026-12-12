@@ -12,8 +12,8 @@ Fecha: 2026-12-11. Estado tras las rutas productivas (commits hasta el cierre de
 
 ### Motor Claude en las rutas productivas
 
-- **Evidencia técnica**: el invocador productivo del backend para el motor claude vive en `execution.ts` (`createSecurityAuditInvoker`, acoplado a `RuntimeState` y a `@anthropic-ai/claude-agent-sdk`). Las rutas nativas actuales (`audit_run_real`, `audit_remediation_real`) ejecutan el motor OpenCode con cliente propio y devuelven `failed` con `providerError:{kind:"claude_engine_not_implemented_productively"}` para solicitudes del motor claude fuera del modo contrato (fail-closed; el run queda incomplete, nunca se silencia).
-- **Desbloqueo**: portar el adaptador SDK (o autorizar su consumo) — registrado como el hueco de integración restante.
+- **Estado 2026-12-12 (superado parcialmente; ver `13-…md`)**: la delegación Claude productiva ya existe vía subproceso SDK/CLI contra el gateway FAMR loopback (`FACTORY_NATIVE_CLAUDE_REAL=1` + URL loopback + presupuesto ≤ pref; credencial efímera; reserva única en el gateway; identidad normalizada). La invocación del SDK **en proceso** con credenciales ambientales fue eliminada a propósito (saltaba FAMR y filtraba credenciales generales): sin gateway ni módulo de contrato explícito, el motor Claude es fail-closed (`claude_gateway_required`). Verificado: contrato, sintético con CLI real y 1 ejecución real gratuita (OpenRouter). El invocador del backend `execution.ts`/`createSecurityAuditInvoker` sigue acoplado a RuntimeState (hueco histórico ya no bloqueante para la ruta nativa).
+- **Limitación restante**: la revalidación focalizada de remediación con verificadores Claude exige contrato o identidad vía gateway por intento; sin ellos permanece fail-closed. La certificación integral del motor Claude sigue pendiente (Fase F).
 
 ### Sandbox bwrap
 

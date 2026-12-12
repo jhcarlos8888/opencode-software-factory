@@ -5,8 +5,8 @@ disable-model-invocation: true
 allowed-tools: mcp__plugin_factory_router__router_status
 ---
 
-# /factory:gateway — Gateway Anthropic Messages (aislado, fase 2)
+# /factory:gateway — Gateway Anthropic Messages (aislado, loopback)
 
-1. Llama `router_status` y resume: gateway = servidor HTTP mínimo en loopback (`runtime/gateway.mjs`) con autenticación Bearer del operador, upstream único autorizado por entorno y lista cerrada de modelos; prefijos `opencode/` denegados por defecto (OpenCode Free no es upstream de Claude Code).
-2. El arranque es del OPERADOR en su terminal (env: `FACTORY_GATEWAY_TOKEN`, `FACTORY_GATEWAY_UPSTREAM_BASE`, `FACTORY_GATEWAY_UPSTREAM_KEY_ENV`, `FACTORY_GATEWAY_MODELS`, `FACTORY_GATEWAY_PORT`); jamás lo arranques tú ni modifiques `~/.claude/settings.json`.
-3. Estado honesto: verificado por contrato contra upstream local falso (tool_use/tool_result tipados sin inventar llamadas, streaming SSE, errores 429/401, cancelación por desconexión). Ningún proveedor real verificado en esta fase: no afirmes compatibilidad real.
+1. Llama `router_status` y resume: gateway = servidor HTTP en loopback (`runtime/gateway.mjs`) iniciado SOLO por el operador; credenciales de ejecución por invocación (hash en BD, revocables) cuando hay registro; delegación Claude productiva vía `FACTORY_NATIVE_CLAUDE_REAL` + `FACTORY_NATIVE_CLAUDE_GATEWAY_URL` (loopback) + presupuesto ≤ pref (reserva única en el gateway, sin doble reserva).
+2. Variables del operador al arrancar el gateway (valores jamás por argumentos del modelo): `FACTORY_GATEWAY_TOKEN`, `FACTORY_GATEWAY_STATE_DIR`, `FACTORY_GATEWAY_REQUIRE_REGISTRY=1`, `FACTORY_GATEWAY_PROVIDERS`, `FACTORY_GATEWAY_UPSTREAM_<P>` (base por proveedor), `FACTORY_GATEWAY_PROTOCOL_<P>` (`anthropic|openai`), `FACTORY_GATEWAY_KEYENV_<P>` (NOMBRE de la env con la clave, p. ej. `OPENROUTER_API_KEY` desde `~/.config/software-factory/secrets/providers.env`), `FACTORY_GATEWAY_MODELS` (ids exactos permitidos), `FACTORY_GATEWAY_FALLBACKS`, `FACTORY_GATEWAY_PORT`. Jamás lo arranques tú ni modifiques `~/.claude/settings.json`.
+3. Estado honesto: verificado por contrato y contra upstream sintético (streaming SSE, herramientas, failover pre-respuesta, cooldown 429, errores con extracto upstream) y con inferencia real acotada contra OpenRouter `meta/muse-ember-1.1:free` (precio 0 verificado en vivo; ver docs/claude-native-factory/13-…md). Otros proveedores: Groq transporte Node OK (tools vía gateway pendientes), NVIDIA solo catálogo. Ninguna certificación integral declarada.
