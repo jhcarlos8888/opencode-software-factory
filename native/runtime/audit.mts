@@ -7,7 +7,7 @@ import {tmpdir} from "node:os";
 import {spawn,type ChildProcess} from "node:child_process";
 import {createServer as netServer} from "node:net";
 import {request as httpRequest} from "node:http";
-import {routerGuard} from "./router-guard.mjs";
+import {routerGuard,routerReserve,routerSettle} from "./router-guard.mjs";
 import {runClaudeNative} from "./claude-adapter.mjs";
 
 // Fase 9 — flujo especializado de auditoría de seguridad, NATIVO.
@@ -33,6 +33,7 @@ if(explicitReal!==explicitStateDir)throw Error("FACTORY_STATE_DIR contiene enlac
 const activeReal=(()=>{try{return realpathSync(ACTIVE_STATE_ROOT);}catch{return ACTIVE_STATE_ROOT;}})();
 const SEP=resolve("/");
 if(explicitReal===activeReal||explicitReal.startsWith(activeReal+SEP)||activeReal.startsWith(explicitReal+SEP))throw Error("FACTORY_STATE_DIR se solapa con el estado activo de la fábrica; audit se niega (fail-closed).");
+const famrDbPath=join(explicitReal,"control-center","control-center.sqlite");
 const {getFactoryDatabase,createExecutionRecords,updateExecutionRun,updateExecutionAgent,appendExecutionAgent,getExecutionSnapshot,listAssignments}=await import("../../control-center/src/api/database.js");
 const {runSecurityAuditOrchestrator}=await import("../../control-center/src/api/security-audit-orchestrator.js");
 const {getSecurityAuditRun,updateSecurityAuditRunStatus,listSecurityAuditFindings,createSecurityAuditRemediation,transitionSecurityAuditRemediation}=await import("../../control-center/src/api/security-audit-persistence.js");
@@ -102,7 +103,7 @@ const SPECIALIST_IDS=new Set(["architect","build","implementer","reverse","revie
 // real: ruta productiva sin override, contra el motor real autorizado.
 // El certificador productivo exige artefacto mode=real sin binario de contrato;
 // su ausencia o inconsistencia bloquea (fail-closed).
-interface ExecutionModeArtifact{kind:"simulation"|"contract-test"|"real";recordedAt:string;contractBinary:boolean;budgetTokens:number|null;tokensUsed:number|null;runId:string}
+interface ExecutionModeArtifact{kind:"simulation"|"contract-test"|"real";recordedAt:string;contractBinary:boolean;budgetTokens:number|null;tokensUsed:number|null;unknownUsageTurns?:number;runId:string}
 function persistExecutionMode(runId:string,projectPath:string,artifact:ExecutionModeArtifact):void{
  const layout=resolveSecurityAuditRunDirectory(runId,projectPath);
  writeFileSync(join(layout.runDir,"native-execution-mode.json"),JSON.stringify(artifact)+"\n",{mode:0o600});
@@ -255,10 +256,26 @@ async function call(name:unknown,a:unknown){
   const childEnv=await prepareFactoryOpenCodeEnvironment(explicitReal);
   let server:ServerHandle|null=null;
   let tokensUsed=0;
-  const usageLog:{agent:string;model:string;turnTokens:number;total:number}[]=[];
+  let unknownReservedTokens=0; // C: consumo desconocido jamás es 0: se conserva el máximo reservado
+  let unknownUsageTurns=0;
+  const usageLog:{agent:string;model:string;turnTokens:number|null;total:number}[]=[];
   try{
+   const runId=(contractBinary?"contract-":"real-")+randomUUID();
    const invoker:SecurityAuditAgentInvoker={
     async invoke(request){
+     // B: resolver política → elegibilidad (núcleo único) → reserva, ANTES de
+     // invocar a cualquier proveedor (OpenCode o Claude SDK). Sin guard ⇒ no
+     // hay invocación: el turno nace fallido con kind famr_blocked.
+     const guard=routerGuard({dbPath:famrDbPath,threadId:runId,agentId:request.agentId,engine:request.engine,exactModelId:request.modelId,provenance:contractBinary?"audit-contract-test":"audit-runtime"});
+     if(!guard.allowed){
+      return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:null,handoffId:request.handoffId,status:"failed",output:"",startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:{kind:"famr_blocked",status:null}};
+     }
+     const reserveAmount=Math.max(1,Math.floor(budgetTokens/Math.max(1,budget.maxInvocations)));
+     let famrSettled=false;
+     const famrSettle=(u:{inputTokens:number;outputTokens:number}|null)=>{if(guard.decisionId!=null&&!famrSettled){famrSettled=true;routerSettle(famrDbPath,guard.decisionId,u);}};
+     if(guard.decisionId!=null&&!routerReserve(famrDbPath,guard.decisionId,runId,request.agentId,reserveAmount,guard.prefMaxTokensPerRun??budgetTokens)){
+      return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:null,handoffId:request.handoffId,status:"failed",output:"",startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:{kind:"famr_budget_reserve_rejected",status:null}};
+     }
      if(request.engine==="claude"&&(!CONTRACT_BINARY||process.env.FACTORY_NATIVE_CLAUDE_QUERY_MODULE)){
       const startedAt=new Date().toISOString();
       try{
@@ -266,17 +283,27 @@ async function call(name:unknown,a:unknown){
        let queryFn:Parameters<typeof runClaudeNative>[1];
        if(queryModule){const mod=await import(queryModule) as {queryClaudeNative?:unknown};if(typeof mod.queryClaudeNative==="function")queryFn=mod.queryClaudeNative as typeof queryFn;}
        const r=await runClaudeNative({prompt:request.prompt,modelId:request.modelId,cwd:projectPath,permissionProfile:"read-only"},queryFn);
-       if(r.observedModelId!==null&&r.observedModelId!==request.modelId)throw Error("identity_mismatch: observado="+r.observedModelId+" solicitado="+request.modelId);
-       const turnTokens=r.usageKnown&&r.usage?(Number(r.usage.inputTokens)+Number(r.usage.outputTokens)):0;
-       tokensUsed+=turnTokens;
-       usageLog.push({agent:request.agentId,model:request.modelId,turnTokens,total:tokensUsed});
-       if(tokensUsed>budgetTokens)throw Error("presupuesto_excedido: uso acumulado "+tokensUsed+" tokens > tope autorizado "+budgetTokens);
+       if(r.observedModelId===null)throw Error("identity_unknown: el adaptador no observó la identidad del modelo; identidad ausente no es verificación");
+       if(r.observedModelId!==request.modelId)throw Error("identity_mismatch: observado="+r.observedModelId+" solicitado="+request.modelId);
+       // C: sin usage conocido NO se contabiliza 0: la reserva se liquida
+       // settled_unknown y se conserva su máximo en el acumulado conservador.
+       if(r.usageKnown&&r.usage){
+        famrSettle({inputTokens:Number(r.usage.inputTokens),outputTokens:Number(r.usage.outputTokens)});
+        const tt=Number(r.usage.inputTokens)+Number(r.usage.outputTokens);tokensUsed+=tt;
+        usageLog.push({agent:request.agentId,model:request.modelId,turnTokens:tt,total:tokensUsed+unknownReservedTokens});
+       }else{
+        famrSettle(null);unknownUsageTurns++;unknownReservedTokens+=reserveAmount;
+        usageLog.push({agent:request.agentId,model:request.modelId,turnTokens:null,total:tokensUsed+unknownReservedTokens});
+       }
+       if(tokensUsed+unknownReservedTokens>budgetTokens)throw Error("presupuesto_excedido: uso acumulado conservador "+(tokensUsed+unknownReservedTokens)+" tokens > tope autorizado "+budgetTokens);
        return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:r.sessionId,handoffId:request.handoffId,status:"succeeded",output:r.text,startedAt,finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:null};
       }catch(e){
-       const kind=e instanceof Error&&e.message==="cancelled"?"cancelled":(e instanceof Error&&e.message.startsWith("identity_mismatch")?"claude_identity_mismatch":"claude_engine_not_implemented_productively");
+       famrSettle(null);
+       const kind=e instanceof Error&&e.message==="cancelled"?"cancelled":(e instanceof Error&&e.message.startsWith("identity_mismatch")?"claude_identity_mismatch":e instanceof Error&&e.message.startsWith("identity_unknown")?"claude_identity_unknown":e instanceof Error&&e.message.startsWith("presupuesto_excedido")?"budget_exceeded":"claude_engine_not_implemented_productively");
        return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:null,handoffId:request.handoffId,status:"failed",output:"",startedAt,finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:{kind,status:null}};
       }
      }
+     try{
      if(!server)server=await startOpenCodeServer(binary!,childEnv,invocationTimeoutMs);
      const slash=request.modelId.indexOf("/");
      if(slash<=0||slash===request.modelId.length-1)throw Error("Modelo sin formato proveedor/modelo: "+request.modelId);
@@ -291,14 +318,16 @@ async function call(name:unknown,a:unknown){
      validateOpenCodeTurnResult(text,messages,{rejectedPermission:false});
      const after=await server.req("GET","/api/session/"+encodeURIComponent(sessionId),undefined,5000).catch(()=>null);
      const usage=(after&&typeof after==="object"&&(after as {data?:{usage?:{input?:unknown;output?:unknown}}}).data?(after as {data:{usage?:{input?:unknown;output?:unknown}}}).data.usage:null)??null;
-     const turnTokens=Number(usage?.input??0)+Number(usage?.output??0);
-     tokensUsed+=turnTokens;
-     usageLog.push({agent:request.agentId,model:request.modelId,turnTokens,total:tokensUsed});
-     if(tokensUsed>budgetTokens)throw Error("presupuesto_excedido: uso acumulado "+tokensUsed+" tokens > tope autorizado "+budgetTokens);
+     const usageKnown=Boolean(usage&&typeof usage.input==="number"&&typeof usage.output==="number"&&Number.isFinite(usage.input)&&Number.isFinite(usage.output));
+     let turnTokens:number|null=null;
+     if(usageKnown&&usage){famrSettle({inputTokens:Number(usage.input),outputTokens:Number(usage.output)});turnTokens=Number(usage.input)+Number(usage.output);tokensUsed+=turnTokens;}
+     else{famrSettle(null);unknownUsageTurns++;unknownReservedTokens+=reserveAmount;}
+     usageLog.push({agent:request.agentId,model:request.modelId,turnTokens,total:tokensUsed+unknownReservedTokens});
+     if(tokensUsed+unknownReservedTokens>budgetTokens)throw Error("presupuesto_excedido: uso acumulado conservador "+(tokensUsed+unknownReservedTokens)+" tokens > tope autorizado "+budgetTokens);
      return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId,handoffId:request.handoffId,status:"succeeded",output:text,startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:null};
+     }catch(e){famrSettle(null);throw e;}
     }
    };
-   const runId=(contractBinary?"contract-":"real-")+randomUUID();
    const db=getFactoryDatabase();
    const cancelled=()=>{try{const row=getSecurityAuditRun(db,runId);return row?.runStatus==="incomplete"&&row.incompleteReason==="cancelled_by_user";}catch{return false;}};
    const logs:{area:string;kind:string;message:string}[]=[];
@@ -308,9 +337,9 @@ async function call(name:unknown,a:unknown){
    );
    // A1: modalidad persistida por el runtime junto al run; contract-test jamás
    // es evidencia productiva y el certificador lo rechaza siempre.
-   const mode:ExecutionModeArtifact={kind:contractBinary?"contract-test":"real",recordedAt:new Date().toISOString(),contractBinary,budgetTokens,tokensUsed,runId:outcome.runId};
+   const mode:ExecutionModeArtifact={kind:contractBinary?"contract-test":"real",recordedAt:new Date().toISOString(),contractBinary,budgetTokens,tokensUsed:tokensUsed+unknownReservedTokens,unknownUsageTurns,runId:outcome.runId};
    try{persistExecutionMode(outcome.runId,projectPath,mode);}catch{/* sin artefacto => el certificador bloquea (fail-closed) */}
-   return {executionMode:mode.kind,runId:outcome.runId,status:outcome.status,incompleteReason:outcome.incompleteReason,phasesComplete:outcome.phasesComplete,pendingUnits:outcome.pendingUnits,unvalidatedFingerprints:outcome.unvalidatedFingerprints,ledgerValidator:outcome.ledgerValidator,findingsValidator:outcome.findingsValidator,invocations:usageLog.length,budgetTokens,tokensUsed,usageTail:usageLog.slice(-10),provenance:mode.kind,note:mode.kind==="real"?"Auditoría ejecutada por la ruta productiva contra el motor OpenCode real bajo gates (autorización humana, perfil, presupuesto). Los hallazgos provienen del motor; usa evaluate_certification.":"PRUEBA DE CONTRATO: ruta productiva ejercida contra binario de contrato del operador de pruebas; demuestra el cableado, NO evidencia productiva. El certificador la rechazará siempre.",logsTail:logs.slice(-10)};
+   return {executionMode:mode.kind,runId:outcome.runId,status:outcome.status,incompleteReason:outcome.incompleteReason,phasesComplete:outcome.phasesComplete,pendingUnits:outcome.pendingUnits,unvalidatedFingerprints:outcome.unvalidatedFingerprints,ledgerValidator:outcome.ledgerValidator,findingsValidator:outcome.findingsValidator,invocations:usageLog.length,budgetTokens,tokensUsed:tokensUsed+unknownReservedTokens,unknownUsageTurns,usageTail:usageLog.slice(-10),provenance:mode.kind,note:mode.kind==="real"?"Auditoría ejecutada por la ruta productiva contra el motor OpenCode real bajo gates (autorización humana, perfil, presupuesto). Los hallazgos provienen del motor; usa evaluate_certification.":"PRUEBA DE CONTRATO: ruta productiva ejercida contra binario de contrato del operador de pruebas; demuestra el cableado, NO evidencia productiva. El certificador la rechazará siempre.",logsTail:logs.slice(-10)};
   }finally{
    server?.kill();
   }
@@ -402,7 +431,26 @@ async function call(name:unknown,a:unknown){
     plan,
     originalRecord:finding.payload,
     invoke:async request=>{
+     // B: remediación/revalidación con la misma guardia+reserva que la
+     // auditoría principal; modelo inelegible ⇒ jamás se toca el proveedor.
+     const remGuard=routerGuard({dbPath:famrDbPath,threadId:focusedExecutionRunId,agentId:request.verifier.agentId,engine:request.verifier.engine,exactModelId:request.verifier.modelId,provenance:"audit-remediation-runtime"});
+     let remDecisionId:number|null=null;
+     if(remGuard.allowed&&remGuard.decisionId!=null){
+      const remReserve=Math.max(1,Math.floor(budgetTokens/8));
+      if(!routerReserve(famrDbPath,remGuard.decisionId,focusedExecutionRunId,request.verifier.agentId,remReserve,remGuard.prefMaxTokensPerRun??budgetTokens)){
+       remGuard.allowed=false;remGuard.reason="FAMR: reserva presupuestaria rechazada en remediación";
+      }else remDecisionId=remGuard.decisionId;
+     }
+     if(!remGuard.allowed){
+      appendExecutionAgent({id:request.instanceId,runId:focusedExecutionRunId,agentId:request.verifier.agentId,engine:request.verifier.engine,modelId:request.verifier.modelId,permissionProfile:"read-only",status:"queued"});
+      chargeFocusedVerificationAttempt(db,focusedExecutionRunId,request);
+      updateExecutionAgent(request.instanceId,{status:"failed"});
+      const blockedResult={instanceId:request.instanceId,agentRunId:request.instanceId,handoffId:"FH-"+randomUUID(),sessionId:null,verifier:request.verifier,status:"failed" as const,output:""};
+      recordFocusedEngineResult(db,focusedExecutionRunId,blockedResult);
+      return blockedResult;
+     }
      if(request.verifier.engine==="claude"&&!CONTRACT_BINARY){
+      if(remDecisionId!=null)routerSettle(famrDbPath,remDecisionId,null);
       appendExecutionAgent({id:request.instanceId,runId:focusedExecutionRunId,agentId:request.verifier.agentId,engine:request.verifier.engine,modelId:request.verifier.modelId,permissionProfile:"read-only",status:"queued"});
       chargeFocusedVerificationAttempt(db,focusedExecutionRunId,request);
       updateExecutionAgent(request.instanceId,{status:"failed"});
@@ -422,6 +470,9 @@ async function call(name:unknown,a:unknown){
      const messages=await server.req("GET","/api/session/"+encodeURIComponent(sessionId)+"/message");
      const text=extractCanonicalOpenCodeAssistantText(messages)??"";
      validateOpenCodeTurnResult(text,messages,{rejectedPermission:false});
+     // Sin telemetría de consumo en esta ruta: liquidación conservadora
+     // settled_unknown (jamás 0 inventado).
+     if(remDecisionId!=null)routerSettle(famrDbPath,remDecisionId,null);
      // Evidencia NATIVA de lectura: el runtime lee las líneas citadas por el
      // verificador y registra sus hashes reales; si una cita no corresponde a
      // un archivo/línea real dentro de las rutas permitidas, no hay evidencia

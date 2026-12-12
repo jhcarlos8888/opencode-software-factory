@@ -658,7 +658,7 @@ class Pilot(unittest.TestCase):
             fixture="opencode-go/deepseek-v4.1-flash\nopenrouter/meta/muse-ember-1.1:free\ngroq/openai/gpt-oss-120b\nnvidia/z-ai/glm-5.3-flash\nlmstudio/qwen-local\n"
             disc=body(rpc("router.mjs",[tool(1,"discover_catalog",{"output":fixture})],ROOT,env)[0])
             self.assertEqual(disc["models"],5)
-            elig={"priceVerifiedAt":"2026-12-01","toolsVerified":True,"privacyReviewed":True,"termsReviewed":True}
+            elig={"priceVerifiedAt":"2026-12-01","toolsVerified":True,"privacyReviewed":True,"termsReviewed":True,"quotaVerifiedAt":"2026-12-01","additionalBillingBlocked":True}
             payload={"version":1,"favorites":[],"assignments":[],
              "providers":[
               {"providerId":"opencode-go","harness":"opencode","kind":"subscription","privacy":"cloud","connectionRef":"env:FAKE_GO","enabled":True},
@@ -667,7 +667,7 @@ class Pilot(unittest.TestCase):
               {"providerId":"nvidia","harness":"opencode","kind":"free","privacy":"cloud","connectionRef":"env:FAKE_NV","enabled":True},
               {"providerId":"lmstudio","harness":"opencode","kind":"local","privacy":"local","connectionRef":"local:lmstudio","enabled":True}],
              "models":[
-              {"providerId":"opencode-go","modelId":"deepseek-v4.1-flash","exactId":"opencode-go/deepseek-v4.1-flash","costClass":"subscription","quotaKind":"unknown","capabilities":{"tools":True},"eligibility":elig},
+              {"providerId":"opencode-go","modelId":"deepseek-v4.1-flash","exactId":"opencode-go/deepseek-v4.1-flash","costClass":"subscription","quotaKind":"known","quota":{"window":"monthly","units":"tokens"},"capabilities":{"tools":True},"eligibility":elig},
               {"providerId":"groq","modelId":"openai/gpt-oss-120b","exactId":"groq/openai/gpt-oss-120b","costClass":"free","quotaKind":"unknown","capabilities":{},"eligibility":elig},
               {"providerId":"openrouter","modelId":"meta/muse-ember-1.1:free","exactId":"openrouter/meta/muse-ember-1.1:free","costClass":"free","quotaKind":"unknown","capabilities":{"tools":True},"eligibility":elig},
               {"providerId":"nvidia","modelId":"z-ai/glm-5.3-flash","exactId":"nvidia/z-ai/glm-5.3-flash","costClass":"unknown","quotaKind":"unknown","capabilities":{}},
@@ -809,7 +809,7 @@ class Pilot(unittest.TestCase):
             c=sqlite3.connect(os.path.join(dbdir,"control-center.sqlite"))
             c.executescript("""
             CREATE TABLE router_providers(provider_id TEXT PRIMARY KEY,harness TEXT NOT NULL,kind TEXT NOT NULL,privacy TEXT NOT NULL,connection_ref TEXT,enabled INTEGER NOT NULL,updated_at TEXT);
-            CREATE TABLE router_models(provider_id TEXT NOT NULL,model_id TEXT NOT NULL,exact_id TEXT NOT NULL,cost_class TEXT NOT NULL DEFAULT 'free',quota_kind TEXT,capabilities_json TEXT NOT NULL DEFAULT '{}',eligibility_json TEXT NOT NULL DEFAULT '{}',status TEXT NOT NULL DEFAULT 'enabled',cooldown_until TEXT,updated_at TEXT,PRIMARY KEY(provider_id,model_id));
+            CREATE TABLE router_models(provider_id TEXT NOT NULL,model_id TEXT NOT NULL,exact_id TEXT NOT NULL,cost_class TEXT NOT NULL DEFAULT 'free',quota_kind TEXT,capabilities_json TEXT NOT NULL DEFAULT '{}',eligibility_json TEXT NOT NULL DEFAULT '{}',status TEXT NOT NULL DEFAULT 'enabled',cooldown_until TEXT,cost_input_per_1m REAL,cost_output_per_1m REAL,updated_at TEXT,PRIMARY KEY(provider_id,model_id));
             CREATE TABLE router_decisions(id INTEGER PRIMARY KEY AUTOINCREMENT,thread_id TEXT,agent_id TEXT,harness TEXT,policy TEXT,selected_provider TEXT,selected_model TEXT,engine_fallback INTEGER DEFAULT 0,snapshot_json TEXT,created_at TEXT);
             CREATE TABLE router_attempts(id INTEGER PRIMARY KEY AUTOINCREMENT,decision_id INTEGER,provider_id TEXT,model_id TEXT,error_kind TEXT,http_status INTEGER,retry_after_seconds INTEGER,side_effects INTEGER DEFAULT 0,consumption_json TEXT,created_at TEXT);
             CREATE TABLE router_provider_cooldowns(provider_id TEXT,scope_key TEXT,cooldown_until TEXT,reason TEXT,updated_at TEXT,PRIMARY KEY(provider_id,scope_key));
@@ -870,7 +870,8 @@ class Pilot(unittest.TestCase):
                 decs=c.execute("SELECT selected_provider,engine_fallback FROM router_decisions ORDER BY id DESC LIMIT 1").fetchone()
                 c.close()
                 self.assertIn(("groq","http_429",429),atts); self.assertIn(("groq",),cds)  # cuota del PROVEEDOR
-                self.assertEqual(decs,("nvidia",1))
+                self.assertIsNone(decs[0])  # E: la decisión histórica jamás se sobrescribe con el fallback
+                self.assertTrue(any(a[0]=="nvidia" for a in atts))  # el intento exitoso es evidencia independiente
                 # Segunda petición: cooldown de proveedor ⇒ ni siquiera se golpea groq de nuevo
                 code,_,body=gwreq("/v1/messages",{"model":"groq/rate-model","messages":[{"role":"user","content":"hola"}]})
                 self.assertEqual(code,200,body)
@@ -890,7 +891,7 @@ class Pilot(unittest.TestCase):
             rid=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect"]})],ROOT,env)[0])["runId"]
             dbp=os.path.join(d,"control-center","control-center.sqlite")
             c=sqlite3.connect(dbp)
-            c.executescript("CREATE TABLE IF NOT EXISTS router_providers (provider_id TEXT PRIMARY KEY, harness TEXT NOT NULL DEFAULT 'opencode', display_name TEXT, kind TEXT NOT NULL, privacy TEXT NOT NULL DEFAULT 'cloud', connection_ref TEXT, enabled INTEGER NOT NULL DEFAULT 0, notes TEXT, updated_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS router_agent_prefs (agent_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS router_models (provider_id TEXT NOT NULL, model_id TEXT NOT NULL, exact_id TEXT NOT NULL, capabilities_json TEXT NOT NULL DEFAULT '{}', eligibility_json TEXT NOT NULL DEFAULT '{}', cost_class TEXT NOT NULL DEFAULT 'free', quota_kind TEXT, status TEXT NOT NULL DEFAULT 'enabled', cooldown_until TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (provider_id, model_id)); CREATE TABLE IF NOT EXISTS router_provider_cooldowns (provider_id TEXT NOT NULL, scope_key TEXT NOT NULL, cooldown_until TEXT NOT NULL, reason TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (provider_id, scope_key));")
+            c.executescript("CREATE TABLE IF NOT EXISTS router_providers (provider_id TEXT PRIMARY KEY, harness TEXT NOT NULL DEFAULT 'opencode', display_name TEXT, kind TEXT NOT NULL, privacy TEXT NOT NULL DEFAULT 'cloud', connection_ref TEXT, enabled INTEGER NOT NULL DEFAULT 0, notes TEXT, updated_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS router_agent_prefs (agent_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS router_models (provider_id TEXT NOT NULL, model_id TEXT NOT NULL, exact_id TEXT NOT NULL, capabilities_json TEXT NOT NULL DEFAULT '{}', eligibility_json TEXT NOT NULL DEFAULT '{}', cost_class TEXT NOT NULL DEFAULT 'free', quota_kind TEXT, status TEXT NOT NULL DEFAULT 'enabled', cooldown_until TEXT, cost_input_per_1m REAL, cost_output_per_1m REAL, updated_at TEXT NOT NULL, PRIMARY KEY (provider_id, model_id)); CREATE TABLE IF NOT EXISTS router_provider_cooldowns (provider_id TEXT NOT NULL, scope_key TEXT NOT NULL, cooldown_until TEXT NOT NULL, reason TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (provider_id, scope_key));")
             c.execute("INSERT INTO router_providers VALUES ('opencode-go','opencode',NULL,'free','cloud','env:FAKE',1,NULL,'2026-01-01')")
             c.execute("INSERT INTO router_models (provider_id,model_id,exact_id,cost_class,eligibility_json,updated_at) VALUES ('opencode-go','deepseek-v4.1-flash','opencode-go/deepseek-v4.1-flash','free','{\"toolsVerified\":true,\"priceVerifiedAt\":\"2026-12-01\"}','2026-01-01')")
             c.execute("INSERT INTO router_agent_prefs VALUES ('architect',?,?)",(json.dumps({"preferredEngine":"opencode","providerPolicy":"subscription-only"}),"2026-01-01"))
@@ -966,7 +967,7 @@ class Pilot(unittest.TestCase):
             rid=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect"]})],ROOT,env)[0])["runId"]
             dbp=os.path.join(d,"control-center","control-center.sqlite")
             c=sqlite3.connect(dbp)
-            c.executescript("CREATE TABLE IF NOT EXISTS router_providers (provider_id TEXT PRIMARY KEY, harness TEXT NOT NULL DEFAULT 'opencode', display_name TEXT, kind TEXT NOT NULL, privacy TEXT NOT NULL DEFAULT 'cloud', connection_ref TEXT, enabled INTEGER NOT NULL DEFAULT 0, notes TEXT, updated_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS router_agent_prefs (agent_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS router_models (provider_id TEXT NOT NULL, model_id TEXT NOT NULL, exact_id TEXT NOT NULL, capabilities_json TEXT NOT NULL DEFAULT '{}', eligibility_json TEXT NOT NULL DEFAULT '{}', cost_class TEXT NOT NULL DEFAULT 'free', quota_kind TEXT, status TEXT NOT NULL DEFAULT 'enabled', cooldown_until TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (provider_id, model_id)); CREATE TABLE IF NOT EXISTS router_provider_cooldowns (provider_id TEXT NOT NULL, scope_key TEXT NOT NULL, cooldown_until TEXT NOT NULL, reason TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (provider_id, scope_key)); CREATE TABLE IF NOT EXISTS router_budget_reservations (decision_id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, max_tokens INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'reserved', consumption_json TEXT, created_at TEXT NOT NULL, settled_at TEXT);")
+            c.executescript("CREATE TABLE IF NOT EXISTS router_providers (provider_id TEXT PRIMARY KEY, harness TEXT NOT NULL DEFAULT 'opencode', display_name TEXT, kind TEXT NOT NULL, privacy TEXT NOT NULL DEFAULT 'cloud', connection_ref TEXT, enabled INTEGER NOT NULL DEFAULT 0, notes TEXT, updated_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS router_agent_prefs (agent_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS router_models (provider_id TEXT NOT NULL, model_id TEXT NOT NULL, exact_id TEXT NOT NULL, capabilities_json TEXT NOT NULL DEFAULT '{}', eligibility_json TEXT NOT NULL DEFAULT '{}', cost_class TEXT NOT NULL DEFAULT 'free', quota_kind TEXT, status TEXT NOT NULL DEFAULT 'enabled', cooldown_until TEXT, cost_input_per_1m REAL, cost_output_per_1m REAL, updated_at TEXT NOT NULL, PRIMARY KEY (provider_id, model_id)); CREATE TABLE IF NOT EXISTS router_provider_cooldowns (provider_id TEXT NOT NULL, scope_key TEXT NOT NULL, cooldown_until TEXT NOT NULL, reason TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (provider_id, scope_key)); CREATE TABLE IF NOT EXISTS router_budget_reservations (decision_id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, max_tokens INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'reserved', consumption_json TEXT, created_at TEXT NOT NULL, settled_at TEXT);")
             c.execute("INSERT INTO router_providers VALUES ('opencode-go','opencode',NULL,'free','cloud','env:FAKE',1,NULL,'2026-01-01')")
             c.execute("INSERT INTO router_models (provider_id,model_id,exact_id,cost_class,eligibility_json,updated_at) VALUES ('opencode-go','deepseek-v4.1-flash','opencode-go/deepseek-v4.1-flash','free','{\"toolsVerified\":true,\"priceVerifiedAt\":\"2026-12-01\"}','2026-01-01')")
             c.execute("INSERT INTO router_agent_prefs VALUES ('architect',?,?)",(json.dumps({"preferredEngine":"opencode","providerPolicy":"subscription+free","budget":{"maxTokensPerRun":1000}}),"2026-01-01"))
@@ -996,6 +997,262 @@ class Pilot(unittest.TestCase):
             self.assertNotEqual(result.get("status"),"complete",blob)
             self.assertEqual(result.get("incompleteReason"),"provider_unavailable",blob)
             self.assertTrue(all(u["agent"]!="reviewer" for u in result.get("usageTail",[])),blob)  # turno claude rechazado por identidad observada ≠ solicitada
+    def test_eligibility_economic_matrix(self):
+        # A§G1-4: núcleo de elegibilidad económica/privacidad (fixtures directos)
+        script=pathlib.Path(tempfile.mkdtemp(),"core-check.mjs")
+        script.write_text("""
+const {evaluateEligibility}=await import(new URL("file://"+process.env.ROUTER_SELECT_PATH).href);
+const prov=(kind)=>({provider_id:'p1',harness:'any',kind,privacy:'cloud',connection_ref:'env:X',enabled:1});
+const mk=(o)=>({provider_id:'p1',model_id:'m1',exact_id:'p1/m1',capabilities_json:'{}',cost_class:'free',quota_kind:'unknown',status:'enabled',cooldown_until:null,eligibility_json:JSON.stringify({priceVerifiedAt:'2026-12-01',toolsVerified:true}),...o});
+const ctx=(p,policy,cls='public')=>({providers:new Map([['p1',p]]),providerCooldowns:new Set(),at:'2026-12-12T00:00:00Z',harness:'opencode',privacyRequired:'cloud',requiredCapabilities:{},policy,anchorProvider:null,dataClassification:cls});
+const E=(o)=>JSON.stringify({priceVerifiedAt:'2026-12-01',toolsVerified:true,...o});
+const cases={
+ paidFreeOnly:{m:mk({cost_class:'known',cost_input_per_1m:1,cost_output_per_1m:2}),c:ctx(prov('free'),'free-only')},
+ paidSubFree:{m:mk({cost_class:'known',cost_input_per_1m:1,cost_output_per_1m:2}),c:ctx(prov('subscription'),'subscription+free')},
+ paidCustomOk:{m:mk({cost_class:'known',cost_input_per_1m:1,cost_output_per_1m:2}),c:ctx(prov('subscription'),'custom')},
+ expired:{m:mk({eligibility_json:E({priceExpiresAt:'2026-01-01'})}),c:ctx(prov('free'),'free-only')},
+ stale:{m:mk({eligibility_json:JSON.stringify({priceVerifiedAt:'2026-01-01'})}),c:ctx(prov('free'),'free-only')},
+ malformed:{m:mk({eligibility_json:JSON.stringify({priceVerifiedAt:'2026-99-99'})}),c:ctx(prov('free'),'free-only')},
+ future:{m:mk({eligibility_json:JSON.stringify({priceVerifiedAt:'2027-06-01'})}),c:ctx(prov('free'),'free-only')},
+ trains:{m:mk({eligibility_json:E({productionDataAllowed:true,trainsOnData:true,privacyReviewed:true,termsReviewed:true})}),c:ctx(prov('free'),'free-only','confidential')},
+ evalOnly:{m:mk({eligibility_json:E({evaluationOnly:true,productionDataAllowed:true})}),c:ctx(prov('free'),'free-only','internal')},
+ noProd:{m:mk({eligibility_json:E({productionDataAllowed:false})}),c:ctx(prov('free'),'free-only','internal')},
+ termsOff:{m:mk({eligibility_json:E({productionDataAllowed:true,privacyReviewed:false,termsReviewed:true})}),c:ctx(prov('free'),'free-only','confidential')},
+ subQuotaUnknown:{m:mk({cost_class:'subscription',quota_kind:'unknown',eligibility_json:E({quotaVerifiedAt:'2026-12-01',additionalBillingBlocked:true})}),c:ctx(prov('subscription'),'subscription-only')},
+ subOverage:{m:mk({cost_class:'subscription',quota_kind:'known',eligibility_json:E({quotaVerifiedAt:'2026-12-01',additionalBillingBlocked:false})}),c:ctx(prov('subscription'),'subscription-only')},
+ subOk:{m:mk({cost_class:'subscription',quota_kind:'known',eligibility_json:E({quotaVerifiedAt:'2026-12-01',additionalBillingBlocked:true})}),c:ctx(prov('subscription'),'subscription-only')},
+ incoherent:{m:mk({cost_input_per_1m:0.5}),c:ctx(prov('free'),'free-only')},
+ freeOk:{m:mk({}),c:ctx(prov('free'),'free-only')},
+};
+const out={};
+for(const [k,v] of Object.entries(cases))out[k]=evaluateEligibility(v.m,v.c);
+console.log(JSON.stringify(out));
+""")
+        env=dict(os.environ,ROUTER_SELECT_PATH=str(PLUGIN/"runtime"/"router-select.mjs"))
+        r=subprocess.run(["node",str(script)],capture_output=True,text=True,timeout=30,env=env)
+        self.assertEqual(r.returncode,0,r.stderr)
+        out=json.loads(r.stdout)
+        for k in ("paidFreeOnly","paidSubFree","expired","stale","malformed","future","trains","evalOnly","noProd","termsOff","subQuotaUnknown","subOverage","incoherent"):
+            self.assertFalse(out[k]["ok"],k)
+        for k in ("paidCustomOk","subOk","freeOk"):
+            self.assertTrue(out[k]["ok"],k)
+    def _seed_registry(self,dbp,models):
+        c=sqlite3.connect(dbp)
+        c.executescript("CREATE TABLE IF NOT EXISTS router_providers (provider_id TEXT PRIMARY KEY, harness TEXT NOT NULL DEFAULT 'any', display_name TEXT, kind TEXT NOT NULL, privacy TEXT NOT NULL DEFAULT 'cloud', connection_ref TEXT, enabled INTEGER NOT NULL DEFAULT 0, notes TEXT, updated_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS router_agent_prefs (agent_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS router_models (provider_id TEXT NOT NULL, model_id TEXT NOT NULL, exact_id TEXT NOT NULL, capabilities_json TEXT NOT NULL DEFAULT '{}', eligibility_json TEXT NOT NULL DEFAULT '{}', cost_class TEXT NOT NULL DEFAULT 'free', quota_kind TEXT, status TEXT NOT NULL DEFAULT 'enabled', cooldown_until TEXT, cost_input_per_1m REAL, cost_output_per_1m REAL, updated_at TEXT NOT NULL, PRIMARY KEY (provider_id, model_id)); CREATE TABLE IF NOT EXISTS router_provider_cooldowns (provider_id TEXT NOT NULL, scope_key TEXT NOT NULL, cooldown_until TEXT NOT NULL, reason TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (provider_id, scope_key)); CREATE TABLE IF NOT EXISTS router_budget_reservations (decision_id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, max_tokens INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'reserved', consumption_json TEXT, created_at TEXT NOT NULL, settled_at TEXT); CREATE TABLE IF NOT EXISTS router_decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT, agent_id TEXT, harness TEXT, policy TEXT, selected_provider TEXT, selected_model TEXT, engine_fallback INTEGER DEFAULT 0, snapshot_json TEXT, created_at TEXT);")
+        now="2026-01-01T00:00:00"
+        provs={m[0] for m in models}
+        for pv in provs:
+            c.execute("INSERT OR IGNORE INTO router_providers VALUES (?,'any',NULL,'free','cloud','env:FAKE',1,NULL,?)",(pv,now))
+        for (pv,mid,cc,status,elig) in models:
+            c.execute("INSERT OR REPLACE INTO router_models (provider_id,model_id,exact_id,cost_class,status,eligibility_json,updated_at) VALUES (?,?,?,?,?,?,?)",(pv,mid,f"{pv}/{mid}",cc,status,json.dumps(elig),now))
+        c.commit(); c.close()
+    def test_audit_ineligible_does_not_invoke(self):
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        with tempfile.TemporaryDirectory() as d:
+            fixture=os.path.join(d,"proj"); os.makedirs(os.path.join(fixture,"src","api"))
+            pathlib.Path(fixture,"src","api","handler.ts").write_text("export const handle = () => 1;\n")
+            marker=os.path.join(d,"claude-invoked.txt")
+            qmod=pathlib.Path(d,"query.mjs")
+            qmod.write_text(f"import {{appendFileSync}} from 'node:fs';\nexport async function queryClaudeNative(req){{ appendFileSync({json.dumps(marker)!r},'x'); return {{text:'{{}}',usage:{{inputTokens:1,outputTokens:1}},observedModelId:req.modelId,toolsUsed:[],events:[]}}; }}\n")
+            env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_AUDIT_REAL="1",FACTORY_NATIVE_AUDIT_BUDGET_TOKENS="1000000",FACTORY_NATIVE_AUDIT_REAL_BINARY=mock,FACTORY_NATIVE_AUDIT_INVOCATION_TIMEOUT_MS="30000",FACTORY_NATIVE_CLAUDE_QUERY_MODULE=str(qmod))
+            rpc("audit.mjs",[tool(1,"audit_status",{})],fixture,env)
+            dbp=os.path.join(d,"control-center","control-center.sqlite")
+            db=sqlite3.connect(dbp)
+            db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES ('reviewer','claude','anthropic/claude-sonnet-4-5','read-only','manual',1,datetime('now'))")
+            for agent in ("architect","build","implementer","tester","reverse","cloud-arbiter"):
+                db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES (?,'opencode','opencode-go/deepseek-v4.1-flash','read-only','manual',1,datetime('now'))",(agent,))
+            db.commit(); db.close()
+            # Registro: el modelo claude del reviewer está DESHABILITADO ⇒ guardia bloquea sin invocar
+            self._seed_registry(dbp,[("anthropic","claude-sonnet-4-5","free","disabled",{"toolsVerified":True,"priceVerifiedAt":"2026-12-01"}),("opencode-go","deepseek-v4.1-flash","free","enabled",{"toolsVerified":True,"priceVerifiedAt":"2026-12-01"})])
+            r=rpc("audit.mjs",[tool(1,"audit_run_real",{"profile":"quick","scopePaths":["src/api"]})],fixture,env)
+            result=body(r[0])
+            self.assertNotEqual(result.get("status"),"complete",json.dumps(result)[:400])
+            self.assertFalse(os.path.exists(marker))  # el proveedor Claude jamás fue invocado
+            c=sqlite3.connect(dbp)
+            blocked=c.execute("SELECT COUNT(*) FROM router_decisions WHERE agent_id='reviewer' AND selected_provider IS NULL").fetchone()[0]
+            c.close()
+            self.assertGreater(blocked,0)
+    def test_remediation_ineligible_does_not_invoke(self):
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        with tempfile.TemporaryDirectory() as d:
+            fixture=os.path.join(d,"proj")
+            os.makedirs(os.path.join(fixture,"src","api")); os.makedirs(os.path.join(fixture,"src","lib"))
+            pathlib.Path(fixture,"src","api","handler.ts").write_text("export const handle = () => 1;\n")
+            pathlib.Path(fixture,"src","lib","index.ts").write_text("export const lib = () => 3;\n")
+            pathlib.Path(fixture,"README.md").write_text("readme\n")
+            env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_AUDIT_REAL="1",FACTORY_NATIVE_AUDIT_BUDGET_TOKENS="1000000",FACTORY_NATIVE_AUDIT_REAL_BINARY=mock,FACTORY_NATIVE_AUDIT_INVOCATION_TIMEOUT_MS="30000")
+            rpc("audit.mjs",[tool(1,"audit_status",{})],fixture,env)
+            dbp=os.path.join(d,"control-center","control-center.sqlite")
+            db=sqlite3.connect(dbp)
+            db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES ('reviewer','claude','anthropic/claude-sonnet-4-5','read-only','manual',1,datetime('now'))")
+            for agent in ("architect","build","implementer","tester","reverse","cloud-arbiter"):
+                db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES (?,'opencode','opencode-go/deepseek-v4.1-flash','read-only','manual',1,datetime('now'))",(agent,))
+            db.commit(); db.close()
+            r=body(rpc("audit.mjs",[tool(1,"audit_run_real",{"profile":"quick","scopePaths":["src/api","src/lib"]})],fixture,env)[0])
+            self.assertEqual(r["status"],"complete",r.get("incompleteReason"))
+            run_id=r["runId"]
+            c=sqlite3.connect(dbp); row=c.execute("SELECT fingerprint FROM security_audit_findings WHERE run_id=? AND verdict='confirmed' LIMIT 1",(run_id,)).fetchone(); c.close()
+            self.assertIsNotNone(row)
+            pathlib.Path(fixture,"src","api","handler.ts").write_text("export const handle = () => { verifyOwnershipOrReject(); return 1; };\n")
+            # Ahora TODOS los modelos del roster quedan inelegibles en el registro
+            self._seed_registry(dbp,[("anthropic","claude-sonnet-4-5","free","disabled",{"toolsVerified":True,"priceVerifiedAt":"2026-12-01"}),("opencode-go","deepseek-v4.1-flash","free","disabled",{"toolsVerified":True,"priceVerifiedAt":"2026-12-01"})])
+            rem=body(rpc("audit.mjs",[tool(1,"audit_remediation_real",{"auditRunId":run_id,"fingerprint":row[0]})],fixture,env)[0])
+            self.assertNotIn(rem.get("focusedStatus"),("evidence_ready","still_present"),rem)
+            self.assertEqual(rem.get("remediationState"),"in_progress",rem)
+            c=sqlite3.connect(dbp)
+            blocked=c.execute("SELECT COUNT(*) FROM router_decisions WHERE selected_provider IS NULL AND snapshot_json LIKE '%audit-remediation-runtime%'").fetchone()[0]
+            c.close()
+            self.assertGreater(blocked,0)  # evidencia: la guardia bloqueó antes de invocar
+    def test_famr_gateway_budgets_and_fallbacks(self):
+        import socket,urllib.request,urllib.error,threading,time
+        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        with tempfile.TemporaryDirectory() as d:
+            elig={"toolsVerified":True,"priceVerifiedAt":"2026-12-01","quotaVerifiedAt":"2026-12-01","additionalBillingBlocked":True}
+            hits={"a":0,"b":0}
+            def make_up(name):
+                class Up(BaseHTTPRequestHandler):
+                    def log_message(self,*a): pass
+                    def do_POST(self):
+                        hits[name]+=1
+                        body=json.loads(self.rfile.read(int(self.headers.get("content-length",0))))
+                        model=str(body.get("model",""))
+                        if "slow" in model: time.sleep(2.5)
+                        if "rate" in model:
+                            self.send_response(429); self.send_header("retry-after","7"); self.end_headers(); self.wfile.write(b'{"e":1}'); return
+                        self.send_response(200); self.send_header("content-type","application/json"); self.end_headers()
+                        if "nousage" in model:
+                            self.wfile.write(json.dumps({"choices":[{"message":{"content":"x"},"finish_reason":"stop"}]}).encode()); return
+                        self.wfile.write(json.dumps({"model":"observed-model-x","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3}}).encode())
+                return Up
+            upa=ThreadingHTTPServer(("127.0.0.1",0),make_up("a")); upaport=upa.server_address[1]
+            upb=ThreadingHTTPServer(("127.0.0.1",0),make_up("b")); upbport=upb.server_address[1]
+            threading.Thread(target=upa.serve_forever,daemon=True).start(); threading.Thread(target=upb.serve_forever,daemon=True).start()
+            dbdir=os.path.join(d,"control-center"); os.makedirs(dbdir)
+            dbp=os.path.join(dbdir,"control-center.sqlite")
+            self._seed_registry(dbp,[("groq","openai/gpt-oss-120b","free","enabled",elig),("groq","rate-model","free","enabled",elig),("groq","nousage-model","free","enabled",elig),("groq","slow-model","free","enabled",elig),("nvidia","z-ai/glm-5.3-flash","subscription","enabled",elig)])
+            c=sqlite3.connect(dbp)
+            c.execute("UPDATE router_models SET quota_kind='known' WHERE provider_id='nvidia'")
+            c.execute("INSERT INTO router_agent_prefs VALUES ('builder',?,?)",(json.dumps({"preferredEngine":"claude","providerPolicy":"free-only","budget":{"maxTokensPerRun":1000}}),"2026-01-01"))
+            c.execute("INSERT INTO router_budget_reservations VALUES (888001,'run-budget','builder',1800,'settled',?,'2026-01-01','2026-01-01')",(json.dumps({"inputTokens":900,"outputTokens":900}),))
+            c.commit(); c.close()
+            def free_port():
+                s=socket.socket(); s.bind(("127.0.0.1",0)); pr=s.getsockname()[1]; s.close(); return pr
+            def spawn(models_env):
+                gport=free_port()
+                env=dict(os.environ,FACTORY_GATEWAY_PORT=str(gport),FACTORY_GATEWAY_TOKEN="gw-test-token",FACTORY_GATEWAY_STATE_DIR=d,FACTORY_GATEWAY_REQUIRE_REGISTRY="1",FACTORY_GATEWAY_TIMEOUT_MS="1000",
+                    FACTORY_GATEWAY_UPSTREAM_GROQ=f"http://127.0.0.1:{upaport}/v1",FACTORY_GATEWAY_KEYENV_GROQ="FAKE_GROQ",FAKE_GROQ="x",
+                    FACTORY_GATEWAY_UPSTREAM_NVIDIA=f"http://127.0.0.1:{upbport}/v1",FACTORY_GATEWAY_KEYENV_NVIDIA="FAKE_NV",FAKE_NV="y",
+                    FACTORY_GATEWAY_MODELS=models_env,
+                    FACTORY_GATEWAY_FALLBACKS="groq/rate-model=nvidia/z-ai/glm-5.3-flash,groq/slow-model=nvidia/z-ai/glm-5.3-flash")
+                gw=subprocess.Popen(["node",str(PLUGIN/"runtime"/"gateway.mjs")],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,env=env,cwd=ROOT)
+                def req(path,payload=None,headers=None):
+                    data=json.dumps(payload).encode() if payload is not None else None
+                    rq=urllib.request.Request(f"http://127.0.0.1:{gport}{path}",data=data,method="POST" if data else "GET",headers={"content-type":"application/json","authorization":"Bearer gw-test-token",**(headers or {})})
+                    try:
+                        with urllib.request.urlopen(rq,timeout=15) as resp: return resp.status,dict(resp.headers),resp.read().decode()
+                    except urllib.error.HTTPError as e:
+                        try: return e.code,dict(e.headers),e.read().decode()
+                        finally: e.close()
+                for _ in range(60):
+                    try:
+                        code,_,_=req("/healthz")
+                        if code==200: break
+                    except Exception: time.sleep(0.1)
+                return gw,req
+            ALL="groq/openai/gpt-oss-120b,groq/rate-model,groq/nousage-model,groq/slow-model,nvidia/z-ai/glm-5.3-flash"
+            gw,req=spawn(ALL)
+            try:
+                # G7 presupuesto acumulativo excedido ⇒ no invoca (builder ya consumió 1800 > 1000)
+                before=dict(hits)
+                code,_,body=req("/v1/messages",{"model":"groq/openai/gpt-oss-120b","max_tokens":100,"messages":[{"role":"user","content":"hola"}]},{"x-factory-agent":"builder","x-factory-run-id":"run-budget"})
+                self.assertEqual(code,429,body); self.assertEqual(hits,before)
+                # G14 cuota restablecida: cooldown futuro bloquea; expirado ⇒ recupera
+                c=sqlite3.connect(dbp); c.execute("INSERT INTO router_provider_cooldowns VALUES ('groq','provider','2999-01-01T00:00:00Z','test','2026-01-01')"); c.commit(); c.close()
+                code,_,_=req("/v1/messages",{"model":"groq/openai/gpt-oss-120b","messages":[{"role":"user","content":"hola"}]},{"x-factory-run-id":"run-quota"})
+                self.assertEqual(code,403); self.assertEqual(hits,before)
+                c=sqlite3.connect(dbp); c.execute("UPDATE router_provider_cooldowns SET cooldown_until='2020-01-01T00:00:00Z'"); c.commit(); c.close()
+                code,_,body=req("/v1/messages",{"model":"groq/openai/gpt-oss-120b","messages":[{"role":"user","content":"hola"}]},{"x-factory-run-id":"run-quota"})
+                self.assertEqual(code,200,body)
+                # G8+G11 consumo e identidad desconocidos: reserva conservadora, jamás 0
+                code,hdrs,body=req("/v1/messages",{"model":"groq/nousage-model","messages":[{"role":"user","content":"hola"}]},{"x-factory-run-id":"run-nousage"})
+                self.assertEqual(code,200,body); self.assertEqual(hdrs.get("X-Factory-Usage-Known") or hdrs.get("x-factory-usage-known"),"false")
+                c=sqlite3.connect(dbp)
+                st=c.execute("SELECT state FROM router_budget_reservations WHERE thread_id='run-nousage'").fetchone()
+                att=c.execute("SELECT consumption_json FROM router_attempts WHERE error_kind='success' ORDER BY id DESC LIMIT 1").fetchone()
+                c.close()
+                self.assertEqual(st[0],"settled_unknown")
+                self.assertFalse(json.loads(att[0])["identityKnown"]); self.assertFalse(json.loads(att[0])["usageKnown"])
+                # G10 fallback contrario a la pref persistida (free-only vs modelo suscripción)
+                before_b=hits["b"]
+                code,_,body=req("/v1/messages",{"model":"groq/rate-model","max_tokens":100,"messages":[{"role":"user","content":"hola"}]},{"x-factory-agent":"builder","x-factory-run-id":"run-pref"})
+                self.assertIn(code,(403,502),body); self.assertEqual(hits["b"],before_b)
+                # G12 historial preservado: decisión intacta + intentos independientes
+                c=sqlite3.connect(dbp)
+                dec=c.execute("SELECT selected_provider FROM router_decisions WHERE thread_id='run-pref'").fetchone()
+                atts=c.execute("SELECT a.provider_id,a.error_kind FROM router_attempts a JOIN router_decisions dd ON a.decision_id=dd.id WHERE dd.thread_id='run-pref'").fetchall()
+                c.close()
+                self.assertIsNone(dec[0]); self.assertGreaterEqual(len(atts),2)
+                # G15 timeout: un solo golpe al lento, contingencia al segundo upstream
+                # (el 429 de G10 activó cooldown de proveedor: se expira para aislar el escenario)
+                c=sqlite3.connect(dbp); c.execute("UPDATE router_provider_cooldowns SET cooldown_until='2020-01-01T00:00:00Z'"); c.commit(); c.close()
+                before_a=hits["a"]
+                code,_,body=req("/v1/messages",{"model":"groq/slow-model","messages":[{"role":"user","content":"hola"}]},{"x-factory-run-id":"run-slow"})
+                self.assertEqual(code,200,body); self.assertEqual(hits["a"],before_a+1)
+                c=sqlite3.connect(dbp)
+                kinds=[r[0] for r in c.execute("SELECT a.error_kind FROM router_attempts a JOIN router_decisions dd ON a.decision_id=dd.id WHERE dd.thread_id='run-slow'").fetchall()]
+                c.close()
+                self.assertIn("timeout",kinds); self.assertIn("success",kinds)
+            finally:
+                gw.terminate()
+                try: gw.wait(timeout=5)
+                except Exception: gw.kill()
+                if gw.stdout: gw.stdout.close()
+            # G9 fallback fuera de la allowlist del gateway ⇒ bloqueado sin invocar
+            gw2,req2=spawn("groq/rate-model,groq/openai/gpt-oss-120b")
+            try:
+                before_b=hits["b"]
+                code,_,body=req2("/v1/messages",{"model":"groq/rate-model","messages":[{"role":"user","content":"hola"}]},{"x-factory-run-id":"run-allow"})
+                self.assertIn(code,(403,502),body); self.assertEqual(hits["b"],before_b)
+            finally:
+                gw2.terminate()
+                try: gw2.wait(timeout=5)
+                except Exception: gw2.kill()
+                if gw2.stdout: gw2.stdout.close()
+                upa.shutdown(); upa.server_close(); upb.shutdown(); upb.server_close()
+    def test_audit_claude_unknown_usage_and_identity(self):
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        # G8/G11 (auditoría): usage ausente ⇒ reserva conservadora settled_unknown
+        # y acumulado jamás 0; identidad ausente ⇒ turno rechazado, no certificado.
+        for variant in ("nousage","noidentity"):
+            with tempfile.TemporaryDirectory() as d:
+                fixture=os.path.join(d,"proj"); os.makedirs(os.path.join(fixture,"src","api"))
+                pathlib.Path(fixture,"src","api","handler.ts").write_text("export const handle = () => 1;\n")
+                qmod=pathlib.Path(d,"query.mjs")
+                if variant=="nousage":
+                    qmod.write_text("export async function queryClaudeNative(req){ return {text:'{}',observedModelId:req.modelId,toolsUsed:[],events:[]}; }\n")
+                else:
+                    qmod.write_text("export async function queryClaudeNative(req){ return {text:'{}',usage:{inputTokens:1,outputTokens:1},observedModelId:null,toolsUsed:[],events:[]}; }\n")
+                env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_AUDIT_REAL="1",FACTORY_NATIVE_AUDIT_BUDGET_TOKENS="1000000",FACTORY_NATIVE_AUDIT_REAL_BINARY=mock,FACTORY_NATIVE_AUDIT_INVOCATION_TIMEOUT_MS="30000",FACTORY_NATIVE_CLAUDE_QUERY_MODULE=str(qmod))
+                rpc("audit.mjs",[tool(1,"audit_status",{})],fixture,env)
+                dbp=os.path.join(d,"control-center","control-center.sqlite")
+                db=sqlite3.connect(dbp)
+                db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES ('reviewer','claude','anthropic/claude-sonnet-4-5','read-only','manual',1,datetime('now'))")
+                for agent in ("architect","build","implementer","tester","reverse","cloud-arbiter"):
+                    db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES (?,'opencode','opencode-go/deepseek-v4.1-flash','read-only','manual',1,datetime('now'))",(agent,))
+                db.commit(); db.close()
+                self._seed_registry(dbp,[("anthropic","claude-sonnet-4-5","free","enabled",{"toolsVerified":True,"priceVerifiedAt":"2026-12-01"}),("opencode-go","deepseek-v4.1-flash","free","enabled",{"toolsVerified":True,"priceVerifiedAt":"2026-12-01"})])
+                r=rpc("audit.mjs",[tool(1,"audit_run_real",{"profile":"quick","scopePaths":["src/api"]})],fixture,env)
+                result=body(r[0]); blob=json.dumps(result,ensure_ascii=False)
+                c=sqlite3.connect(dbp)
+                states=[x[0] for x in c.execute("SELECT state FROM router_budget_reservations").fetchall()]
+                c.close()
+                if variant=="nousage":
+                    self.assertGreaterEqual(result.get("unknownUsageTurns",0),1,blob)
+                    self.assertIn("settled_unknown",states,blob)
+                    self.assertTrue(any(u["agent"]=="reviewer" and u["turnTokens"] is None for u in result.get("usageTail",[])),blob)
+                else:
+                    self.assertNotEqual(result.get("status"),"complete",blob)
+                    self.assertTrue(all(u["agent"]!="reviewer" for u in result.get("usageTail",[])),blob)
     def test_audit_simulation(self):
         with tempfile.TemporaryDirectory() as d:
             env=dict(os.environ,FACTORY_STATE_DIR=d)

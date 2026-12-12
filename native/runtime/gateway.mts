@@ -3,7 +3,8 @@ import type {IncomingMessage,ServerResponse} from "node:http";
 import {DatabaseSync} from "node:sqlite";
 import {existsSync,lstatSync,realpathSync} from "node:fs";
 import {join,resolve} from "node:path";
-import {evaluateEligibility,parseJsonObj,type ModelRow,type ProviderRow} from "./router-select.mjs";
+import {evaluateEligibility,mergeCaps,parseJsonObj,type ModelRow,type ProviderRow} from "./router-select.mjs";
+import {routerReserve,routerSettle} from "./router-guard.mjs";
 
 // C/D fase 3 — Gateway Anthropic Messages multiproveedor AISLADO.
 // Endpoint local estable (loopback) para Claude Code; proveedores
@@ -48,11 +49,13 @@ for(const p of PROVIDERS){
 const STATE_DIR=process.env.FACTORY_GATEWAY_STATE_DIR?resolve(process.env.FACTORY_GATEWAY_STATE_DIR):null;
 const REQUIRE_REGISTRY=process.env.FACTORY_GATEWAY_REQUIRE_REGISTRY==="1";
 let db:DatabaseSync|null=null;
+let dbPathGlobal:string|null=null;
 if(STATE_DIR){
  try{
   if(realpathSync(STATE_DIR)!==STATE_DIR)throw Error("state-dir no canónico");
   const dbDir=join(STATE_DIR,"control-center"),dbPath=join(dbDir,"control-center.sqlite");
   if(!existsSync(dbPath)||lstatSync(dbDir).isSymbolicLink()||lstatSync(dbPath).isSymbolicLink()||realpathSync(dbPath)!==dbPath)throw Error("ruta SQLite no canónica");
+  dbPathGlobal=dbPath;
   db=new DatabaseSync(dbPath);
   db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
   db.exec(`CREATE TABLE IF NOT EXISTS router_decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, harness TEXT NOT NULL, policy TEXT NOT NULL, selected_provider TEXT, selected_model TEXT, engine_fallback INTEGER NOT NULL DEFAULT 0, snapshot_json TEXT NOT NULL, created_at TEXT NOT NULL);
@@ -64,20 +67,47 @@ if(STATE_DIR){
   db=null;
  }
 }
-function registryEligibility(exactId:string,harness:string,privacy:string):{ok:boolean;reason:string}{
+interface GatewayPref{policy:string;dataClassification:"public"|"internal"|"confidential";privacyRequired:"local"|"cloud";allowProviderChange:boolean;preferredModels:string[];preferredEngine:string|null;minCapabilities:Record<string,unknown>;budgetMax:number|null}
+function loadGatewayPref(agent:string):GatewayPref|null{
+ if(!db)return null;
+ try{
+  const exists=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='router_agent_prefs'").get();
+  if(!exists)return null;
+  const row=db.prepare("SELECT payload_json FROM router_agent_prefs WHERE agent_id=?").get(agent) as {payload_json:string}|undefined;
+  if(!row)return null;
+  const pref=parseJsonObj(row.payload_json);
+  const cls=pref.dataClassification==="internal"||pref.dataClassification==="confidential"?pref.dataClassification:"public";
+  const budget=(pref.budget&&typeof pref.budget==="object"?pref.budget:{}) as Record<string,unknown>;
+  return {
+   policy:typeof pref.providerPolicy==="string"?pref.providerPolicy:"subscription+free",
+   dataClassification:cls,
+   privacyRequired:pref.privacyRequired==="local"?"local":"cloud",
+   allowProviderChange:pref.allowProviderChange!==false,
+   preferredModels:Array.isArray(pref.preferredModels)?pref.preferredModels.filter(x=>typeof x==="string") as string[]:[],
+   preferredEngine:typeof pref.preferredEngine==="string"?pref.preferredEngine:null,
+   minCapabilities:(pref.minCapabilities&&typeof pref.minCapabilities==="object"?pref.minCapabilities:{}) as Record<string,unknown>,
+   budgetMax:typeof budget.maxTokensPerRun==="number"?budget.maxTokensPerRun:null,
+  };
+ }catch{return null;}
+}
+function registryEligibility(exactId:string,pref:GatewayPref|null,privacyEff:"local"|"cloud",cls:"public"|"internal"|"confidential",hasTools:boolean):{ok:boolean;reason:string}{
  if(!db)return REQUIRE_REGISTRY?{ok:false,reason:"registry-unavailable"}:{ok:true,reason:"env-only"};
  const providerId=exactId.split("/")[0];
  const providers=new Map<string,ProviderRow>((db.prepare("SELECT provider_id,harness,kind,privacy,connection_ref,enabled FROM router_providers").all() as ProviderRow[]).map(p=>[p.provider_id,p]));
  const modelId=exactId.slice(providerId.length+1);
- const model=db.prepare("SELECT provider_id,model_id,exact_id,capabilities_json,eligibility_json,cost_class,quota_kind,status,cooldown_until FROM router_models WHERE provider_id=? AND model_id=?").get(providerId,modelId) as ModelRow|undefined;
+ const model=db.prepare("SELECT provider_id,model_id,exact_id,capabilities_json,eligibility_json,cost_class,quota_kind,status,cooldown_until,cost_input_per_1m,cost_output_per_1m FROM router_models WHERE provider_id=? AND model_id=?").get(providerId,modelId) as ModelRow|undefined;
  if(!model)return {ok:false,reason:"model-not-registered"};
+ if(pref?.preferredEngine&&pref.preferredEngine!=="claude")return {ok:false,reason:"preferred-engine-mismatch"};
  const cooldowns=new Set(((db.prepare("SELECT provider_id FROM router_provider_cooldowns WHERE cooldown_until>?").all(new Date().toISOString()) as Array<{provider_id:string}>)).map(r=>r.provider_id));
- const r=evaluateEligibility(model,{providers,providerCooldowns:cooldowns,at:new Date().toISOString(),harness,privacyRequired:privacy==="local"?"local":"cloud",requiredCapabilities:{},policy:"subscription+free",anchorProvider:null});
+ let anchorProvider:string|null=null;
+ if(pref&&!pref.allowProviderChange)anchorProvider=pref.preferredModels.length?pref.preferredModels[0].split("/")[0]:providerId;
+ const requiredCapabilities=mergeCaps(pref?.minCapabilities??{},hasTools?{tools:true}:{});
+ const r=evaluateEligibility(model,{providers,providerCooldowns:cooldowns,at:new Date().toISOString(),harness:"claude",privacyRequired:privacyEff,requiredCapabilities,policy:pref?.policy??"subscription+free",anchorProvider,dataClassification:cls});
  return r.ok?{ok:true,reason:"registered"}:{ok:false,reason:r.reason};
 }
-function recordAttempt(decisionId:number|null,providerId:string,modelId:string,kind:string,status?:number,retryAfter?:number){
+function recordAttempt(decisionId:number|null,providerId:string,modelId:string,kind:string,status?:number,retryAfter?:number,consumption?:unknown){
  if(!db)return;
- try{db.prepare("INSERT INTO router_attempts (decision_id,provider_id,model_id,error_kind,http_status,retry_after_seconds,consumption_json,created_at) VALUES (?,?,?,?,?,?,?,?)").run(decisionId,providerId,modelId,kind,status??null,retryAfter??null,null,new Date().toISOString());}catch{}
+ try{db.prepare("INSERT INTO router_attempts (decision_id,provider_id,model_id,error_kind,http_status,retry_after_seconds,consumption_json,created_at) VALUES (?,?,?,?,?,?,?,?)").run(decisionId,providerId,modelId,kind,status??null,retryAfter??null,consumption===undefined?null:JSON.stringify(consumption),new Date().toISOString());}catch{}
 }
 function setProviderCooldown(providerId:string,secs:number){
  if(!db)return;
@@ -161,11 +191,23 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
  const requested=typeof body.model==="string"?body.model:"";
  if(!requested||!ALLOWED.has(requested)){anthropicError(res,404,"not_found_error",`Modelo no permitido por este gateway: ${requested||"(vacío)"}`);return;}
  if(DENY_PREFIXES.some(p=>requested.startsWith(p))){anthropicError(res,403,"permission_error","Prefijo denegado por política (OpenCode Free no es upstream de Claude Code).");return;}
- const maxTokens=typeof body.max_tokens==="number"&&body.max_tokens>0?Math.floor(body.max_tokens):1024;
+ if(body.max_tokens!==undefined&&(typeof body.max_tokens!=="number"||!Number.isFinite(body.max_tokens)||!Number.isInteger(body.max_tokens)||body.max_tokens<=0)){anthropicError(res,400,"invalid_request_error","max_tokens inválido: debe ser un entero positivo finito.");return;}
+ const maxTokens=typeof body.max_tokens==="number"?body.max_tokens:1024;
  if(maxTokens>MAX_TOKENS_REQ){anthropicError(res,400,"invalid_request_error",`max_tokens excede el tope por petición (${MAX_TOKENS_REQ}).`);return;}
  const runId=String(req.headers["x-factory-run-id"]??"gateway");
  const agent=String(req.headers["x-factory-agent"]??"gateway");
- const privacy=String(req.headers["x-factory-privacy"]??"cloud")==="local"?"local":"cloud";
+ // D: la identidad/política salen de la BD (pref persistida del especialista
+ // nombrado por el token del operador); las cabeceras solo pueden ENDURECER
+ // privacidad/clasificación, jamás relajarlas.
+ const pref=loadGatewayPref(agent);
+ const headerPrivacy=String(req.headers["x-factory-privacy"]??"cloud");
+ if(headerPrivacy!=="local"&&headerPrivacy!=="cloud"){anthropicError(res,400,"invalid_request_error","x-factory-privacy inválido.");return;}
+ const privacyEff:"local"|"cloud"=(pref?.privacyRequired==="local"||headerPrivacy==="local")?"local":"cloud";
+ const clsRank:Record<string,number>={public:0,internal:1,confidential:2};
+ const headerCls=String(req.headers["x-factory-data-classification"]??"public");
+ if(!(headerCls in clsRank)){anthropicError(res,400,"invalid_request_error","x-factory-data-classification inválido.");return;}
+ const dataCls=((clsRank[pref?.dataClassification??"public"]>=clsRank[headerCls])?(pref?.dataClassification??"public"):headerCls) as "public"|"internal"|"confidential";
+ const hasTools=Array.isArray(body.tools)&&body.tools.length>0;
  // Cadena de contingencia (profundidad ≤2), ANTES de responder.
  const chain=[requested];let cur=requested;
  for(let i=0;i<2;i++){const nxt=FALLBACKS.get(cur);if(!nxt||chain.includes(nxt))break;chain.push(nxt);cur=nxt;}
@@ -173,30 +215,42 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
  if(db){
   try{
    const info=db.prepare("INSERT INTO router_decisions (thread_id,agent_id,harness,policy,selected_provider,selected_model,engine_fallback,snapshot_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)")
-    .run(runId,agent,"claude","subscription+free",requested.split("/")[0],requested.slice(requested.indexOf("/")+1),0,JSON.stringify({requested,chain,provenance:"gateway",at:new Date().toISOString()}),new Date().toISOString());
+    .run(runId,agent,"claude",pref?.policy??"subscription+free",null,null,0,JSON.stringify({requested,chain,provenance:"gateway",policy:pref?.policy??"subscription+free",dataClassification:dataCls,privacyRequired:privacyEff,hasPref:pref!==null,at:new Date().toISOString()}),new Date().toISOString());
    decisionId=Number(info.lastInsertRowid);
-   db.prepare("INSERT INTO router_budget_reservations (decision_id,thread_id,agent_id,max_tokens,state,created_at) VALUES (?,?,?,?,'reserved',?)").run(decisionId,runId,agent,maxTokens,new Date().toISOString());
+   // C: reserva ÚNICA transaccional (router-guard), ANTES de invocar; el
+   // límite es el del pref persistido (0 = cero) o el tope por petición.
+   const reserveLimit=pref?.budgetMax??MAX_TOKENS_REQ;
+   if(!dbPathGlobal||!routerReserve(dbPathGlobal,decisionId,runId,agent,maxTokens,reserveLimit)){
+    recordAttempt(decisionId,requested.split("/")[0],requested.slice(requested.indexOf("/")+1),"budget-reserve-rejected",429);
+    anthropicError(res,429,"rate_limit_error","Presupuesto del especialista excedido o inválido: reserva rechazada antes de invocar al proveedor.",{"retry-after":"60"});return;
+   }
   }catch{/* la decisión es evidencia; si la BD falla a mitad el gateway sigue con env-only solo si no REQUIRE */ if(REQUIRE_REGISTRY){anthropicError(res,503,"api_error","Registro FAMR no disponible.");return;}}
  }
  inFlight++;
- const ac=new AbortController();
- const timer=setTimeout(()=>ac.abort(),TIMEOUT_MS);
- res.on("close",()=>{if(!res.writableEnded)ac.abort();});
+ // E: cancelación del cliente ≠ timeout. Un AbortController POR INTENTO
+ // (uno abortado no puede reutilizarse para el fallback).
+ let clientClosed=false;
+ let currentAc:AbortController|null=null;
+ res.on("close",()=>{if(!res.writableEnded){clientClosed=true;currentAc?.abort();}});
  const settle=(usage:{inputTokens:number;outputTokens:number}|null)=>{
-  if(db&&decisionId!==null){try{db.prepare("UPDATE router_budget_reservations SET state=?,consumption_json=?,settled_at=? WHERE decision_id=? AND state='reserved'").run(usage?"settled":"settled_unknown",usage?JSON.stringify(usage):null,new Date().toISOString(),decisionId);}catch{}}
+  if(dbPathGlobal&&decisionId!==null)routerSettle(dbPathGlobal,decisionId,usage); // null ⇒ settled_unknown (conservador, jamás 0)
  };
  try{
   let lastStatus=502,lastKind="api_error",lastReason="";
   for(let idx=0;idx<chain.length;idx++){
    const exact=chain[idx];
+   // D: cada alternativa (incl. fallbacks) respeta allowlist y rutas denegadas.
+   if(!ALLOWED.has(exact)||DENY_PREFIXES.some(px=>exact.startsWith(px))){recordAttempt(decisionId,exact.split("/")[0],exact.slice(exact.indexOf("/")+1),"other",403);lastStatus=403;lastKind="permission_error";lastReason="fallback-outside-allowlist";continue;}
    const providerId=exact.split("/")[0];
    const upstream=UPSTREAMS.get(providerId);
    if(!PROVIDERS.includes(providerId)||!upstream){recordAttempt(decisionId,providerId,exact.slice(providerId.length+1),"other",404);lastStatus=404;lastKind="not_found_error";continue;}
-   const elig=registryEligibility(exact,"claude",privacy);
+   const elig=registryEligibility(exact,pref,privacyEff,dataCls,hasTools);
    if(!elig.ok){recordAttempt(decisionId,providerId,exact.slice(providerId.length+1),"other",403);lastStatus=403;lastKind="permission_error";lastReason=elig.reason;continue;}
    const upstreamModel=exact.slice(providerId.length+1);
    const key=upstream.keyEnv?process.env[upstream.keyEnv]??"":"";
    const stream=body.stream===true;
+   const ac=new AbortController();currentAc=ac;
+   const attemptTimer=setTimeout(()=>ac.abort(),TIMEOUT_MS);
    let up:Response;
    try{
     if(upstream.protocol==="anthropic"){
@@ -209,10 +263,12 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
      up=await fetch(`${upstream.base}/chat/completions`,{method:"POST",signal:ac.signal,redirect:"error",headers:{"content-type":"application/json",...(key?{authorization:`Bearer ${key}`}:{})},body:JSON.stringify(ub)});
     }
    }catch(e){
-    if(ac.signal.aborted&&!res.headersSent){/* timeout o desconexión: si quedan saltos y fue timeout, contingencia */}
+    clearTimeout(attemptTimer);
+    if(clientClosed){recordAttempt(decisionId,providerId,upstreamModel,"client-cancelled",undefined,undefined);settle(null);return;}
     recordAttempt(decisionId,providerId,upstreamModel,"timeout",undefined,undefined);
     lastStatus=502;lastKind="api_error";continue;
    }
+   clearTimeout(attemptTimer);
    if(!up.ok){
     const retryAfter=up.headers.get("retry-after");const retrySecs=retryAfter&&/^\d+$/.test(retryAfter)?Number(retryAfter):undefined;
     const kind=up.status===429?"http_429":up.status===401?"http_401":up.status===403?"http_403":up.status===404?"http_404":"http_5xx";
@@ -223,21 +279,28 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
     continue; // failover ANTES de emitir respuesta
    }
    // ÉXITO: a partir de aquí ya no hay failover (stream iniciado o respuesta en curso).
-   if(db&&decisionId!==null){try{db.prepare("UPDATE router_decisions SET selected_provider=?,selected_model=?,engine_fallback=? WHERE id=?").run(providerId,upstreamModel,idx>0?1:0,decisionId);}catch{}}
+   // E: NO se sobrescribe la decisión histórica; el intento exitoso queda como
+   // fila independiente en router_attempts (con identidad observada si llegó).
    if(upstream.protocol==="anthropic"){
     if(!stream){
      const text=await up.text();
      let parsed:Record<string,unknown>|null=null;try{parsed=JSON.parse(text) as Record<string,unknown>;}catch{}
      const u=(parsed?.usage??{}) as {input_tokens?:unknown;output_tokens?:unknown};
-     settle(typeof u.input_tokens==="number"&&typeof u.output_tokens==="number"?{inputTokens:u.input_tokens,outputTokens:u.output_tokens}:null);
-     res.writeHead(200,{"content-type":"application/json"});res.end(text);return;
+     const knownU=typeof u.input_tokens==="number"&&typeof u.output_tokens==="number";
+     settle(knownU?{inputTokens:u.input_tokens as number,outputTokens:u.output_tokens as number}:null);
+     const observedModel=typeof parsed?.model==="string"?parsed.model:null;
+     recordAttempt(decisionId,providerId,upstreamModel,"success",200,undefined,{observedModel,identityKnown:observedModel!==null,usageKnown:knownU,fallbackIndex:idx});
+     res.writeHead(200,{"content-type":"application/json","x-factory-usage-known":String(knownU),...(observedModel?{"x-factory-observed-model":observedModel}:{})});res.end(text);return;
     }
     res.writeHead(200,{"content-type":"text/event-stream","cache-control":"no-cache"});
     const reader=up.body?.getReader();let usage:{inputTokens:number;outputTokens:number}|null=null;let tail="";
     if(reader){for(;;){const {done,value}=await reader.read();if(done)break;tail=(tail+new TextDecoder().decode(value)).slice(-4000);res.write(value);}}
     const m=/\"output_tokens\":\s*(\d+)/.exec(tail);const mi=/\"input_tokens\":\s*(\d+)/.exec(tail);
     if(m&&mi)usage={inputTokens:Number(mi[1]),outputTokens:Number(m[1])};
-    settle(usage);res.end();return;
+    settle(usage);
+    const mm=/\"model\":\s*\"([^\"]+)\"/.exec(tail);
+    recordAttempt(decisionId,providerId,upstreamModel,"success",200,undefined,{observedModel:mm?mm[1]:null,identityKnown:Boolean(mm),usageKnown:usage!==null,fallbackIndex:idx});
+    res.end();return;
    }
    if(!stream){
     let data:Record<string,unknown>;
@@ -249,7 +312,9 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
      const usage=(data.usage??{}) as {prompt_tokens?:unknown;completion_tokens?:unknown};
      const known=typeof usage.prompt_tokens==="number"&&typeof usage.completion_tokens==="number";
      settle(known?{inputTokens:usage.prompt_tokens as number,outputTokens:usage.completion_tokens as number}:null);
-     res.writeHead(200,{"content-type":"application/json"});
+     const observedModel=typeof data.model==="string"?data.model:null;
+     recordAttempt(decisionId,providerId,upstreamModel,"success",200,undefined,{observedModel,identityKnown:observedModel!==null,usageKnown:known,fallbackIndex:idx});
+     res.writeHead(200,{"content-type":"application/json","x-factory-usage-known":String(known),...(observedModel?{"x-factory-observed-model":observedModel}:{})});
      res.end(JSON.stringify({id:"msg_"+Math.random().toString(36).slice(2,14),type:"message",role:"assistant",model:requested,content,stop_reason:stopReason,usage:{input_tokens:known?(usage.prompt_tokens as number):0,output_tokens:known?(usage.completion_tokens as number):0}}));
     }catch{anthropicError(res,502,"api_error","Tool-call upstream inválido; no se inventa contenido ejecutable.");settle(null);}
     return;
@@ -260,12 +325,13 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
    const sendEv=(ev:string,obj:unknown)=>{if(!res.writableEnded)res.write(`event: ${ev}\ndata: ${JSON.stringify(obj)}\n\n`);};
    sendEv("message_start",{type:"message_start",message:{id:msgId,type:"message",role:"assistant",model:requested,content:[],stop_reason:null,usage:{input_tokens:0,output_tokens:0}}});
    sendEv("content_block_start",{type:"content_block_start",index:0,content_block:{type:"text",text:""}});
-   let stopReason="end_turn";let inTok:number|null=null,outTok:number|null=null;
+   let stopReason="end_turn";let inTok:number|null=null,outTok:number|null=null;let observedModel:string|null=null;
    const toolAcc=new Map<number,{id:string;name:string;args:string}>();
    try{
     const reader=up.body?.getReader();if(!reader)throw Error("no-body");
     const dec=new TextDecoder();let buf="";
     const handleChunk=(chunk:Record<string,unknown>)=>{
+     if(typeof chunk.model==="string")observedModel=chunk.model;
      if(chunk.usage&&typeof chunk.usage==="object"){const u=chunk.usage as {prompt_tokens?:unknown;completion_tokens?:unknown};if(typeof u.prompt_tokens==="number")inTok=u.prompt_tokens;if(typeof u.completion_tokens==="number")outTok=u.completion_tokens;}
      const choice=((chunk.choices??[]) as Array<Record<string,unknown>>)[0];if(!choice)return;
      const delta=(choice.delta??{}) as {content?:unknown;tool_calls?:Array<Record<string,unknown>>};
@@ -285,15 +351,16 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
    }
    if(toolAcc.size)stopReason="tool_use";
    sendEv("content_block_stop",{type:"content_block_stop",index:0});
-   sendEv("message_delta",{type:"message_delta",delta:{stop_reason:stopReason},usage:{output_tokens:outTok??0,input_tokens:inTok??0}});
+   sendEv("message_delta",{type:"message_delta",delta:{stop_reason:stopReason},usage:{output_tokens:outTok??0,input_tokens:inTok??0,factory_usage_known:inTok!==null&&outTok!==null}});
    sendEv("message_stop",{type:"message_stop"});
    settle(inTok!==null&&outTok!==null?{inputTokens:inTok,outputTokens:outTok}:null);
+   recordAttempt(decisionId,providerId,upstreamModel,"success",200,undefined,{observedModel,identityKnown:observedModel!==null,usageKnown:inTok!==null&&outTok!==null,fallbackIndex:idx});
    res.end();return;
   }
   settle(null);
   anthropicError(res,lastStatus,lastKind,"Gateway: ningún upstream autorizado respondió (contingencia agotada)."+(lastReason?` Detalle: ${lastReason}.`:""));
  }finally{
-  clearTimeout(timer);inFlight=Math.max(0,inFlight-1);
+  inFlight=Math.max(0,inFlight-1);
  }
 }
 const server=createServer((req,res)=>{handle(req,res).catch(()=>{try{anthropicError(res,500,"api_error","Error interno del gateway.");}catch{}});});

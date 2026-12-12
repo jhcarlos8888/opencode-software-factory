@@ -44,7 +44,7 @@ export function routerGuard(input:GuardInput):GuardResult{
   const providers=new Map<string,ProviderRow>((db.prepare("SELECT provider_id,harness,kind,privacy,connection_ref,enabled FROM router_providers").all() as ProviderRow[]).map(p=>[p.provider_id,p]));
   const providerId=input.exactModelId.split("/")[0];
   const modelId=input.exactModelId.includes("/")?input.exactModelId.slice(providerId.length+1):input.exactModelId;
-  const model=db.prepare("SELECT provider_id,model_id,exact_id,capabilities_json,eligibility_json,cost_class,quota_kind,status,cooldown_until FROM router_models WHERE provider_id=? AND model_id=?").get(providerId,modelId) as ModelRow|undefined;
+  const model=db.prepare("SELECT provider_id,model_id,exact_id,capabilities_json,eligibility_json,cost_class,quota_kind,status,cooldown_until,cost_input_per_1m,cost_output_per_1m FROM router_models WHERE provider_id=? AND model_id=?").get(providerId,modelId) as ModelRow|undefined;
   const policy=typeof pref.providerPolicy==="string"?pref.providerPolicy:"subscription+free";
   const prefBudget=(pref.budget&&typeof pref.budget==="object"?pref.budget:{}) as Record<string,unknown>;
   const providerCooldowns=new Set(((db.prepare("SELECT provider_id FROM router_provider_cooldowns WHERE cooldown_until>?").all(new Date().toISOString()) as Array<{provider_id:string}>)).map(r=>r.provider_id));
@@ -60,7 +60,10 @@ export function routerGuard(input:GuardInput):GuardResult{
   else{
    const requiredCaps=hasPref?mergeCaps((pref.minCapabilities&&typeof pref.minCapabilities==="object"?pref.minCapabilities:{}) as Record<string,unknown>,{}):{};
    const privacyRequired=hasPref&&pref.privacyRequired==="local"?"local":"cloud";
-   const r=evaluateEligibility(model,{providers,providerCooldowns,at:new Date().toISOString(),harness:eligibleHarness,privacyRequired:privacyRequired as "local"|"cloud",requiredCapabilities:requiredCaps,policy,anchorProvider});
+   const rawCls=pref.dataClassification;
+   const dataClassification=rawCls==="internal"||rawCls==="confidential"||rawCls==="public"?rawCls:"public";
+   if(rawCls!==undefined&&rawCls!=="internal"&&rawCls!=="confidential"&&rawCls!=="public")reason=`FAMR: dataClassification persistida inválida (${String(rawCls).slice(0,40)})`;
+   const r=reason?{ok:false as const,reason:"invalid-data-classification"}:evaluateEligibility(model,{providers,providerCooldowns,at:new Date().toISOString(),harness:eligibleHarness,privacyRequired:privacyRequired as "local"|"cloud",requiredCapabilities:requiredCaps,policy,anchorProvider,dataClassification});
    if(!r.ok)reason=`FAMR: ${r.reason} (${input.exactModelId})`;
    if(!reason&&eligibleHarness!==input.engine)reason=`FAMR: preferredEngine persistido (${eligibleHarness}) ≠ motor solicitado (${input.engine})`;
   }
@@ -84,7 +87,12 @@ export function routerReserve(dbPath:string,decisionId:number,threadId:string,ag
   db.exec("BEGIN IMMEDIATE");
   const existing=db.prepare("SELECT decision_id FROM router_budget_reservations WHERE decision_id=?").get(decisionId);
   if(existing){db.exec("ROLLBACK");return false;}
-  const limit=typeof limitTokens==="number"&&limitTokens>0?limitTokens:null;
+  // C: un presupuesto cero significa CERO (jamás "sin límite"); importes
+  // inválidos (negativos/no finitos) se rechazan siempre.
+  if(typeof maxTokens!=="number"||!Number.isFinite(maxTokens)||maxTokens<=0){db.exec("ROLLBACK");return false;}
+  if(limitTokens!==undefined&&limitTokens!==null&&(typeof limitTokens!=="number"||!Number.isFinite(limitTokens)||limitTokens<0)){db.exec("ROLLBACK");return false;}
+  const limit=typeof limitTokens==="number"?limitTokens:null;
+  if(limit===0){db.exec("ROLLBACK");return false;} // cero = cero: ninguna reserva positiva cabe
   if(limit!==null){
    const rows=db.prepare("SELECT max_tokens,state,consumption_json FROM router_budget_reservations WHERE thread_id=? AND agent_id=? AND state IN ('reserved','settled','settled_unknown')").all(threadId,agentId) as Array<{max_tokens:number;state:string;consumption_json:string|null}>;
    let used=0;

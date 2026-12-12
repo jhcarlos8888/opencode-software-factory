@@ -216,9 +216,17 @@ def validate_payload(data):
             if md.get("costClass") == "unknown" and (md.get("costInputPer1M") is not None or md.get("costOutputPer1M") is not None):
                 errors.append(f"model[{i}] coste desconocido no admite precio declarado"); ok = False
             elig = md.get("eligibility", {})
-            if not isinstance(elig, dict) or set(elig) - {"toolsVerified", "privacyReviewed", "termsReviewed", "priceVerifiedAt"} or any(k in elig and not isinstance(elig[k], bool) for k in ("toolsVerified", "privacyReviewed", "termsReviewed")) or ("priceVerifiedAt" in elig and not isinstance(elig["priceVerifiedAt"], str)):
+            _elig_keys = {"toolsVerified", "privacyReviewed", "termsReviewed", "priceVerifiedAt", "priceExpiresAt", "quotaVerifiedAt", "additionalBillingBlocked", "productionDataAllowed", "trainsOnData", "evaluationOnly"}
+            def _valid_date(v):
+                if not isinstance(v, str): return False
+                try:
+                    datetime.datetime.fromisoformat(v.replace("Z", "+00:00")); return bool(re.match(r"^\d{4}-\d{2}-\d{2}", v))
+                except ValueError: return False
+            if not isinstance(elig, dict) or set(elig) - _elig_keys or any(k in elig and not isinstance(elig[k], bool) for k in ("toolsVerified", "privacyReviewed", "termsReviewed", "additionalBillingBlocked", "productionDataAllowed", "trainsOnData", "evaluationOnly")) or any(k in elig and not _valid_date(elig[k]) for k in ("priceVerifiedAt", "priceExpiresAt", "quotaVerifiedAt")):
                 errors.append(f"model[{i}].eligibility inválido"); ok = False
             cc = md.get("costClass")
+            if cc == "subscription" and (not elig.get("quotaVerifiedAt") or elig.get("additionalBillingBlocked") is not True):
+                errors.append(f"model[{i}] costClass=subscription exige cuota verificada y sin facturación adicional (eligibility.quotaVerifiedAt + additionalBillingBlocked=true)"); ok = False
             if cc in ("free", "subscription") and not elig.get("priceVerifiedAt"):
                 errors.append(f"model[{i}] costClass={cc} exige eligibility.priceVerifiedAt (verificación del operador, no del catálogo)"); ok = False
             if cc == "known" and (md.get("costInputPer1M") is None or md.get("costOutputPer1M") is None):

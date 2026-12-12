@@ -82,7 +82,7 @@ const plusSeconds=(iso:string,s:number)=>new Date(new Date(iso).getTime()+s*1000
 function reqStr(v:unknown,name:string,max=200):string{if(typeof v!=="string"||!v||v.length>max)throw Error(`Invalid ${name}`);return v;}
 function optNum(v:unknown,name:string):number|undefined{if(v===undefined||v===null)return undefined;if(typeof v!=="number"||!Number.isFinite(v)||v<0)throw Error(`Invalid ${name}`);return v;}
 interface Provider{provider_id:string;harness:string;kind:string;privacy:string;connection_ref:string|null;enabled:number}
-interface ModelRow{provider_id:string;model_id:string;exact_id:string;capabilities_json:string;eligibility_json:string;cost_class:string;quota_kind:string;status:string;cooldown_until:string|null}
+interface ModelRow{provider_id:string;model_id:string;exact_id:string;capabilities_json:string;eligibility_json:string;cost_class:string;quota_kind:string;status:string;cooldown_until:string|null;cost_input_per_1m:number|null;cost_output_per_1m:number|null}
 function getPref(agentId:string):Record<string,unknown>|null{
  const row=db.prepare("SELECT payload_json FROM router_agent_prefs WHERE agent_id=?").get(agentId) as {payload_json:string}|undefined;
  return row?JSON.parse(row.payload_json) as Record<string,unknown>:null;
@@ -121,6 +121,11 @@ function selectRoute(args:Record<string,unknown>){
  const allowedKinds=new Set(POLICY_KINDS[policy]??POLICY_KINDS["subscription+free"]);
  // A2: unión restrictiva pref ∪ solicitud.
  const privacyRequired=(args.privacyRequired==="local"||pref?.privacyRequired==="local")?"local":"cloud";
+ // A5: clasificación de datos = máximo(persistida, solicitada); el argumento jamás la rebaja.
+ const clsRank:Record<string,number>={public:0,internal:1,confidential:2};
+ const prefCls=typeof pref?.dataClassification==="string"&&pref.dataClassification in clsRank?pref.dataClassification:"public";
+ const argCls=typeof args.dataClassification==="string"&&args.dataClassification in clsRank?args.dataClassification:"public";
+ const dataClassification=(clsRank[prefCls]>=clsRank[argCls]?prefCls:argCls) as "public"|"internal"|"confidential";
  const prefCaps=(pref?.minCapabilities&&typeof pref.minCapabilities==="object"?pref.minCapabilities:{}) as Record<string,unknown>;
  const argCaps=(args.requiredCapabilities&&typeof args.requiredCapabilities==="object"?args.requiredCapabilities:{}) as Record<string,unknown>;
  const requiredCaps=mergeCaps(prefCaps,argCaps);
@@ -141,14 +146,14 @@ function selectRoute(args:Record<string,unknown>){
   }
  }
  const providerCooldowns=new Set(((db.prepare("SELECT provider_id FROM router_provider_cooldowns WHERE cooldown_until>?").all(at) as Array<{provider_id:string}>)).map(r=>r.provider_id));
- const models=db.prepare("SELECT provider_id,model_id,exact_id,capabilities_json,eligibility_json,cost_class,quota_kind,status,cooldown_until FROM router_models").all() as ModelRow[];
+ const models=db.prepare("SELECT provider_id,model_id,exact_id,capabilities_json,eligibility_json,cost_class,quota_kind,status,cooldown_until,cost_input_per_1m,cost_output_per_1m FROM router_models").all() as ModelRow[];
  const rankOf=(m:ModelRow):Array<number|string>=>{
   const p=providers.get(m.provider_id)!;const pi=preferred.indexOf(m.exact_id);const prefIdx=pi===-1?999:pi;const ci=CHAIN.indexOf(p.kind);
   return ranking==="agent-preferred-first"?[prefIdx,ci,m.provider_id,m.exact_id]:[ci,prefIdx,m.provider_id,m.exact_id];
  };
  const cmp=(a:ModelRow,b:ModelRow)=>{const ra=rankOf(a),rb=rankOf(b);for(let i=0;i<ra.length;i++){if(ra[i]<rb[i])return -1;if(ra[i]>rb[i])return 1;}return 0;};
  const evaluate=(wantHarness:string)=>{
-  const ctxBase={providers,providerCooldowns,at,privacyRequired,requiredCapabilities:mergeCaps(prefCaps,argCaps),policy,anchorProvider};
+  const ctxBase={providers,providerCooldowns,at,privacyRequired,requiredCapabilities:mergeCaps(prefCaps,argCaps),policy,anchorProvider,dataClassification};
   const cands:ModelRow[]=[];
   for(const m of models){
    const r=evaluateEligibility(m,{...ctxBase,harness:wantHarness});
@@ -184,7 +189,7 @@ function selectRoute(args:Record<string,unknown>){
   if(!selected&&!engineFallback)blockReasons.push(allowEngineChange?"no-candidate-any-harness":"no-candidate (engine fallback no autorizado)");
   if(engineFromPref)blockReasons.push("preferred-engine-applied-over-argument");
   if(anchorProvider)blockReasons.push(`provider-anchor:${anchorProvider}`);
-  const snapshot={version:2,at,agentId,harness,harnessArgument:argHarness,engineFromPref,policy,privacyRequired,ranking,requiredCapabilities:requiredCaps,budgetTokens:budgetTokens??null,activeReservedBefore:activeReserved,budgetReserve:null as null|Record<string,unknown>,selected:selected?{providerId:selected.provider_id,modelId:selected.model_id,exactId:selected.exact_id,costClass:selected.cost_class,quotaKind:selected.quota_kind}:null,engineFallback,candidatesConsidered:candidates.slice(0,10).map(m=>m.exact_id),exclusionReasons:reasons,quotaAssumption:selected&&selected.quota_kind==="unknown"?"unknown-not-assumed-available":"n/a",gateway:"isolated-minimal (ver gateway.mjs; sin upstream real en esta fase)",claudeAdapter:selected&&providers.get(selected.provider_id)?.harness==="claude"?"claude_engine_not_implemented_productively":"n/a"};
+  const snapshot={version:2,at,agentId,harness,harnessArgument:argHarness,engineFromPref,policy,privacyRequired,dataClassification,ranking,requiredCapabilities:requiredCaps,budgetTokens:budgetTokens??null,activeReservedBefore:activeReserved,budgetReserve:null as null|Record<string,unknown>,selected:selected?{providerId:selected.provider_id,modelId:selected.model_id,exactId:selected.exact_id,costClass:selected.cost_class,quotaKind:selected.quota_kind}:null,engineFallback,candidatesConsidered:candidates.slice(0,10).map(m=>m.exact_id),exclusionReasons:reasons,quotaAssumption:selected&&selected.quota_kind==="unknown"?"unknown-not-assumed-available":"n/a",gateway:"isolated-minimal (ver gateway.mjs; sin upstream real en esta fase)",claudeAdapter:selected&&providers.get(selected.provider_id)?.harness==="claude"?"claude_engine_not_implemented_productively":"n/a"};
   const info=db.prepare("INSERT INTO router_decisions (thread_id,agent_id,harness,policy,selected_provider,selected_model,engine_fallback,snapshot_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)").run(threadId,agentId,harness,policy,selected?selected.provider_id:null,selected?selected.model_id:null,engineFallback?1:0,JSON.stringify(snapshot),at);
   const decisionId=Number(info.lastInsertRowid);
   if(selected&&budgetTokens!==undefined&&!blockedNow){
