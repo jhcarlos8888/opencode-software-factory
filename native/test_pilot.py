@@ -1239,6 +1239,97 @@ console.log(JSON.stringify(out));
                 except Exception: gw2.kill()
                 if gw2.stdout: gw2.stdout.close()
                 upa.shutdown(); upa.server_close(); upb.shutdown(); upb.server_close()
+    def test_gateway_full_response_deadline_and_stream_evidence(self):
+        # Synthetic loopback providers only. Retain early identity/usage,
+        # enforce the deadline after headers, and never retry ambiguous 5xx.
+        import urllib.request,urllib.error,threading
+        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        hits={"primary":0,"secondary":0}
+        seen={}
+        class QuietSrv(ThreadingHTTPServer):
+            def handle_error(self,*args): pass
+        class Up(BaseHTTPRequestHandler):
+            def log_message(self,*args): pass
+            def do_POST(self):
+                hits["primary"]+=1
+                b=json.loads(self.rfile.read(int(self.headers["content-length"])))
+                m=b["model"];seen[m]=b
+                if m=="ambiguous":
+                    self.send_response(503);self.end_headers();return
+                self.send_response(200)
+                self.send_header("content-type","text/event-stream" if b.get("stream") else "application/json")
+                self.end_headers()
+                if m=="stall":
+                    self.wfile.flush();time.sleep(2.5);return
+                if not b.get("stream"):
+                    self.wfile.write(b'{"type":"message","model":"complete","content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":5,"output_tokens":2}}');return
+                def event(x):
+                    self.wfile.write(("data: "+json.dumps(x)+"\n\n").encode());self.wfile.flush()
+                event({"type":"message_start","message":{"model":"observed-complete","usage":{"input_tokens":123,"output_tokens":0}}})
+                event({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})
+                event({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"*7000}})
+                if m=="partial":return
+                event({"type":"content_block_stop","index":0})
+                event({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":321}})
+                event({"type":"message_stop"})
+        class Secondary(BaseHTTPRequestHandler):
+            def log_message(self,*args):pass
+            def do_POST(self):
+                hits["secondary"]+=1;self.send_response(500);self.end_headers()
+        a=QuietSrv(("127.0.0.1",0),Up);b=QuietSrv(("127.0.0.1",0),Secondary)
+        for server in (a,b):threading.Thread(target=server.serve_forever,daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                dbdir=pathlib.Path(d,"control-center");dbdir.mkdir();db=dbdir/"control-center.sqlite"
+                now=__import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
+                models=[("openrouter",m,"free","enabled",{"priceVerifiedAt":now}) for m in ("complete","partial","stall","ambiguous")]
+                models.append(("secondary","fallback","free","enabled",{"priceVerifiedAt":now}))
+                self._seed_registry(str(db),models)
+                token="synthetic-stream-credential";h=hashlib.sha256(token.encode()).hexdigest()
+                with sqlite3.connect(db) as c:
+                    c.execute("INSERT INTO router_agent_prefs VALUES ('tester',?,?)",(json.dumps({"preferredEngine":"claude","providerPolicy":"free-only","budget":{"maxTokensPerRun":100000}}),now))
+                    c.execute("INSERT INTO execution_runs VALUES ('run-stream','thread-stream','active')")
+                    c.execute("INSERT INTO execution_agents VALUES ('a-stream','run-stream','tester')")
+                    c.execute("INSERT INTO gateway_credentials VALUES (?,?,?,?,?,?,?,0)",(h,h[:12],"tester","run-stream","thread-stream",now,"2999-01-01T00:00:00Z"))
+                env={**os.environ,"FACTORY_GATEWAY_PORT":"0","FACTORY_GATEWAY_TOKEN":"synthetic-global","FACTORY_GATEWAY_STATE_DIR":d,"FACTORY_GATEWAY_REQUIRE_REGISTRY":"1","FACTORY_GATEWAY_PROVIDERS":"openrouter,secondary","FACTORY_GATEWAY_UPSTREAM_OPENROUTER":f"http://127.0.0.1:{a.server_address[1]}/v1","FACTORY_GATEWAY_PROTOCOL_OPENROUTER":"anthropic","FACTORY_GATEWAY_UPSTREAM_SECONDARY":f"http://127.0.0.1:{b.server_address[1]}/v1","FACTORY_GATEWAY_MODELS":",".join(p+"/"+m for p,m,*_ in models),"FACTORY_GATEWAY_FALLBACKS":"openrouter/ambiguous=secondary/fallback,openrouter/stall=secondary/fallback","FACTORY_GATEWAY_TIMEOUT_MS":"1000"}
+                gw=subprocess.Popen(["node",str(PLUGIN/"runtime/gateway.mjs")],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,env=env,cwd=ROOT)
+                try:
+                    info=json.loads(gw.stdout.readline());url=f"http://127.0.0.1:{info['port']}/v1/messages"
+                    def request(m,stream=False):
+                        payload={"model":"openrouter/"+m,"stream":stream,"messages":[{"role":"user","content":"synthetic"}]}
+                        req=urllib.request.Request(url,data=json.dumps(payload).encode(),headers={"content-type":"application/json","x-api-key":token})
+                        try:
+                            with urllib.request.urlopen(req,timeout=6) as r:return r.status,r.read().decode()
+                        except urllib.error.HTTPError as e:
+                            try:return e.code,e.read().decode()
+                            finally:e.close()
+                    status,body=request("complete",True)
+                    self.assertEqual(status,200);self.assertIn("message_stop",body)
+                    self.assertEqual(seen["complete"]["max_tokens"],1024)
+                    with sqlite3.connect(db) as c:
+                        receipt=json.loads(c.execute("SELECT consumption_json FROM router_attempts WHERE error_kind='success' ORDER BY id DESC LIMIT 1").fetchone()[0])
+                        usage=json.loads(c.execute("SELECT consumption_json FROM router_budget_reservations ORDER BY decision_id DESC LIMIT 1").fetchone()[0])
+                    self.assertEqual(receipt["observedModel"],"observed-complete");self.assertTrue(receipt["usageKnown"])
+                    self.assertEqual(usage,{"inputTokens":123,"outputTokens":321})
+                    status,_=request("ambiguous");self.assertEqual(status,502);self.assertEqual(hits["secondary"],0)
+                    start=time.monotonic();status,_=request("stall")
+                    self.assertEqual(status,504);self.assertLess(time.monotonic()-start,2.4);self.assertEqual(hits["secondary"],0)
+                    try:request("partial",True)
+                    except (OSError,__import__("http.client",fromlist=["IncompleteRead"]).IncompleteRead):pass
+                    with sqlite3.connect(db) as c:
+                        rows=c.execute("SELECT model_id,error_kind FROM router_attempts").fetchall()
+                        states=c.execute("SELECT state FROM router_budget_reservations ORDER BY decision_id").fetchall()
+                    self.assertIn(("partial","response-incomplete"),rows)
+                    self.assertNotIn(("partial","success"),rows)
+                    self.assertEqual([x[0] for x in states],["settled","settled_unknown","settled_unknown","settled_unknown"])
+                finally:
+                    gw.terminate()
+                    try:gw.wait(timeout=5)
+                    except subprocess.TimeoutExpired:gw.kill();gw.wait()
+                    if gw.stdout:gw.stdout.close()
+        finally:
+            for server in (a,b):server.shutdown();server.server_close()
+
     def test_audit_claude_unknown_usage_and_identity(self):
         mock=str(ROOT/"test"/"opencode-mock.mjs")
         # G8/G11 (auditoría): usage ausente ⇒ reserva conservadora settled_unknown

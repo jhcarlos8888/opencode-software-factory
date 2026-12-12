@@ -208,3 +208,34 @@ Coste desconocido excluido SIEMPRE; clases subscription/free/known/unknown con `
   `test_audit_prompt_drop_unknown`, G15 actualizado (504 sin duplicar
   inferencia). Suite: 42/42. Sigue sin inferencia real; certificación
   productiva BLOQUEADA para ChatGPT/usuario.
+
+## Aceptación del gateway: respuesta completa y streaming
+
+- El plazo de cada petición cubre también la lectura del cuerpo y del stream,
+  no solo la recepción de cabeceras. Una respuesta interrumpida o incompleta
+  se registra y liquida conservadoramente, sin reenvío a otro proveedor.
+- El stream Anthropic conserva la identidad de message_start y acumula
+  usage de message_start/message_delta; no depende de los últimos bytes.
+  Se exige message_stop. La traducción OpenAI exige finish_reason y rechaza
+  argumentos de herramientas inválidos; cierra el bloque de texto antes
+  de emitir los bloques de herramienta.
+- Los errores HTTP ambiguos (incluidos 5xx) no habilitan contingencia.
+  Los rechazos explícitos 401/403/404/429 mantienen el tratamiento de
+  contingencia autorizado. Se transmite el límite max_tokens efectivo al
+  proveedor, incluso si el cliente omitió ese campo.
+- Evidencia: regresión de stream largo, timeout posterior a cabeceras,
+  503 sin duplicar y stream parcial. Suite nativa 43/43, validaciones
+  estrictas del plugin y marketplace PASS.
+- Cliente Claude Code 2.1.346 real, sandbox de proyecto sintético,
+  proveedor de contrato local: dos llamadas streaming, Read ejecutado,
+  tool_result recibido por el proveedor y respuesta final exacta.
+  Ambas reservas liquidadas con identidad y consumo observados.
+- La prueba externa OpenRouter/Ember Free anterior obtuvo HTTP 200,
+  identidad exacta y uso observado (13 de entrada, 64 de salida), pero
+  no devolvió exactamente OK con ese límite de salida. No se considera
+  aprobada la prueba funcional externa. La conexión directa de Claude
+  Code con OpenRouter sí superó lectura, edición, Bash y MCP; no equivale
+  a certificación extremo a extremo a través de FAMR.
+- Pendientes: prueba real de Claude Code mediante FAMR, presupuesto
+  preventivo integral de entrada y salida, contingencia real autorizada
+  y certificación productiva. No se modifican perfiles activos.

@@ -288,6 +288,8 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
  // (uno abortado no puede reutilizarse para el fallback).
  let clientClosed=false;
  let currentAc:AbortController|null=null;
+ let activeTimer:ReturnType<typeof setTimeout>|null=null;
+ let activeAttempt:{providerId:string;modelId:string}|null=null;
  res.on("close",()=>{if(!res.writableEnded){clientClosed=true;currentAc?.abort();}});
  res.on("error",()=>{clientClosed=true;currentAc?.abort();});
  const settle=(usage:{inputTokens:number;outputTokens:number}|null)=>{
@@ -309,15 +311,16 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
    const stream=body.stream===true;
    const ac=new AbortController();currentAc=ac;
    const attemptTimer=setTimeout(()=>ac.abort(),TIMEOUT_MS);
+   activeTimer=attemptTimer;activeAttempt={providerId,modelId:upstreamModel};
    let up:Response;
    try{
     if(upstream.protocol==="anthropic"){
-     up=await fetch(`${upstream.base}/messages`,{method:"POST",signal:ac.signal,redirect:"error",headers:{"content-type":"application/json",...(key?{authorization:`Bearer ${key}`,"x-api-key":key}:{})},body:JSON.stringify({...body,model:upstreamModel,stream})});
+     up=await fetch(`${upstream.base}/messages`,{method:"POST",signal:ac.signal,redirect:"error",headers:{"content-type":"application/json","anthropic-version":"2023-06-01",...(key?{authorization:`Bearer ${key}`,"x-api-key":key}:{})},body:JSON.stringify({...body,model:upstreamModel,stream,max_tokens:maxTokens})});
     }else{
      let oaiMessages:Array<Record<string,unknown>>;let oaiTools:Array<Record<string,unknown>>|undefined;
      try{oaiMessages=translateMessages(body);oaiTools=translateTools(body);}catch(e){anthropicError(res,400,"invalid_request_error",e instanceof Error&&e.message==="orphan-tool-result"?"tool_result sin tool_use previo; el gateway no inventa llamadas.":"Solicitud no traducible.");return;}
      const ub:Record<string,unknown>={model:upstreamModel,messages:oaiMessages,stream,...(oaiTools?{tools:oaiTools}:{})};
-     if(typeof body.max_tokens==="number")ub.max_tokens=body.max_tokens;
+     ub.max_tokens=maxTokens;
      up=await fetch(`${upstream.base}/chat/completions`,{method:"POST",signal:ac.signal,redirect:"error",headers:{"content-type":"application/json",...(key?{authorization:`Bearer ${key}`}:{})},body:JSON.stringify(ub)});
     }
    }catch(e){
@@ -336,15 +339,18 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
     anthropicError(res,504,"api_error","Timeout o corte de red con resultado desconocido tras enviar la solicitud: no se repite la inferencia en un fallback (evitar duplicar efectos).");
     return;
    }
-   clearTimeout(attemptTimer);
    if(!up.ok){
+    clearTimeout(attemptTimer);activeTimer=null;
     const retryAfter=up.headers.get("retry-after");const retrySecs=retryAfter&&/^\d+$/.test(retryAfter)?Number(retryAfter):undefined;
     const kind=up.status===429?"http_429":up.status===401?"http_401":up.status===403?"http_403":up.status===404?"http_404":"http_5xx";
     recordAttempt(decisionId,providerId,upstreamModel,kind,up.status,retrySecs);
     if(up.status===429)setProviderCooldown(providerId,retrySecs??300); // cuota compartida: bloquear el proveedor entero
     lastStatus=up.status===429?429:502;
     lastKind=up.status===429?"rate_limit_error":up.status===401||up.status===403?"permission_error":up.status===404?"not_found_error":"api_error";
-    continue; // failover ANTES de emitir respuesta
+    await up.body?.cancel().catch(()=>{});
+    // 5xx/otros estados ambiguos no prueban ausencia de inferencia.
+    if(![401,403,404,429].includes(up.status)){settle(null);anthropicError(res,502,"api_error","Respuesta upstream ambigua; no se repite la inferencia.");return;}
+    continue; // rechazo explícito de autenticación, modelo o cuota
    }
    // ÉXITO: a partir de aquí ya no hay failover (stream iniciado o respuesta en curso).
    // E: NO se sobrescribe la decisión histórica; el intento exitoso queda como
@@ -353,6 +359,7 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
     if(!stream){
      const text=await up.text();
      let parsed:Record<string,unknown>|null=null;try{parsed=JSON.parse(text) as Record<string,unknown>;}catch{}
+     if(!parsed||parsed.type==="error"||!Array.isArray(parsed.content)){recordAttempt(decisionId,providerId,upstreamModel,"invalid-upstream-response",502);settle(null);anthropicError(res,502,"api_error","Respuesta Anthropic inválida o incompleta.");return;}
      const u=(parsed?.usage??{}) as {input_tokens?:unknown;output_tokens?:unknown};
      const knownU=typeof u.input_tokens==="number"&&typeof u.output_tokens==="number";
      settle(knownU?{inputTokens:u.input_tokens as number,outputTokens:u.output_tokens as number}:null);
@@ -361,13 +368,37 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
      res.writeHead(200,{"content-type":"application/json","x-factory-usage-known":String(knownU),...(observedModel?{"x-factory-observed-model":observedModel}:{})});res.end(text);return;
     }
     res.writeHead(200,{"content-type":"text/event-stream","cache-control":"no-cache"});
-    const reader=up.body?.getReader();let usage:{inputTokens:number;outputTokens:number}|null=null;let tail="";
-    if(reader){for(;;){const {done,value}=await reader.read();if(done)break;tail=(tail+new TextDecoder().decode(value)).slice(-4000);res.write(value);}}
-    const m=/\"output_tokens\":\s*(\d+)/.exec(tail);const mi=/\"input_tokens\":\s*(\d+)/.exec(tail);
-    if(m&&mi)usage={inputTokens:Number(mi[1]),outputTokens:Number(m[1])};
+    const reader=up.body?.getReader();if(!reader)throw Error("no-body");
+    const decoder=new TextDecoder();let pending="";let inputTokens:number|null=null,outputTokens:number|null=null,observedModel:string|null=null,stopped=false;
+    const readUsage=(v:unknown)=>{
+     if(!v||typeof v!=="object")return;
+     const u=v as {input_tokens?:unknown;output_tokens?:unknown};
+     if(typeof u.input_tokens==="number"&&Number.isSafeInteger(u.input_tokens)&&u.input_tokens>=0)inputTokens=u.input_tokens;
+     if(typeof u.output_tokens==="number"&&Number.isSafeInteger(u.output_tokens)&&u.output_tokens>=0)outputTokens=u.output_tokens;
+    };
+    const parseLine=(line:string)=>{
+     if(!line.startsWith("data:"))return;
+     const data=line.slice(5).trim();if(!data||data==="[DONE]")return;
+     const ev=JSON.parse(data) as Record<string,unknown>;
+     if(ev.type==="error")throw Error("upstream-stream-error");
+     if(ev.type==="message_start"&&ev.message&&typeof ev.message==="object"){
+      const msg=ev.message as Record<string,unknown>;if(typeof msg.model==="string")observedModel=msg.model;readUsage(msg.usage);
+     }
+     if(ev.type==="message_delta")readUsage(ev.usage);
+     if(ev.type==="message_stop")stopped=true;
+    };
+    for(;;){
+     const {done,value}=await reader.read();if(done)break;
+     pending+=decoder.decode(value,{stream:true});let i:number;
+     while((i=pending.indexOf("\n"))>=0){parseLine(pending.slice(0,i).trimEnd());pending=pending.slice(i+1);}
+     if(pending.length>MAX_BODY)throw Error("upstream-stream-event-too-large");
+     res.write(value);
+    }
+    pending+=decoder.decode();if(pending.trim())parseLine(pending.trimEnd());
+    if(!stopped)throw Error("upstream-stream-incomplete");
+    const usage=inputTokens!==null&&outputTokens!==null?{inputTokens,outputTokens}:null;
     settle(usage);
-    const mm=/\"model\":\s*\"([^\"]+)\"/.exec(tail);
-    recordAttempt(decisionId,providerId,upstreamModel,"success",200,undefined,{observedModel:mm?mm[1]:null,identityKnown:Boolean(mm),usageKnown:usage!==null,fallbackIndex:idx});
+    recordAttempt(decisionId,providerId,upstreamModel,"success",200,undefined,{observedModel,identityKnown:observedModel!==null,usageKnown:usage!==null,fallbackIndex:idx});
     res.end();return;
    }
    if(!stream){
@@ -393,7 +424,7 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
    const sendEv=(ev:string,obj:unknown)=>{if(!res.writableEnded)res.write(`event: ${ev}\ndata: ${JSON.stringify(obj)}\n\n`);};
    sendEv("message_start",{type:"message_start",message:{id:msgId,type:"message",role:"assistant",model:requested,content:[],stop_reason:null,usage:{input_tokens:0,output_tokens:0}}});
    sendEv("content_block_start",{type:"content_block_start",index:0,content_block:{type:"text",text:""}});
-   let stopReason="end_turn";let inTok:number|null=null,outTok:number|null=null;let observedModel:string|null=null;
+   let stopReason="end_turn";let finished=false;let inTok:number|null=null,outTok:number|null=null;let observedModel:string|null=null;
    const toolAcc=new Map<number,{id:string;name:string;args:string}>();
    try{
     const reader=up.body?.getReader();if(!reader)throw Error("no-body");
@@ -405,20 +436,22 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
      const delta=(choice.delta??{}) as {content?:unknown;tool_calls?:Array<Record<string,unknown>>};
      if(typeof delta.content==="string"&&delta.content)sendEv("content_block_delta",{type:"content_block_delta",index:0,delta:{type:"text_delta",text:delta.content}});
      for(const tc of delta.tool_calls??[]){const i=Number(tc.index??0);const fn=(tc.function??{}) as {name?:string;arguments?:string};const c0=toolAcc.get(i)??{id:"",name:"",args:""};if(tc.id)c0.id=String(tc.id);if(fn.name)c0.name+=fn.name;if(fn.arguments)c0.args+=fn.arguments;toolAcc.set(i,c0);}
+     if(choice.finish_reason)finished=true;
      if(choice.finish_reason==="tool_calls")stopReason="tool_use";else if(choice.finish_reason==="length")stopReason="max_tokens";else if(choice.finish_reason)stopReason="end_turn";
     };
     for(;;){const {done,value}=await reader.read();if(done)break;buf+=dec.decode(value,{stream:true});let i:number;while((i=buf.indexOf("\n"))>=0){const line=buf.slice(0,i).trim();buf=buf.slice(i+1);if(line.startsWith("data:")){const pl=line.slice(5).trim();if(pl&&pl!=="[DONE]")handleChunk(JSON.parse(pl) as Record<string,unknown>);}}}
     if(buf.trim().startsWith("data:")){const pl=buf.trim().slice(5).trim();if(pl&&pl!=="[DONE]")handleChunk(JSON.parse(pl) as Record<string,unknown>);}
-   }catch{if(ac.signal.aborted){res.destroy();settle(null);return;}}
+   }catch(e){throw e;}
+   if(!finished)throw Error("upstream-stream-incomplete");
+   sendEv("content_block_stop",{type:"content_block_stop",index:0});
    let bi=1;
    for(const [,tc] of [...toolAcc.entries()].sort((a,b)=>a[0]-b[0])){
-    let input:unknown;try{input=JSON.parse(tc.args||"{}");}catch{input={};}
+    let input:unknown;try{input=JSON.parse(tc.args||"{}");}catch{throw Error("invalid-upstream-tool-arguments");}
     sendEv("content_block_start",{type:"content_block_start",index:bi,content_block:{type:"tool_use",id:tc.id,name:tc.name,input}});
     sendEv("content_block_delta",{type:"content_block_delta",index:bi,delta:{type:"input_json_delta",partial_json:tc.args}});
     sendEv("content_block_stop",{type:"content_block_stop",index:bi});bi++;
    }
    if(toolAcc.size)stopReason="tool_use";
-   sendEv("content_block_stop",{type:"content_block_stop",index:0});
    sendEv("message_delta",{type:"message_delta",delta:{stop_reason:stopReason},usage:{output_tokens:outTok??0,input_tokens:inTok??0,factory_usage_known:inTok!==null&&outTok!==null}});
    sendEv("message_stop",{type:"message_stop"});
    settle(inTok!==null&&outTok!==null?{inputTokens:inTok,outputTokens:outTok}:null);
@@ -427,7 +460,13 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
   }
   settle(null);
   anthropicError(res,lastStatus,lastKind,"Gateway: ningún upstream autorizado respondió (contingencia agotada)."+(lastReason?` Detalle: ${lastReason}.`:""));
+ }catch{
+  if(activeAttempt)recordAttempt(decisionId,activeAttempt.providerId,activeAttempt.modelId,clientClosed?"client-cancelled":"response-incomplete",undefined);
+  settle(null);
+  if(res.headersSent)res.destroy();
+  else anthropicError(res,currentAc?.signal.aborted?504:502,"api_error","Respuesta upstream incompleta o desconocida; sin fallback.");
  }finally{
+  if(activeTimer)clearTimeout(activeTimer);
   inFlight=Math.max(0,inFlight-1);
  }
 }
