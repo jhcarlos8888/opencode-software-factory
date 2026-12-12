@@ -32,6 +32,157 @@ const PLUGIN_MCP_ASK=new Set([
  "mcp__plugin_factory_router__route_select","mcp__plugin_factory_router__discover_catalog","mcp__plugin_factory_router__route_record_attempt","mcp__plugin_factory_router__route_recover","mcp__plugin_factory_router__route_settle_budget",
  "mcp__plugin_factory_audit__audit_run_simulated","mcp__plugin_factory_audit__audit_run_real","mcp__plugin_factory_audit__audit_cancel_run","mcp__plugin_factory_audit__audit_remediation_cycle_simulated","mcp__plugin_factory_audit__audit_remediation_real"
 ]);
+// MCP externos oficiales (Misión III paridad): clasificación EXPLÍCITA
+// herramienta por herramienta; jamás por namespace completo.
+// Context7: consultas de documentación de solo lectura (egreso acotado a
+// ids de librería/temas; nunca enviar secretos en las consultas).
+const CONTEXT7_ALLOW=new Set([
+ "mcp__plugin_factory_context7__resolve-library-id","mcp__plugin_factory_context7__query-docs"
+]);
+// Playwright: inspección de solo lectura (allow) vs navegación/interacción/
+// captura/ejecución en página (ask, aprobación humana). browser_run_code_unsafe
+// ejecuta código arbitrario del servidor: DENEGADO siempre (fail-closed).
+const PLAYWRIGHT_ALLOW=new Set([
+ "mcp__plugin_factory_playwright__browser_snapshot","mcp__plugin_factory_playwright__browser_console_messages",
+ "mcp__plugin_factory_playwright__browser_network_requests","mcp__plugin_factory_playwright__browser_network_request",
+ "mcp__plugin_factory_playwright__browser_find","mcp__plugin_factory_playwright__browser_wait_for"
+]);
+const PLAYWRIGHT_ASK=new Set([
+ "mcp__plugin_factory_playwright__browser_navigate","mcp__plugin_factory_playwright__browser_navigate_back",
+ "mcp__plugin_factory_playwright__browser_click","mcp__plugin_factory_playwright__browser_type",
+ "mcp__plugin_factory_playwright__browser_fill_form","mcp__plugin_factory_playwright__browser_press_key",
+ "mcp__plugin_factory_playwright__browser_hover","mcp__plugin_factory_playwright__browser_drag",
+ "mcp__plugin_factory_playwright__browser_select_option","mcp__plugin_factory_playwright__browser_drop",
+ "mcp__plugin_factory_playwright__browser_file_upload","mcp__plugin_factory_playwright__browser_handle_dialog",
+ "mcp__plugin_factory_playwright__browser_take_screenshot","mcp__plugin_factory_playwright__browser_tabs",
+ "mcp__plugin_factory_playwright__browser_close","mcp__plugin_factory_playwright__browser_resize",
+ "mcp__plugin_factory_playwright__browser_evaluate"
+]);
+const PLAYWRIGHT_DENY=new Set([
+ "mcp__plugin_factory_playwright__browser_run_code_unsafe"
+]);
+// REA (170 herramientas del servidor oficial rea-agents@6.4.0): análisis
+// estático/declarativo (allow) vs ejecución dinámica, captura, adb,
+// mutaciones del análisis o escritura de artefactos (ask). Cualquier
+// herramienta rea no listada => denegada (fail-closed).
+const REA_ALLOW=new Set([
+ "mcp__plugin_factory_rea__address_name", "mcp__rea__address_name", "mcp__plugin_factory_rea__address_to_file_offset",
+ "mcp__rea__address_to_file_offset", "mcp__plugin_factory_rea__analyze_function", "mcp__rea__analyze_function",
+ "mcp__plugin_factory_rea__analyze_javascript_application", "mcp__rea__analyze_javascript_application", "mcp__plugin_factory_rea__analyze_swift_types",
+ "mcp__rea__analyze_swift_types", "mcp__plugin_factory_rea__analyze_web_bundle", "mcp__rea__analyze_web_bundle",
+ "mcp__plugin_factory_rea__batch_decompile", "mcp__rea__batch_decompile", "mcp__plugin_factory_rea__binary_overview",
+ "mcp__rea__binary_overview", "mcp__plugin_factory_rea__binary_session", "mcp__rea__binary_session",
+ "mcp__plugin_factory_rea__close_binary", "mcp__rea__close_binary", "mcp__plugin_factory_rea__compare_application_versions",
+ "mcp__rea__compare_application_versions", "mcp__plugin_factory_rea__compare_artifacts", "mcp__rea__compare_artifacts",
+ "mcp__plugin_factory_rea__compare_bundles", "mcp__rea__compare_bundles", "mcp__plugin_factory_rea__compare_functions",
+ "mcp__rea__compare_functions", "mcp__plugin_factory_rea__compare_javascript_export_shapes", "mcp__rea__compare_javascript_export_shapes",
+ "mcp__plugin_factory_rea__compare_managed_members", "mcp__rea__compare_managed_members", "mcp__plugin_factory_rea__compare_process_captures",
+ "mcp__rea__compare_process_captures", "mcp__plugin_factory_rea__compare_source_to_bundle", "mcp__rea__compare_source_to_bundle",
+ "mcp__plugin_factory_rea__compare_web_captures", "mcp__rea__compare_web_captures", "mcp__plugin_factory_rea__compare_web_screenshots",
+ "mcp__rea__compare_web_screenshots", "mcp__plugin_factory_rea__correlate_static_and_runtime", "mcp__rea__correlate_static_and_runtime",
+ "mcp__plugin_factory_rea__current_address", "mcp__rea__current_address", "mcp__plugin_factory_rea__current_document",
+ "mcp__rea__current_document", "mcp__plugin_factory_rea__current_procedure", "mcp__rea__current_procedure",
+ "mcp__plugin_factory_rea__decompile_jeb_item", "mcp__rea__decompile_jeb_item", "mcp__plugin_factory_rea__demangle_swift",
+ "mcp__rea__demangle_swift", "mcp__plugin_factory_rea__discover_webmcp_tools", "mcp__rea__discover_webmcp_tools",
+ "mcp__plugin_factory_rea__evaluate_reconstruction_coverage", "mcp__rea__evaluate_reconstruction_coverage", "mcp__plugin_factory_rea__export_web_scripts",
+ "mcp__rea__export_web_scripts", "mcp__plugin_factory_rea__find_changed_behavior", "mcp__rea__find_changed_behavior",
+ "mcp__plugin_factory_rea__find_xrefs_to_name", "mcp__rea__find_xrefs_to_name", "mcp__plugin_factory_rea__get_call_graph",
+ "mcp__rea__get_call_graph", "mcp__plugin_factory_rea__get_evidence_bundle", "mcp__rea__get_evidence_bundle",
+ "mcp__plugin_factory_rea__get_navigation_context", "mcp__rea__get_navigation_context", "mcp__plugin_factory_rea__get_objc_classes",
+ "mcp__rea__get_objc_classes", "mcp__plugin_factory_rea__get_objc_protocols", "mcp__rea__get_objc_protocols",
+ "mcp__plugin_factory_rea__import_evidence_bundle", "mcp__rea__import_evidence_bundle", "mcp__plugin_factory_rea__import_managed_reconstruction",
+ "mcp__rea__import_managed_reconstruction", "mcp__plugin_factory_rea__inspect_adb_client", "mcp__rea__inspect_adb_client",
+ "mcp__plugin_factory_rea__inspect_adb_device", "mcp__rea__inspect_adb_device", "mcp__plugin_factory_rea__inspect_adb_display",
+ "mcp__rea__inspect_adb_display", "mcp__plugin_factory_rea__inspect_adb_package", "mcp__rea__inspect_adb_package",
+ "mcp__plugin_factory_rea__inspect_adb_window", "mcp__rea__inspect_adb_window", "mcp__plugin_factory_rea__inspect_address_context",
+ "mcp__rea__inspect_address_context", "mcp__plugin_factory_rea__inspect_analysis_view", "mcp__rea__inspect_analysis_view",
+ "mcp__plugin_factory_rea__inspect_android_class", "mcp__rea__inspect_android_class", "mcp__plugin_factory_rea__inspect_android_method",
+ "mcp__rea__inspect_android_method", "mcp__plugin_factory_rea__inspect_android_package", "mcp__rea__inspect_android_package",
+ "mcp__plugin_factory_rea__inspect_apktool_client", "mcp__rea__inspect_apktool_client", "mcp__plugin_factory_rea__inspect_artifact",
+ "mcp__rea__inspect_artifact", "mcp__plugin_factory_rea__inspect_asset_catalog", "mcp__rea__inspect_asset_catalog",
+ "mcp__plugin_factory_rea__inspect_binary_layout", "mcp__rea__inspect_binary_layout", "mcp__plugin_factory_rea__inspect_electron_page",
+ "mcp__rea__inspect_electron_page", "mcp__plugin_factory_rea__inspect_evm_interface", "mcp__rea__inspect_evm_interface",
+ "mcp__plugin_factory_rea__inspect_firmware_regions", "mcp__rea__inspect_firmware_regions", "mcp__plugin_factory_rea__inspect_jeb_client",
+ "mcp__rea__inspect_jeb_client", "mcp__plugin_factory_rea__inspect_keyed_archive", "mcp__rea__inspect_keyed_archive",
+ "mcp__plugin_factory_rea__inspect_macho", "mcp__rea__inspect_macho", "mcp__plugin_factory_rea__inspect_managed_artifact",
+ "mcp__rea__inspect_managed_artifact", "mcp__plugin_factory_rea__inspect_managed_members", "mcp__rea__inspect_managed_members",
+ "mcp__plugin_factory_rea__inspect_managed_native_boundaries", "mcp__rea__inspect_managed_native_boundaries", "mcp__plugin_factory_rea__inspect_native_api",
+ "mcp__rea__inspect_native_api", "mcp__plugin_factory_rea__inspect_native_data_type", "mcp__rea__inspect_native_data_type",
+ "mcp__plugin_factory_rea__inspect_native_dispatch_metadata", "mcp__rea__inspect_native_dispatch_metadata", "mcp__plugin_factory_rea__inspect_native_instruction",
+ "mcp__rea__inspect_native_instruction", "mcp__plugin_factory_rea__inspect_native_load_image", "mcp__rea__inspect_native_load_image",
+ "mcp__plugin_factory_rea__inspect_pe_resources", "mcp__rea__inspect_pe_resources", "mcp__plugin_factory_rea__inspect_plist",
+ "mcp__rea__inspect_plist", "mcp__plugin_factory_rea__inspect_recorded_crash", "mcp__rea__inspect_recorded_crash",
+ "mcp__plugin_factory_rea__inspect_signature", "mcp__rea__inspect_signature", "mcp__plugin_factory_rea__inspect_web_event_listeners",
+ "mcp__rea__inspect_web_event_listeners", "mcp__plugin_factory_rea__inspect_web_network_capture", "mcp__rea__inspect_web_network_capture",
+ "mcp__plugin_factory_rea__inspect_web_page", "mcp__rea__inspect_web_page", "mcp__plugin_factory_rea__list_adb_devices",
+ "mcp__rea__list_adb_devices", "mcp__plugin_factory_rea__list_adb_directory", "mcp__rea__list_adb_directory",
+ "mcp__plugin_factory_rea__list_adb_features", "mcp__rea__list_adb_features", "mcp__plugin_factory_rea__list_adb_packages",
+ "mcp__rea__list_adb_packages", "mcp__plugin_factory_rea__list_adb_processes", "mcp__rea__list_adb_processes",
+ "mcp__plugin_factory_rea__list_adb_services", "mcp__rea__list_adb_services", "mcp__plugin_factory_rea__list_architectures",
+ "mcp__rea__list_architectures", "mcp__plugin_factory_rea__list_bookmarks", "mcp__rea__list_bookmarks",
+ "mcp__plugin_factory_rea__list_browser_targets", "mcp__rea__list_browser_targets", "mcp__plugin_factory_rea__list_documents",
+ "mcp__rea__list_documents", "mcp__plugin_factory_rea__list_electron_targets", "mcp__rea__list_electron_targets",
+ "mcp__plugin_factory_rea__list_javascript_runtime_targets", "mcp__rea__list_javascript_runtime_targets", "mcp__plugin_factory_rea__list_jeb_units",
+ "mcp__rea__list_jeb_units", "mcp__plugin_factory_rea__list_names", "mcp__rea__list_names",
+ "mcp__plugin_factory_rea__list_procedures", "mcp__rea__list_procedures", "mcp__plugin_factory_rea__list_segments",
+ "mcp__rea__list_segments", "mcp__plugin_factory_rea__list_strings", "mcp__rea__list_strings",
+ "mcp__plugin_factory_rea__list_unknowns", "mcp__rea__list_unknowns", "mcp__plugin_factory_rea__next_address",
+ "mcp__rea__next_address", "mcp__plugin_factory_rea__prev_address", "mcp__rea__prev_address",
+ "mcp__plugin_factory_rea__procedure_address", "mcp__rea__procedure_address", "mcp__plugin_factory_rea__procedure_assembly",
+ "mcp__rea__procedure_assembly", "mcp__plugin_factory_rea__procedure_callees", "mcp__rea__procedure_callees",
+ "mcp__plugin_factory_rea__procedure_callers", "mcp__rea__procedure_callers", "mcp__plugin_factory_rea__procedure_info",
+ "mcp__rea__procedure_info", "mcp__plugin_factory_rea__procedure_pseudo_code", "mcp__rea__procedure_pseudo_code",
+ "mcp__plugin_factory_rea__procedure_references", "mcp__rea__procedure_references", "mcp__plugin_factory_rea__project_android_application_graph",
+ "mcp__rea__project_android_application_graph", "mcp__plugin_factory_rea__project_apple_application_graph", "mcp__rea__project_apple_application_graph",
+ "mcp__plugin_factory_rea__project_managed_application_graph", "mcp__rea__project_managed_application_graph", "mcp__plugin_factory_rea__pull_adb_package",
+ "mcp__rea__pull_adb_package", "mcp__plugin_factory_rea__read_adb_logcat", "mcp__rea__read_adb_logcat",
+ "mcp__plugin_factory_rea__read_adb_setting", "mcp__rea__read_adb_setting", "mcp__plugin_factory_rea__read_bytes",
+ "mcp__rea__read_bytes", "mcp__plugin_factory_rea__read_function_instructions", "mcp__rea__read_function_instructions",
+ "mcp__plugin_factory_rea__reconcile_javascript_runtime", "mcp__rea__reconcile_javascript_runtime", "mcp__plugin_factory_rea__resolve_adb_packages",
+ "mcp__rea__resolve_adb_packages", "mcp__plugin_factory_rea__resolve_containing_procedure", "mcp__rea__resolve_containing_procedure",
+ "mcp__plugin_factory_rea__resolve_native_call_targets", "mcp__rea__resolve_native_call_targets", "mcp__plugin_factory_rea__search_android_classes",
+ "mcp__rea__search_android_classes", "mcp__plugin_factory_rea__search_procedures", "mcp__rea__search_procedures",
+ "mcp__plugin_factory_rea__search_strings", "mcp__rea__search_strings", "mcp__plugin_factory_rea__unset_bookmark",
+ "mcp__rea__unset_bookmark", "mcp__plugin_factory_rea__verify_managed_native_boundaries", "mcp__rea__verify_managed_native_boundaries",
+ "mcp__plugin_factory_rea__verify_reconstruction", "mcp__rea__verify_reconstruction", "mcp__plugin_factory_rea__verify_unknown_resolution",
+ "mcp__rea__verify_unknown_resolution", "mcp__plugin_factory_rea__xrefs", "mcp__rea__xrefs",
+]);
+const REA_ASK=new Set([
+ "mcp__plugin_factory_rea__annotate_native_function", "mcp__rea__annotate_native_function", "mcp__plugin_factory_rea__build_call_path",
+ "mcp__rea__build_call_path", "mcp__plugin_factory_rea__build_reconstruction_obligation_ledger", "mcp__rea__build_reconstruction_obligation_ledger",
+ "mcp__plugin_factory_rea__capture_adb_screen", "mcp__rea__capture_adb_screen", "mcp__plugin_factory_rea__capture_browser_scenario",
+ "mcp__rea__capture_browser_scenario", "mcp__plugin_factory_rea__capture_electron_scenario", "mcp__rea__capture_electron_scenario",
+ "mcp__plugin_factory_rea__capture_native_ui_scenario", "mcp__rea__capture_native_ui_scenario", "mcp__plugin_factory_rea__capture_process_scenario",
+ "mcp__rea__capture_process_scenario", "mcp__plugin_factory_rea__capture_web_screenshot", "mcp__rea__capture_web_screenshot",
+ "mcp__plugin_factory_rea__collect_adb_bugreport", "mcp__rea__collect_adb_bugreport", "mcp__plugin_factory_rea__comment",
+ "mcp__rea__comment", "mcp__plugin_factory_rea__decode_android_resources", "mcp__rea__decode_android_resources",
+ "mcp__plugin_factory_rea__decode_interface_builder", "mcp__rea__decode_interface_builder", "mcp__plugin_factory_rea__export_evidence_bundle",
+ "mcp__rea__export_evidence_bundle", "mcp__plugin_factory_rea__extract_artifact", "mcp__rea__extract_artifact",
+ "mcp__plugin_factory_rea__extract_firmware", "mcp__rea__extract_firmware", "mcp__plugin_factory_rea__goto_address",
+ "mcp__rea__goto_address", "mcp__plugin_factory_rea__inline_comment", "mcp__rea__inline_comment",
+ "mcp__plugin_factory_rea__install_adb_package", "mcp__rea__install_adb_package", "mcp__plugin_factory_rea__observe_javascript_runtime",
+ "mcp__rea__observe_javascript_runtime", "mcp__plugin_factory_rea__observe_native_calls", "mcp__rea__observe_native_calls",
+ "mcp__plugin_factory_rea__observe_native_ui", "mcp__rea__observe_native_ui", "mcp__plugin_factory_rea__observe_web_execution",
+ "mcp__rea__observe_web_execution", "mcp__plugin_factory_rea__observe_web_session", "mcp__rea__observe_web_session",
+ "mcp__plugin_factory_rea__open_binary", "mcp__rea__open_binary", "mcp__plugin_factory_rea__open_jeb_project",
+ "mcp__rea__open_jeb_project", "mcp__plugin_factory_rea__pull_adb_file", "mcp__rea__pull_adb_file",
+ "mcp__plugin_factory_rea__push_adb_file", "mcp__rea__push_adb_file", "mcp__plugin_factory_rea__record_unknown",
+ "mcp__rea__record_unknown", "mcp__plugin_factory_rea__recover_javascript_sources", "mcp__rea__recover_javascript_sources",
+ "mcp__plugin_factory_rea__set_address_name", "mcp__rea__set_address_name", "mcp__plugin_factory_rea__set_addresses_names",
+ "mcp__rea__set_addresses_names", "mcp__plugin_factory_rea__set_bookmark", "mcp__rea__set_bookmark",
+ "mcp__plugin_factory_rea__set_comment", "mcp__rea__set_comment", "mcp__plugin_factory_rea__set_inline_comment",
+ "mcp__rea__set_inline_comment", "mcp__plugin_factory_rea__start_adb_activity", "mcp__rea__start_adb_activity",
+ "mcp__plugin_factory_rea__start_adb_app", "mcp__rea__start_adb_app", "mcp__plugin_factory_rea__stop_adb_app",
+ "mcp__rea__stop_adb_app", "mcp__plugin_factory_rea__trace_android_references", "mcp__rea__trace_android_references",
+ "mcp__plugin_factory_rea__trace_application_feature", "mcp__rea__trace_application_feature", "mcp__plugin_factory_rea__trace_call_path",
+ "mcp__rea__trace_call_path", "mcp__plugin_factory_rea__trace_dylib_resolution", "mcp__rea__trace_dylib_resolution",
+ "mcp__plugin_factory_rea__trace_feature", "mcp__rea__trace_feature", "mcp__plugin_factory_rea__trace_javascript_semantics",
+ "mcp__rea__trace_javascript_semantics", "mcp__plugin_factory_rea__trace_native_ui_action", "mcp__rea__trace_native_ui_action",
+ "mcp__plugin_factory_rea__trace_native_values", "mcp__rea__trace_native_values", "mcp__plugin_factory_rea__trace_web_module_imports",
+ "mcp__rea__trace_web_module_imports", "mcp__plugin_factory_rea__trace_web_source_location", "mcp__rea__trace_web_source_location",
+ "mcp__plugin_factory_rea__uninstall_adb_package", "mcp__rea__uninstall_adb_package", "mcp__plugin_factory_rea__update_unknown",
+ "mcp__rea__update_unknown",
+]);
 
 interface Verdict{exit:"allow"|"ask"|"deny";reason?:string}
 const allow=():Verdict=>({exit:"allow"});
@@ -77,6 +228,12 @@ async function decide(name:unknown,input:unknown,cwd:unknown):Promise<Verdict>{
  if(name.startsWith("mcp__")){
   if(PLUGIN_MCP_ALLOW.has(name))return allow();
   if(PLUGIN_MCP_ASK.has(name))return ask("Operación de persistencia/delegación de la fábrica; requiere aprobación humana.");
+  // MCP externos oficiales (paridad): clasificación explícita por herramienta.
+  if(CONTEXT7_ALLOW.has(name)||PLAYWRIGHT_ALLOW.has(name)||REA_ALLOW.has(name))return allow();
+  if(PLAYWRIGHT_DENY.has(name))return deny("browser_run_code_unsafe ejecuta código arbitrario del servidor MCP de Playwright; denegado siempre por diseño (fail-closed): "+name);
+  if(PLAYWRIGHT_ASK.has(name))return ask("Playwright: navegación/interacción/captura/ejecución en página con efectos; requiere aprobación humana (perfil aislado, sin datos personales).");
+  if(REA_ASK.has(name))return ask("REA: operación dinámica, de captura, adb, mutación del análisis o escritura de artefactos; requiere aprobación humana y aislamiento proporcional.");
+  if(name.startsWith("mcp__plugin_factory_context7__")||name.startsWith("mcp__plugin_factory_playwright__")||name.startsWith("mcp__plugin_factory_rea__")||name.startsWith("mcp__rea__"))return deny("Herramienta MCP externa no catalogada; se deniega (fail-closed): "+name);
   if(name.startsWith("mcp__plugin_factory_"))return deny("Herramienta MCP de la fábrica no catalogada; se deniega (fail-closed): "+name);
   return ask("Servidor MCP ajeno a la fábrica; requiere valoración humana.");
  }

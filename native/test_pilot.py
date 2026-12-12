@@ -2307,6 +2307,11 @@ console.log(JSON.stringify(out));
                        t("WebFetch",{"url":"https://example.com"}),  # egreso de red: cerrado
                        t("SomeUnknownTool",{"x":1}),
                        t("mcp__plugin_factory_ledger__herramienta_desconocida",{}),  # tool del plugin no catalogada
+                       t("mcp__plugin_factory_playwright__browser_run_code_unsafe",{}),  # ejecución arbitraria: deny siempre
+                       t("mcp__plugin_factory_context7__herramienta_inventada",{}),  # externa no catalogada: fail-closed
+                       t("mcp__plugin_factory_playwright__herramienta_inventada",{}),
+                       t("mcp__plugin_factory_rea__herramienta_inventada",{}),
+                       t("mcp__rea__herramienta_inventada",{}),
                        t("",{}),
                        self.hook("no es json")]:
             self.assertEqual(rc,2,err); self.assertIn("[Auditor Software Factory]",err)
@@ -2319,7 +2324,13 @@ console.log(JSON.stringify(out));
               t("mcp__plugin_factory_delegate__run_delegation",{"runId":"x","agentId":"architect"}),
               t("mcp__plugin_factory_audit__audit_run_simulated",{}),
               t("Bash",{"command":"git push origin main"}),  # política Git: ask explícito
-              t("mcp__otro_servidor__alguna_tool",{})]
+              t("mcp__otro_servidor__alguna_tool",{}),
+              t("mcp__plugin_factory_playwright__browser_navigate",{"url":"http://127.0.0.1:8791/"}),
+              t("mcp__plugin_factory_playwright__browser_click",{}),
+              t("mcp__plugin_factory_playwright__browser_take_screenshot",{}),
+              t("mcp__plugin_factory_playwright__browser_evaluate",{}),
+              t("mcp__rea__capture_process_scenario",{}),
+              t("mcp__plugin_factory_rea__open_binary",{})]
         for rc,err,out in asks:
             self.assertEqual(rc,0); decision=json.loads(out)["hookSpecificOutput"]
             self.assertEqual(decision["permissionDecision"],"ask")
@@ -2331,6 +2342,12 @@ console.log(JSON.stringify(out));
                      t("mcp__plugin_factory_planner__pilot_status",{}),
                      t("mcp__plugin_factory_ledger__get_task",{"threadId":"x"}),
                      t("mcp__plugin_factory_delegate__delegate_status",{}),
+                     t("mcp__plugin_factory_context7__resolve-library-id",{"libraryName":"react","query":"hooks"}),
+                     t("mcp__plugin_factory_context7__query-docs",{"libraryId":"/facebook/react","query":"useState"}),
+                     t("mcp__plugin_factory_playwright__browser_snapshot",{}),
+                     t("mcp__plugin_factory_playwright__browser_console_messages",{}),
+                     t("mcp__plugin_factory_rea__analyze_javascript_application",{"input_path":"/tmp/x"}),
+                     t("mcp__rea__binary_overview",{}),
                      t("mcp__plugin_factory_audit__audit_status",{})]:
             self.assertEqual(rc,0); self.assertEqual(out.strip(),"")
 
