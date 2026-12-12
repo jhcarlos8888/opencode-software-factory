@@ -8,7 +8,7 @@
 
 ## Orden sugerido (de menor a mayor riesgo)
 1. **Pre-checks sin inferencia**: `claude plugin validate native/dist/factory --strict`,
-   `python3 native/test_pilot.py` (30/30), `npm run verify` en `control-center/`.
+   `python3 native/test_pilot.py` (36/36), `npm run verify` en `control-center/`.
 2. **Descubrimiento declarado**: `python3 native/dist/factory/scripts/models.py discover --state-dir <ESTADO>`
    y revisión de `quota-view` (todo nace deshabilitado, coste desconocido).
 3. **OpenCode Free (solo elegibilidad, jamás upstream de Claude)**: verificar
@@ -41,3 +41,46 @@
 - Bloqueos fail-closed reproducidos con BD corrupta y sin registro.
 Si cualquier criterio falla, la funcionalidad queda BLOQUEADA y se documenta
 en 07/08/09; no se declara verde sin evidencia fresca.
+
+
+## Comandos reproducibles: gateway aislado OpenRouter + Groq (sin claves en el repo)
+
+> Las claves las fija el OPERADOR en su entorno (jamás en archivos del repo,
+> prompts ni esta documentación). El estado es un directorio aislado nuevo;
+> nunca el estado activo de la fábrica original. Requiere el registro FAMR
+> poblado por CLI humana (`models.py import --apply` con hashes) antes de
+> arrancar: sin registro, el gateway con `REQUIRE_REGISTRY=1` no sirve nada.
+
+```bash
+cd /ruta/al/worktree/feature-claude-native-factory   # NO master
+export FACTORY_STATE_DIR=/ruta/aislada/factory-state-v1   # canónica, sin symlinks
+export FACTORY_GATEWAY_TOKEN="$(openssl rand -hex 16)"    # solo esta terminal
+export OPENROUTER_API_KEY="..."   # operador; el gateway solo recibe el NOMBRE vía KEYENV
+export GROQ_API_KEY="..."
+
+FACTORY_GATEWAY_PORT=8787 \
+FACTORY_GATEWAY_STATE_DIR="$FACTORY_STATE_DIR" \
+FACTORY_GATEWAY_REQUIRE_REGISTRY=1 \
+FACTORY_GATEWAY_PROVIDERS=openrouter,groq \
+FACTORY_GATEWAY_UPSTREAM_OPENROUTER=https://openrouter.ai/api/v1 \
+FACTORY_GATEWAY_KEYENV_OPENROUTER=OPENROUTER_API_KEY \
+FACTORY_GATEWAY_PROTOCOL_OPENROUTER=anthropic \
+FACTORY_GATEWAY_UPSTREAM_GROQ=https://api.groq.com/openai/v1 \
+FACTORY_GATEWAY_KEYENV_GROQ=GROQ_API_KEY \
+FACTORY_GATEWAY_PROTOCOL_GROQ=openai \
+FACTORY_GATEWAY_MODELS="openrouter/<modelo-exacto-autorizado>,groq/<modelo-exacto-autorizado>" \
+FACTORY_GATEWAY_FALLBACKS="openrouter/<exacto>=groq/<exacto>" \
+node native/dist/factory/runtime/gateway.mjs
+# Esperado: {"gateway":"factory-anthropic-messages","host":"127.0.0.1",...,"registry":"sqlite"}
+# Salud: curl -s http://127.0.0.1:8787/healthz
+# Claude Code apunta su ANTHROPIC_BASE_URL a http://127.0.0.1:8787 con el token
+# de gateway como ANTHROPIC_API_KEY de la sesión (sin tocar config global a mano:
+# hacerlo solo en la terminal de la prueba, nunca persistido por la fábrica).
+```
+
+Verificaciones tras el arranque (con cuota real autorizada por el usuario):
+`x-factory-agent` = especialista con pref persistida; comprobar en
+`<estado>/control-center/control-center.sqlite` que cada intento dejó fila en
+`router_attempts` (incl. el exitoso, con `identityKnown`/`usageKnown`), que la
+decisión NO fue sobrescrita por el fallback y que la reserva quedó
+`settled` solo con usage observado (`settled_unknown` en caso contrario).

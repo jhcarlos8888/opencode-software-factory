@@ -45,3 +45,64 @@ Coste desconocido excluido SIEMPRE; clases subscription/free/known/unknown con `
 - **Gateway multiproveedor (D)**: proveedores/upstreams cerrados por env por proveedor (`FACTORY_GATEWAY_UPSTREAM_<P>`, `..._KEYENV_<P>` solo nombre, `..._PROTOCOL_<P>`), `redirect:"error"`, timeouts y concurrencia tope, denegación `opencode/` por defecto; registro+reserva+decisiones en BD si `FACTORY_GATEWAY_STATE_DIR` (fail-closed con `REQUIRE_REGISTRY=1`); failover ≤2 saltos definidos por `FACTORY_GATEWAY_FALLBACKS` SOLO antes de emitir respuesta (jamás a mitad de stream); 429 ⇒ cooldown de proveedor en BD (cuota compartida: la segunda petición ni golpea el proveedor caído). Verificado con dos upstreams falsos locales.
 - **CLI humana ampliada** (`native/models.py`): `discover` (declarado, deshabilitado), `provider-connect`/`provider-revoke` (solo referencia `env:NOMBRE`, jamás secretos), `quota-view`, `decisions-view`, `recover-model`.
 - Matriz §G verificada: BD corrupta/ausente sin legacy ⇒ bloqueado; modelo disabled/coste desconocido ⇒ bloqueado; reservas acumulativas bloquean invocación; SDK desde artefacto copiado; identidad observada incorrecta; contingencia entre dos upstreams falsos con cuota compartida. 31/31 tests, validate --strict ×2 PASS, `npm run verify` exit 0. Nada ejercido contra proveedores reales; certificación productiva sigue BLOQUEADA (ver 12).
+
+
+## Cierre focalizado de seguridad e integración (post-auditoría independiente)
+
+> Esta sección SUSTITUYE cualquier afirmación anterior en contradicción
+> (en particular: la decisión del gateway ya NO se sobrescribe con el
+> proveedor que respondió; la política del gateway ya NO es fija
+> `subscription+free`; audit ya NO contabiliza consumo desconocido como 0).
+
+- **A. Elegibilidad económica/privacidad** (`router-select.mts`): la política
+  se aplica a la clase del MODELO (`effectiveModelClass`: known⇒paid,
+  free⇒free/local, subscription⇒subscription), no solo a la del proveedor.
+  Precios: `priceVerifiedAt` debe ser fecha ISO válida, no futura y ≤90 días;
+  `priceExpiresAt` caducado ⇒ bloqueado; coherencia coste/clase
+  (free con precio >0 ⇒ `price-incoherent`). Suscripción: solo con
+  `quota_kind=known` + `quotaVerifiedAt` fresco + `additionalBillingBlocked=true`.
+  Datos: `dataClassification` (public<internal<confidential; =máx(pref,arg);
+  las cabeceras del gateway solo endurecen) exige `productionDataAllowed`,
+  y en confidencial además `privacyReviewed`+`termsReviewed` y
+  `trainsOnData≠true`; `evaluationOnly` bloquea uso interno/confidencial.
+  Reproducido y cerrado: precio caducado, modelo de pago bajo free-only y
+  timestamp malformado ya devuelven `ok:false`.
+- **B. Ejecución unificada**: `audit.mts` ahora sí ejecuta
+  `routerGuard`+`routerReserve`+`routerSettle` por turno ANTES de invocar
+  (OpenCode y Claude SDK) y también en remediación/revalidación focalizada;
+  delegate y gateway usan el mismo núcleo. Orden: política → elegibilidad →
+  reserva → ejecución → identidad/consumo observados → liquidación → evidencia.
+  Los modos contract-test/simulación siguen separados y jamás certifican.
+- **C. Presupuestos**: una sola implementación transaccional
+  (`routerReserve`/`routerSettle` del guardia) para delegate, audit y gateway.
+  Importes inválidos/negativos/no finitos se rechazan; presupuesto 0 = cero
+  (ninguna reserva positiva pasa). Consumo desconocido liquida
+  `settled_unknown` conservando el máximo (audit: `turnTokens:null`,
+  `unknownUsageTurns`, acumulado conservador en el artefacto de modalidad;
+  gateway: cabecera `x-factory-usage-known:false`, jamás usage inventado para
+  liberar presupuesto).
+- **D. Contingencia por especialista**: el gateway resuelve la pref
+  persistida del agente (`x-factory-agent` solo selecciona; el token del
+  operador es la frontera) — política, presupuesto, ancla de proveedor,
+  `preferredEngine`, capacidades y clasificación salen de la BD. La cadena
+  `FACTORY_GATEWAY_FALLBACKS` es solo una restricción adicional: cada
+  alternativa se re-evalúa (allowlist, denegados, elegibilidad completa).
+- **E. Trazabilidad/cancelación**: la decisión del gateway nace como intento
+  (seleccionado nulo) y jamás se sobrescribe; cada intento —incluido el
+  exitoso— es una fila `router_attempts` con identidad/usage observados
+  (`identityKnown:false` si el upstream no devolvió modelo; en audit la
+  identidad ausente rechaza el turno). AbortController por intento:
+  cancelación del cliente ⇒ sin fallback ni duplicar efectos; timeout ⇒
+  contingencia pre-respuesta; nada de failover tras emitir el stream.
+- **F. Instalación**: gateway y ejecutores conservan el aislamiento de
+  `FACTORY_STATE_DIR` canónico sin solape con el estado activo (fail-closed
+  al arrancar). Grants persistentes y sandbox bwrap siguen BLOQUEADOS
+  técnicamente (sin callback humano→hook; ver 08): no se inventan garantías.
+- **G. Regresiones**: `test_eligibility_economic_matrix`,
+  `test_audit_ineligible_does_not_invoke`,
+  `test_remediation_ineligible_does_not_invoke`,
+  `test_famr_gateway_budgets_and_fallbacks` (presupuesto acumulativo, cuota
+  restablecida, fallbacks fuera de allowlist/contra pref, historial,
+  timeout sin duplicar), `test_audit_claude_unknown_usage_and_identity`.
+  Suite: 36/36, validate --strict ×2 PASS, `npm run verify` exit 0.
+  Sigue sin ejercerse inferencia real; certificación productiva BLOQUEADA.
