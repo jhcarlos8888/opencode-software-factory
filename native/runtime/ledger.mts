@@ -25,7 +25,7 @@ if(explicitReal!==explicitStateDir)throw Error("FACTORY_STATE_DIR contiene enlac
 const activeReal=(()=>{try{return realpathSync(ACTIVE_STATE_ROOT);}catch{return ACTIVE_STATE_ROOT;}})();
 const SEP=resolve("/");
 if(explicitReal===activeReal||explicitReal.startsWith(activeReal+SEP)||activeReal.startsWith(explicitReal+SEP))throw Error("FACTORY_STATE_DIR se solapa con el estado activo de la fábrica; el ledger nativo se niega (fail-closed).");
-const {createWorkThread,getWorkThreadSnapshot,listWorkThreadHistory,addWorkMessage,createExecutionRecords,getExecutionSnapshot,getFactoryDatabase,updateExecutionRun,updateExecutionAgent,addExecutionEvent,markUnfinishedExecutionsInterrupted,recoverMetricsOnlySummaries}=await import("../../control-center/src/api/database.js");
+const {createWorkThread,getWorkThreadSnapshot,listWorkThreadHistory,addWorkMessage,createExecutionRecords,getExecutionSnapshot,getFactoryDatabase,updateExecutionRun,updateExecutionAgent,addExecutionEvent,markUnfinishedExecutionsInterrupted,recoverMetricsOnlySummaries,listAssignments}=await import("../../control-center/src/api/database.js");
 const {redactSecrets}=await import("../../control-center/src/api/redaction.js");
 const {createHandoffId,prepareHandoffOutput,createHandoffDescriptor}=await import("../../control-center/src/api/orchestration.js");
 const {historicalPermissionInventory}=await import("../../control-center/src/api/auditor-registry.js");
@@ -148,16 +148,30 @@ async function call(name:unknown,a:unknown){
   if(!Array.isArray(args.roster)||!args.roster.length||args.roster.length>7)throw Error("Roster inválido.");
   const roster=args.roster.map(x=>text(x,64));
   if(new Set(roster).size!==roster.length||roster.some(x=>!SPECIALISTS.has(x)))throw Error("El roster debe contener especialistas reales sin duplicados.");
+  // B10: el gestor resuelve las ASIGNACIONES AUTORIZADAS al crear la ronda.
+  // El snapshot queda inmutable: cambios posteriores de preferencias no
+  // alteran la identidad histórica de la ejecución. Sin asignación habilitada
+  // para un especialista, la ronda NO se crea (fail-closed: sin identidad de
+  // motor/modelo no existe configuración ficticia posible).
+  const assignments=listAssignments().filter(a=>(a.engine==="opencode"||a.engine==="claude")&&a.enabled&&SPECIALISTS.has(a.agentId));
+  const byAgent=new Map(assignments.map(a=>[a.agentId,a]));
+  const missing=roster.filter(agentId=>!byAgent.has(agentId));
+  if(missing.length)throw Error("Sin asignación autoritativa habilitada para: "+missing.join(", ")+". La ronda no se crea sin identidad de motor y modelo (fail-closed; gestiona asignaciones con la CLI o importación aprobada).");
+  const resolved=roster.map(agentId=>{
+   const a=byAgent.get(agentId)!;
+   return {agentId,engine:a.engine,modelId:a.modelId,permissionMode:a.permissionMode};
+  });
   const projectPath=await sessionProjectRoot();
   const instructions="instructions"in args?redactSecrets(text(args.instructions,MAX_INSTRUCTIONS)):redactSecrets(snapshot.thread.objective);
   const runId=randomUUID();
   const roundNumber=snapshot.rounds.length+1;
+  const configurationSnapshot={version:1,source:"agent_assignments",resolvedAt:new Date().toISOString(),assignments:resolved.map(r=>({agentId:r.agentId,engine:r.engine,modelId:r.modelId,permissionProfile:"read-only"}))};
   createExecutionRecords(
-   {id:runId,threadId,roundNumber,configurationSnapshot:null,continuityContext:"",projectPath,instructions,status:"running",startedAt:new Date().toISOString()},
-   roster.map(agentId=>({id:randomUUID(),agentId,engine:"claude" as const,modelId:"claude-session",permissionProfile:"read-only" as const,status:"queued" as const}))
+   {id:runId,threadId,roundNumber,configurationSnapshot,continuityContext:"",projectPath,instructions,status:"running",startedAt:new Date().toISOString()},
+   resolved.map(r=>({id:randomUUID(),agentId:r.agentId,engine:r.engine,modelId:r.modelId,permissionProfile:"read-only" as const,status:"queued" as const}))
   );
-  addExecutionEvent(runId,"ledger","run-started","Ronda de consulta registrada por el runtime; roster: "+roster.join(", "));
-  return {runId,roundNumber,roster,provenance:"runtime",note:"Ronda registrada; no autoriza ejecución. Usa record_run_evidence para adjuntar evidencia declarada."};
+  addExecutionEvent(runId,"ledger","run-started","Ronda registrada por el runtime con snapshot inmutable de asignaciones; roster: "+roster.join(", ")+" ("+resolved.map(r=>r.agentId+":"+r.engine+"/"+r.modelId).join(", ")+").");
+  return {runId,roundNumber,roster,configurationSnapshot,provenance:"runtime",note:"Ronda registrada con identidad de motor/modelo resuelta de las asignaciones autoritativas (snapshot inmutable); no autoriza ejecución por sí misma."};
  }
  if(name==="get_run"){
   const snapshot=getExecutionSnapshot(threadIdOf(args.runId));

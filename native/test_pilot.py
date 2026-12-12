@@ -8,6 +8,13 @@ def msg(i,method,params=None):
     return {"jsonrpc":"2.0","id":i,"method":method,"params":params or {}}
 def tool(i,name,args): return msg(i,"tools/call",{"name":name,"arguments":args})
 def body(r): return json.loads(r["result"]["content"][0]["text"])
+
+def seed_assignments(d,agents=("architect","build","implementer","reviewer","tester","reverse","cloud-arbiter")):
+    db=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
+    for agent in agents:
+        db.execute("INSERT OR REPLACE INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES (?,'opencode','opencode-go/deepseek-v4.1-flash','read-only','manual',1,datetime('now'))",(agent,))
+    db.commit(); db.close()
+
 class Pilot(unittest.TestCase):
     def test_inventory(self):
         inv=json.loads((PLUGIN/"inventory.json").read_text())
@@ -110,6 +117,7 @@ class Pilot(unittest.TestCase):
             self.assertIn("run-ledger",status["available"]); self.assertIn("provenance-separation",status["available"])
             self.assertEqual(body(first[2])["provenance"],"runtime")
             tid=body(first[2])["threadId"]
+            seed_assignments(d)
             r=rpc("ledger.mjs",[
                 tool(1,"start_run",{"threadId":"missing","roster":["architect"]}),
                 tool(2,"start_run",{"threadId":tid,"roster":["falso-agente"]}),
@@ -150,12 +158,10 @@ class Pilot(unittest.TestCase):
             env=dict(os.environ,FACTORY_STATE_DIR=d)
             first=rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Delegación de prueba"})],ROOT,env)
             tid=body(first[0])["threadId"]
+            seed_assignments(d,agents=("architect",))
             runs=rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect"]})],ROOT,env)
             rid=body(runs[0])["runId"]
             # Siembra una asignación autoritativa en la BD aislada (simula la configuración del usuario)
-            db=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
-            db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES ('architect','opencode','opencode-go/deepseek-v4.1-flash','read-only','manual',1,datetime('now'))")
-            db.commit(); db.close()
             status=rpc("delegate.mjs",[tool(1,"delegate_status",{})],ROOT,env)
             s=body(status[0])
             self.assertFalse(s["executionEnabled"]); self.assertFalse(s["authorizesExecution"])
@@ -197,11 +203,9 @@ class Pilot(unittest.TestCase):
             # Perfil activo con motor auxiliar deshabilitado: la delegación se bloquea aunque el flag esté activo
             first=rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Perfiles"})],ROOT,env)
             tid=body(first[0])["threadId"]
+            seed_assignments(env["FACTORY_STATE_DIR"])
             runs=rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect"]})],ROOT,env)
             rid=body(runs[0])["runId"]
-            db=sqlite3.connect(os.path.join(env["FACTORY_STATE_DIR"],"control-center","control-center.sqlite"))
-            db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES ('architect','opencode','opencode-go/deepseek-v4.1-flash','read-only','manual',1,datetime('now'))")
-            db.commit(); db.close()
             pathlib.Path(d,"profiles.json").write_text(json.dumps({"active":"anthropic","profiles":{
                 "anthropic":{"interface":"claude-code","auxEngine":"disabled","notes":"requiere autorización de presupuesto"}}}))
             blocked=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":"x"})],ROOT,env)
@@ -213,6 +217,7 @@ class Pilot(unittest.TestCase):
             env=dict(os.environ,FACTORY_STATE_DIR=d)
             first=rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Handoffs y uso"})],ROOT,env)
             tid=body(first[0])["threadId"]
+            seed_assignments(d)
             runs=rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect","reviewer"]})],ROOT,env)
             rid=body(runs[0])["runId"]
             third=rpc("ledger.mjs",[
@@ -289,11 +294,9 @@ class Pilot(unittest.TestCase):
             env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_OPENCODE_ENABLED="1",FACTORY_NATIVE_OPENCODE_MOCK=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="60000")
             first=rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Cancelación efectiva"})],ROOT,env)
             tid=body(first[0])["threadId"]
+            seed_assignments(d)
             runs=rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect"]})],ROOT,env)
             rid=body(runs[0])["runId"]
-            db=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
-            db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES ('architect','opencode','opencode-go/deepseek-v4.1-flash','read-only','manual',1,datetime('now'))")
-            db.commit(); db.close()
             proc=subprocess.Popen(["node",str(PLUGIN/"runtime"/"delegate.mjs")],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,cwd=ROOT,env=env)
             proc.stdin.write(json.dumps({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}})+"\n")
             proc.stdin.write(json.dumps({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_delegation","arguments":{"runId":rid,"agentId":"architect","instructions":"LENTO_ análisis lento para probar cancelación"}}})+"\n")
@@ -320,11 +323,9 @@ class Pilot(unittest.TestCase):
             env_nb=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_OPENCODE_REAL="1")
             first=rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Ruta real"})],ROOT,env_nb)
             tid=body(first[0])["threadId"]
+            seed_assignments(d,agents=("architect",))
             runs=rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect"]})],ROOT,env_nb)
             rid=body(runs[0])["runId"]
-            db=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
-            db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES ('architect','opencode','opencode-go/deepseek-v4.1-flash','read-only','manual',1,datetime('now'))")
-            db.commit(); db.close()
             blocked=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":"x"})],ROOT,env_nb)
             blockedBody=body(blocked[0])
             self.assertTrue(blockedBody["blocked"]); self.assertIn("presupuesto efectivo",blockedBody["reason"])
@@ -333,23 +334,21 @@ class Pilot(unittest.TestCase):
             env_real=dict(env_nb,FACTORY_NATIVE_OPENCODE_BUDGET_TOKENS="100000",FACTORY_NATIVE_OPENCODE_REAL_BINARY=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="30000")
             ok=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":"Analiza (ruta real)"})],ROOT,env_real)
             result=body(ok[0])
-            self.assertEqual(result["mode"],"real")
+            self.assertEqual(result["mode"],"contract-test")  # A1: binario de contrato => contract-test, jamás "real"
             self.assertEqual(result["budgetTokens"],100000)
             self.assertIn("HANDOFF-ID",result["resultText"])
             run=rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,env_real)
             snap=body(run[0])
             usage=[e for e in snap["events"] if e["kind"]=="usage-tokens"][0]
             usageRecord=json.loads(usage["message"])
-            self.assertEqual(usageRecord["mode"],"real"); self.assertEqual(usageRecord["budgetTokens"],100000)
+            self.assertEqual(usageRecord["mode"],"contract-test"); self.assertEqual(usageRecord["budgetTokens"],100000)
             executed=[e for e in snap["events"] if e["kind"]=="delegation-executed"][0]
-            self.assertIn("real (productiva)",executed["message"])
+            self.assertIn("contract-test (binario de contrato)",executed["message"])
             # c) Presupuesto excedido: agente failed y exceso registrado
             env_tight=dict(env_nb,FACTORY_NATIVE_OPENCODE_BUDGET_TOKENS="1",FACTORY_NATIVE_OPENCODE_REAL_BINARY=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="30000")
+            seed_assignments(d,agents=("reviewer",))
             runs2=rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["reviewer"]})],ROOT,env_tight)
             rid2=body(runs2[0])["runId"]
-            db=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
-            db.execute("INSERT OR REPLACE INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES ('reviewer','opencode','opencode-go/deepseek-v4.1-flash','read-only','manual',1,datetime('now'))")
-            db.commit(); db.close()
             over=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid2,"agentId":"reviewer","instructions":"x"})],ROOT,env_tight)
             overBody=body(over[0])
             self.assertTrue(overBody["budgetExceeded"])
@@ -372,13 +371,11 @@ class Pilot(unittest.TestCase):
             self.assertEqual(roster,["implementer","tester"])  # nivel 2 determinista
             first=rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Corrección del botón"})],ROOT,env)
             tid=body(first[0])["threadId"]
+            seed_assignments(d,agents=roster)
             runs=rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":roster})],ROOT,env)
             rid=body(runs[0])["runId"]
             self.assertEqual(body(runs[0])["roster"],roster)  # el roster sugerido ES la ronda ejecutada
-            db=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
-            for agent in roster:
-                db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES (?,'opencode','opencode-go/glm-5.3-flash','read-only','manual',1,datetime('now'))",(agent,))
-            db.commit(); db.close()
+            self.assertTrue(all(a["engine"]=="opencode" and a["modelId"]=="opencode-go/deepseek-v4.1-flash" for a in body(runs[0])["configurationSnapshot"]["assignments"]))  # B10 snapshot
             for agent in roster:
                 r=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":agent,"instructions":"Ejecuta tu rol: "+agent})],ROOT,env)
                 self.assertIn("HANDOFF-ID",body(r[0])["resultText"])
@@ -420,25 +417,37 @@ class Pilot(unittest.TestCase):
             # Run REAL completo por la ruta productiva (binario de contrato, sin cuota)
             r=rpc("audit.mjs",[tool(1,"audit_run_real",{"profile":"quick","scopePaths":["src/api","src/lib"]})],fixture,env)
             result=body(r[0])
-            self.assertEqual(result["executionMode"],"real")
-            self.assertTrue(result["runId"].startswith("real-"))
+            self.assertEqual(result["executionMode"],"contract-test")  # A1: binario de contrato
+            self.assertTrue(result["runId"].startswith("contract-"))
             self.assertEqual(result["status"],"complete",result.get("incompleteReason"))
             self.assertGreaterEqual(result["invocations"],9)
             self.assertGreater(result["tokensUsed"],0)
             self.assertEqual(result["ledgerValidator"],"pass"); self.assertEqual(result["findingsValidator"],"pass")
             run_id=result["runId"]
-            # Certificador determinista: CERTIFICABLE para el run real
+            # A1: una prueba de contrato NUNCA es certificación productiva — BLOQUEADA
             cert=rpc("audit.mjs",[tool(1,"evaluate_certification",{"runId":run_id})],fixture,env)
             certBody=body(cert[0])
-            self.assertEqual(certBody["verdict"],"CERTIFICABLE")
-            self.assertTrue(all(c["pass"] for c in certBody["checks"]))
+            self.assertEqual(certBody["verdict"],"BLOQUEADO")
+            self.assertIn("modalidad_real_persistida",certBody["failedCriteria"])
+            # Negativa de reetiquetado: alterar el artefacto de modalidad a "real"
+            # NO recupera certificación (consistencia prefijo-modalidad falla)
+            artifact=pathlib.Path(d,"security-audits",run_id,"native-execution-mode.json")
+            self.assertTrue(artifact.is_file())
+            forged=json.loads(artifact.read_text()); forged["kind"]="real"
+            artifact.write_text(json.dumps(forged))
+            cert_forged=rpc("audit.mjs",[tool(1,"evaluate_certification",{"runId":run_id})],fixture,env)
+            self.assertEqual(body(cert_forged[0])["verdict"],"BLOQUEADO")
+            self.assertIn("consistencia_prefijo_modalidad",body(cert_forged[0])["failedCriteria"])
+            restored=json.loads(artifact.read_text()); restored["kind"]="contract-test"
+            artifact.write_text(json.dumps(restored))
+
             # Negativa: una simulación jamás es certificable ni base de remediación
             sim=rpc("audit.mjs",[tool(1,"audit_run_simulated",{})],ROOT,env)
             sim_id=body(sim[0])["runId"]
             cert2=rpc("audit.mjs",[tool(1,"evaluate_certification",{"runId":sim_id})],ROOT,env)
             cert2Body=body(cert2[0])
             self.assertEqual(cert2Body["verdict"],"BLOQUEADO")
-            self.assertIn("modalidad_real",cert2Body["failedCriteria"])
+            self.assertIn("modalidad_real_persistida",cert2Body["failedCriteria"])
             rem_sim=rpc("audit.mjs",[tool(1,"audit_remediation_real",{"auditRunId":sim_id,"fingerprint":"fp-1"})],ROOT,env)
             self.assertTrue(body(rem_sim[0])["blocked"]); self.assertIn("Solo un run REAL",body(rem_sim[0])["reason"])
             # Negativa: run inexistente
@@ -452,7 +461,7 @@ class Pilot(unittest.TestCase):
             self.assertIsNotNone(row)
             rem=rpc("audit.mjs",[tool(1,"audit_remediation_real",{"auditRunId":run_id,"fingerprint":row[0]})],fixture,env)
             remBody=body(rem[0])
-            self.assertEqual(remBody["executionMode"],"real")
+            self.assertEqual(remBody["executionMode"],"contract-test")
             self.assertEqual(remBody["focusedStatus"],"evidence_ready")
             self.assertEqual(remBody["remediationState"],"verified_fixed")
             self.assertEqual(remBody["receipts"],2)
@@ -546,11 +555,9 @@ class Pilot(unittest.TestCase):
             env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_OPENCODE_ENABLED="1",FACTORY_NATIVE_OPENCODE_MOCK=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="30000")
             first=rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Delegación ejecutable"})],ROOT,env)
             tid=body(first[0])["threadId"]
+            seed_assignments(d)
             runs=rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect"]})],ROOT,env)
             rid=body(runs[0])["runId"]
-            db=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
-            db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES ('architect','opencode','opencode-go/deepseek-v4.1-flash','read-only','manual',1,datetime('now'))")
-            db.commit(); db.close()
             # Especialista ajeno al roster autorizado: rechazado
             bad=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"tester","instructions":"x"})],ROOT,env)
             self.assertTrue(bad[0]["result"]["isError"]); self.assertIn("roster",bad[0]["result"]["content"][0]["text"])

@@ -136,7 +136,16 @@ async function call(name:unknown,a:unknown){
   const snapshot=requireActiveRun(runId);
   const rosterAgent=snapshot.agents.find(a=>a.agentId===agentId);
   if(!rosterAgent)throw Error("El especialista no pertenece al roster autorizado de esta ronda.");
-  const modelId=authoritativeModel(agentId,undefined);
+  // B10: identidad desde el SNAPSHOT inmutable de la ronda (resuelto al crear
+  // la ronda desde las asignaciones autoritativas de entonces); los cambios
+  // posteriores de preferencias no alteran la identidad histórica. El motor
+  // claude productivo queda pendiente del adaptador (C1) y se rechaza aquí.
+  const modelId=rosterAgent.modelId;
+  if(rosterAgent.engine==="claude"){
+   const reason="Bloqueada: el especialista está asignado al motor claude en esta ronda; el adaptador productivo claude (C1) no está disponible todavía.";
+   addExecutionEvent(runId,"delegate","delegation-blocked",reason);
+   return {runId,agentId,blocked:true,reason,authorizesExecution:false};
+  }
   const profile=readProfiles();
   const auxEngine=auxEngineOf(profile);
   if(auxEngine!=="opencode-go"){
@@ -155,11 +164,13 @@ async function call(name:unknown,a:unknown){
   const realBudgetTokens=Number(process.env.FACTORY_NATIVE_OPENCODE_BUDGET_TOKENS??"0");
   const realBinary=process.env.FACTORY_NATIVE_OPENCODE_REAL_BINARY??opencodeBinaryPath();
   let engineBinary:string|null=null;
-  let engineMode:"real"|"controlled"="controlled";
+  let engineMode:"real"|"contract-test"|"controlled"="controlled";
   let engineChildEnv:Record<string,string>|null=null;
   if(realEnabled){
-   if(!(realBudgetTokens>0)){
-    const reason="Bloqueada (ruta real): FACTORY_NATIVE_OPENCODE_REAL está activo pero sin presupuesto efectivo; fija FACTORY_NATIVE_OPENCODE_BUDGET_TOKENS con el tope autorizado.";
+   // A2: presupuestos inválidos (no finitos, no positivos) se rechazan antes de
+   // cualquier arranque; no se aceptan valores infinitos como "sin límite".
+   if(!Number.isFinite(realBudgetTokens)||!Number.isInteger(realBudgetTokens)||realBudgetTokens<=0){
+    const reason="Bloqueada (ruta real): presupuesto efectivo inválido o ausente (FACTORY_NATIVE_OPENCODE_BUDGET_TOKENS="+String(process.env.FACTORY_NATIVE_OPENCODE_BUDGET_TOKENS)+"); exige un entero finito y positivo.";
     addExecutionEvent(runId,"delegate","delegation-blocked",reason);
     return {runId,agentId,blocked:true,reason,authorizesExecution:false};
    }
@@ -168,7 +179,41 @@ async function call(name:unknown,a:unknown){
     addExecutionEvent(runId,"delegate","delegation-blocked",reason);
     return {runId,agentId,blocked:true,reason,authorizesExecution:false};
    }
-   engineBinary=realBinary;engineMode="real";
+   // A1: binario de contrato (override explícito) => contract-test; sus
+   // resultados NO son evidencia productiva.
+   engineBinary=realBinary;
+   engineMode=process.env.FACTORY_NATIVE_OPENCODE_REAL_BINARY?"contract-test":"real";
+   // A2 (preventivo): presupuesto ACUMULADO de la ronda consultado del ledger
+   // antes de arrancar; sin margen no se inicia la invocación. Los motores no
+   // garantizan un tope estricto por turno (limitación documentada): el límite
+   // garantizado es de invocaciones/duración; el de tokens es estimado con
+   // comprobación posterior + este corte preventivo entre invocaciones.
+   let accumulated=0,unknownTurns=0;
+   try{
+    const prior=getExecutionSnapshot(runId);
+    for(const event of prior?.events??[]){
+     if(event.kind!=="usage-tokens")continue;
+     try{
+      const record=JSON.parse(event.message) as {mode?:unknown;usage?:{input?:unknown;output?:unknown}|null;unknown?:boolean};
+      if(record.mode!=="real"&&record.mode!=="contract-test")continue;
+      if(record.usage&&typeof record.usage==="object"){accumulated+=Number((record.usage as {input?:unknown}).input??0)||0;accumulated+=Number((record.usage as {output?:unknown}).output??0)||0;}
+      else unknownTurns+=1; // consumo desconocido: NO se contabiliza como cero
+     }catch{/* telemetría ilegible: se ignora sin inventar cifras */}
+    }
+   }catch{/* sin telemetría previa */}
+   if(accumulated>=realBudgetTokens){
+    const reason="Bloqueada (preventivo): el presupuesto acumulado de la ronda ("+accumulated+" tokens) ya alcanzó el tope autorizado ("+realBudgetTokens+"); no se inicia la invocación."+(unknownTurns>0?" Además hay "+unknownTurns+" turno(s) con consumo DESCONOCIDO que no se contabilizan como cero.":"");
+    addExecutionEvent(runId,"delegate","delegation-budget-preventive",reason);
+    return {runId,agentId,blocked:true,budgetExceeded:true,reason,authorizesExecution:false};
+   }
+   // Consumo DESCONOCIDO en turnos previos de la ronda: no se decide a ciegas
+   // (fail-closed). Política explícita del operador para asumir ese riesgo:
+   // FACTORY_NATIVE_OPENCODE_ALLOW_UNKNOWN_BUDGET=1.
+   if(unknownTurns>0&&process.env.FACTORY_NATIVE_OPENCODE_ALLOW_UNKNOWN_BUDGET!=="1"){
+    const reason="Bloqueada (fail-closed): hay "+unknownTurns+" turno(s) previo(s) de esta ronda con consumo DESCONOCIDO; sin telemetría fiable no se autorizan más invocaciones contra presupuesto. Política explícita del operador para asumirlo: FACTORY_NATIVE_OPENCODE_ALLOW_UNKNOWN_BUDGET=1.";
+    addExecutionEvent(runId,"delegate","delegation-budget-preventive",reason);
+    return {runId,agentId,blocked:true,reason,authorizesExecution:false};
+   }
    engineChildEnv=await prepareFactoryOpenCodeEnvironment(explicitReal);
   }else{
    // Ruta de simulación (pruebas controladas): nunca ejecuta el motor real.
@@ -261,8 +306,9 @@ async function call(name:unknown,a:unknown){
    validateOpenCodeTurnResult(finalText,messages,{rejectedPermission:false});
    const after=await req("GET","/api/session/"+encodeURIComponent(sessionId),undefined,5000).catch(()=>null);
    const usage=after&&typeof after==="object"&&(after as {data?:{usage?:unknown}}).data?(after as {data:{usage?:unknown}}).data.usage??null:null;
-   // Ruta real: presupuesto efectivo verificado contra el uso observado del turno.
-   if(engineMode==="real"){
+   // Rutas real y contract-test: presupuesto efectivo verificado contra el
+   // uso observado del turno (el cableado productivo se ejercita igual en contrato).
+   if(engineMode!=="controlled"){
     const inputTokens=Number((usage as {input?:unknown}|null)?.input??0)||0;
     const outputTokens=Number((usage as {output?:unknown}|null)?.output??0)||0;
     if(inputTokens+outputTokens>realBudgetTokens){
@@ -272,12 +318,12 @@ async function call(name:unknown,a:unknown){
     }
    }
    updateExecutionAgent(executionId,{sessionId,status:"succeeded",startedAt,finishedAt:new Date().toISOString()});
-   addExecutionEvent(runId,"delegate","delegation-executed","Ejecución "+(engineMode==="real"?"real (productiva)":"controlada")+" completada (provenance runtime): engine=opencode agent="+agentId+" model="+modelId+" session="+sessionId);
+   addExecutionEvent(runId,"delegate","delegation-executed","Ejecución "+(engineMode==="real"?"real (productiva)":engineMode==="contract-test"?"contract-test (binario de contrato)":"controlada")+" completada (provenance runtime): engine=opencode agent="+agentId+" model="+modelId+" session="+sessionId);
    // Telemetría estructurada: evento dedicado cuyo mensaje ES JSON puro
    // (sin regex sobre texto libre para extraer métricas).
-   addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"opencode",agent:agentId,model:modelId,sessionId,mode:engineMode==="real"?"real":"observed-controlled",...(engineMode==="real"?{budgetTokens:realBudgetTokens}:{}),usage:usage??null}));
+   addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"opencode",agent:agentId,model:modelId,sessionId,mode:engineMode==="real"?"real":engineMode==="contract-test"?"contract-test":"observed-controlled",...(engineMode!=="controlled"?{budgetTokens:realBudgetTokens}:{}),usage:usage??null,...(usage===null?{unknown:true}:{})}));
    addExecutionEvent(runId,"delegate","handoff-observed",redactSecrets(finalText.slice(0,12000)));
-   return {runId,agentId,engine:"opencode",modelId,sessionId,mode:engineMode,usage,budgetTokens:engineMode==="real"?realBudgetTokens:undefined,provenance:"observed",resultText:finalText.slice(0,4000),note:"Salida observada por el runtime vía HTTP del proceso "+(engineMode==="real"?"real (productivo)":"controlado")+"; identidad auténtica de sesión persistida; no es certificación humana."};
+   return {runId,agentId,engine:"opencode",modelId,sessionId,mode:engineMode,usage,budgetTokens:engineMode!=="controlled"?realBudgetTokens:undefined,provenance:"observed",resultText:finalText.slice(0,4000),note:"Salida observada por el runtime vía HTTP del proceso "+(engineMode==="real"?"real (productivo)":"controlado")+"; identidad auténtica de sesión persistida; no es certificación humana."};
   }catch(error){
    try{if(sessionId&&port&&authHeader)await fetch("http://127.0.0.1:"+port+"/api/session/"+encodeURIComponent(sessionId)+"/interrupt",{method:"POST",headers:{Authorization:authHeader},signal:AbortSignal.timeout(3000)});}catch{}
    updateExecutionAgent(executionId,{status:"failed",error:redactSecrets(String(error).slice(0,500)),finishedAt:new Date().toISOString()});

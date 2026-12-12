@@ -39,6 +39,7 @@ const {beginFocusedVerificationLedger,chargeFocusedVerificationAttempt,recordFoc
 const {runFocusedVerification}=await import("../../control-center/src/api/security-audit-focused-runner.js");
 const {focusedLineSha256}=await import("../../control-center/src/api/security-audit-focused-native.js");
 const {buildOpenCodePermissionRules}=await import("../../control-center/src/api/opencode-permissions.js");
+const {resolveSecurityAuditRunDirectory}=await import("../../control-center/src/api/security-audit-artifacts.js");
 const {prepareFactoryOpenCodeEnvironment}=await import("../../control-center/src/api/opencode-environment.js");
 const {extractCanonicalOpenCodeAssistantText}=await import("../../control-center/src/api/orchestration.js");
 const {validateOpenCodeTurnResult}=await import("../../control-center/src/api/opencode-turn-result.js");
@@ -91,6 +92,30 @@ function rosterFor():SecurityAuditRosterEntry[]{
  return (["architect","build","implementer","reviewer","tester","reverse","cloud-arbiter"] as const).map(agentId=>({agentId,engine:engineByAgent[agentId]!,modelId:engineByAgent[agentId]==="opencode"?"opencode-go/mimo-v2.6-flash":"anthropic/claude-sonnet-4-5"}));
 }
 const SPECIALIST_IDS=new Set(["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]);
+// A1 — MODALIDAD DE EJECUCIÓN establecida por el RUNTIME (nunca por argumentos
+// del modelo ni por reetiquetado) y persistida como artefacto estructural del
+// run junto a los oficiales. simulation: invoker determinista (nunca motores).
+// contract-test: ruta productiva contra binario de contrato (override explícito
+// del operador de pruebas; demuestra cableado, NO evidencia productiva).
+// real: ruta productiva sin override, contra el motor real autorizado.
+// El certificador productivo exige artefacto mode=real sin binario de contrato;
+// su ausencia o inconsistencia bloquea (fail-closed).
+interface ExecutionModeArtifact{kind:"simulation"|"contract-test"|"real";recordedAt:string;contractBinary:boolean;budgetTokens:number|null;tokensUsed:number|null;runId:string}
+function persistExecutionMode(runId:string,projectPath:string,artifact:ExecutionModeArtifact):void{
+ const layout=resolveSecurityAuditRunDirectory(runId,projectPath);
+ writeFileSync(join(layout.runDir,"native-execution-mode.json"),JSON.stringify(artifact)+"\n",{mode:0o600});
+}
+function readExecutionMode(runId:string):ExecutionModeArtifact|null{
+ try{
+  const layout=resolveSecurityAuditRunDirectory(runId);
+  const parsed=JSON.parse(readFileSync(join(layout.runDir,"native-execution-mode.json"),"utf8")) as Partial<ExecutionModeArtifact>;
+  // Identidad ESTRICTA: el artefacto debe declarar exactamente este runId;
+  // un artefacto movido, copiado o rehecho sobre otro run no tiene autoridad.
+  if(typeof parsed.runId!=="string"||parsed.runId!==runId)return null;
+  if(parsed.kind!=="simulation"&&parsed.kind!=="contract-test"&&parsed.kind!=="real")return null;
+  return {kind:parsed.kind,recordedAt:String(parsed.recordedAt??""),contractBinary:Boolean(parsed.contractBinary),budgetTokens:typeof parsed.budgetTokens==="number"&&Number.isFinite(parsed.budgetTokens)?parsed.budgetTokens:null,tokensUsed:typeof parsed.tokensUsed==="number"&&Number.isFinite(parsed.tokensUsed)?parsed.tokensUsed:null,runId};
+ }catch{return null;}
+}
 /** Roster productivo: motores y modelos AUTORITATIVOS de las asignaciones de la BD (nunca argumentos). */
 function rosterFromAssignments():SecurityAuditRosterEntry[]{
  const rows=listAssignments().filter(a=>(a.engine==="opencode"||a.engine==="claude")&&a.enabled&&SPECIALIST_IDS.has(a.agentId));
@@ -194,6 +219,8 @@ async function call(name:unknown,a:unknown){
     {db,invoker,log:e=>{logs.push({area:e.area,kind:e.kind,message:e.message});},isCancelled:cancelled},
     {runId,projectPath:fixture,profile,intent:"full_audit",scope:{kind:"directory",scopePaths:["src/api","src/lib"]},budget:{maxInvocations:budget.maxInvocations,maxConcurrency:1,maxDurationMs:budget.maxDurationMs},sourceRef:null,sourceDirty:false,roster:rosterFor(),priorRuns:[]}
    );
+   // Modalidad persistida por el runtime: simulation, jamás reetiquetable.
+   persistExecutionMode(outcome.runId,fixture,{kind:"simulation",recordedAt:new Date().toISOString(),contractBinary:false,budgetTokens:null,tokensUsed:0,runId:outcome.runId});
    return {simulation:true,profile,runId:outcome.runId,status:outcome.status,incompleteReason:outcome.incompleteReason,incompleteReasons:outcome.incompleteReasons,phasesComplete:outcome.phasesComplete,pendingUnits:outcome.pendingUnits,unvalidatedFingerprints:outcome.unvalidatedFingerprints,ledgerValidator:outcome.ledgerValidator,findingsValidator:outcome.findingsValidator,invocations:requests.length,invocationsByPhase:requests.reduce<Record<string,number>>((acc,r)=>{acc[String(r.phase)]=(acc[String(r.phase)]??0)+1;return acc;},{}),engines:[...new Set(requests.map(r=>r.engine))],provenance:"simulated",note:"Orquestador real ejecutado con invoker determinista sobre fixture temporal; persistido en la BD aislada. NO es certificación: la ejecución real sigue bloqueada.",blocked:REAL_BLOCK,logsTail:logs.slice(-10)};
   }finally{
    rmSync(fixture,{recursive:true,force:true});
@@ -215,6 +242,10 @@ async function call(name:unknown,a:unknown){
   if(!(budgetTokens>0))return {blocked:true,reason:"Ruta real bloqueada: presupuesto efectivo exigido (FACTORY_NATIVE_AUDIT_BUDGET_TOKENS).",authorizesExecution:false};
   const binary=process.env.FACTORY_NATIVE_AUDIT_REAL_BINARY??[join(homedir(),".opencode","bin","opencode"),...(process.env.PATH??"").split(":").map(d=>join(d,"opencode"))].find(c=>{try{readFileSync(c);return true;}catch{return false;}})??null;
   if(!binary)return {blocked:true,reason:"Ruta real bloqueada: binario OpenCode no disponible.",authorizesExecution:false};
+  // A1: binario de contrato (override explícito del operador de pruebas) =>
+  // contract-test. Sus resultados NO constituyen evidencia productiva y el
+  // certificador los rechaza siempre.
+  const contractBinary=Boolean(process.env.FACTORY_NATIVE_AUDIT_REAL_BINARY);
   const roster=rosterFromAssignments();
   const invocationTimeoutMs=Number(process.env.FACTORY_NATIVE_AUDIT_INVOCATION_TIMEOUT_MS??0)>5000?Number(process.env.FACTORY_NATIVE_AUDIT_INVOCATION_TIMEOUT_MS):120000;
   const budget=PROFILE_BUDGETS[profile];
@@ -250,7 +281,7 @@ async function call(name:unknown,a:unknown){
      return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId,handoffId:request.handoffId,status:"succeeded",output:text,startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:null};
     }
    };
-   const runId="real-"+randomUUID();
+   const runId=(contractBinary?"contract-":"real-")+randomUUID();
    const db=getFactoryDatabase();
    const cancelled=()=>{try{const row=getSecurityAuditRun(db,runId);return row?.runStatus==="incomplete"&&row.incompleteReason==="cancelled_by_user";}catch{return false;}};
    const logs:{area:string;kind:string;message:string}[]=[];
@@ -258,14 +289,20 @@ async function call(name:unknown,a:unknown){
     {db,invoker,log:e=>{logs.push({area:e.area,kind:e.kind,message:e.message});},isCancelled:cancelled},
     {runId,projectPath,profile,intent:"full_audit",scope:{kind:"directory",scopePaths},budget:{maxInvocations:budget.maxInvocations,maxConcurrency:1,maxDurationMs:budget.maxDurationMs},sourceRef:null,sourceDirty:false,roster,priorRuns:[]}
    );
-   return {executionMode:"real",runId:outcome.runId,status:outcome.status,incompleteReason:outcome.incompleteReason,phasesComplete:outcome.phasesComplete,pendingUnits:outcome.pendingUnits,unvalidatedFingerprints:outcome.unvalidatedFingerprints,ledgerValidator:outcome.ledgerValidator,findingsValidator:outcome.findingsValidator,invocations:usageLog.length,budgetTokens,tokensUsed,usageTail:usageLog.slice(-10),provenance:"real",note:"Auditoría ejecutada por la ruta productiva (motor OpenCode real bajo gates: autorización humana, perfil, presupuesto y binario). Los hallazgos provienen del motor; esta herramienta no certifica por sí misma: usa evaluate_certification.",logsTail:logs.slice(-10)};
+   // A1: modalidad persistida por el runtime junto al run; contract-test jamás
+   // es evidencia productiva y el certificador lo rechaza siempre.
+   const mode:ExecutionModeArtifact={kind:contractBinary?"contract-test":"real",recordedAt:new Date().toISOString(),contractBinary,budgetTokens,tokensUsed,runId:outcome.runId};
+   try{persistExecutionMode(outcome.runId,projectPath,mode);}catch{/* sin artefacto => el certificador bloquea (fail-closed) */}
+   return {executionMode:mode.kind,runId:outcome.runId,status:outcome.status,incompleteReason:outcome.incompleteReason,phasesComplete:outcome.phasesComplete,pendingUnits:outcome.pendingUnits,unvalidatedFingerprints:outcome.unvalidatedFingerprints,ledgerValidator:outcome.ledgerValidator,findingsValidator:outcome.findingsValidator,invocations:usageLog.length,budgetTokens,tokensUsed,usageTail:usageLog.slice(-10),provenance:mode.kind,note:mode.kind==="real"?"Auditoría ejecutada por la ruta productiva contra el motor OpenCode real bajo gates (autorización humana, perfil, presupuesto). Los hallazgos provienen del motor; usa evaluate_certification.":"PRUEBA DE CONTRATO: ruta productiva ejercida contra binario de contrato del operador de pruebas; demuestra el cableado, NO evidencia productiva. El certificador la rechazará siempre.",logsTail:logs.slice(-10)};
   }finally{
    server?.kill();
   }
  }
  if(name==="evaluate_certification"){
-  // CERTIFICADOR DETERMINISTA: evaluación ejecutada por código; el modelo no
-  // puede emitir un certificado siguiendo instrucciones textuales.
+  // CERTIFICADOR DETERMINISTA (seguridad): evaluación ejecutada por código; el
+  // modelo no puede emitir un certificado siguiendo instrucciones textuales.
+  // Modalidad desde el ARTEFACTO del runtime (nunca del prefijo ni de
+  // argumentos): simulation y contract-test se rechazan SIEMPRE.
   const runId=typeof args.runId==="string"&&args.runId.trim()&&args.runId.length<=64?args.runId:null;
   if(!runId)throw Error("runId inválido");
   const db=getFactoryDatabase();
@@ -277,15 +314,27 @@ async function call(name:unknown,a:unknown){
    const fk=db.prepare("PRAGMA foreign_key_check").all() as unknown[];
    integrityOk=String(Object.values(quick??{})[0]??"")==="ok"&&fk.length===0;
   }catch{integrityOk=false;}
+  const modeArtifact=readExecutionMode(runId);
+  // Identidad real de invocaciones: motor y modelo registrados por el
+  // orquestador para cada invocación; todas terminales y con identidad.
+  let invocationIdentity:{count:number;allSucceeded:boolean;allIdentified:boolean;engines:string[];models:string[]}|null=null;
+  try{
+   const rows=db.prepare("SELECT engine,model,outcome FROM security_audit_invocations WHERE run_id = ?").all(runId) as Array<{engine:unknown;model:unknown;outcome:unknown}>;
+   invocationIdentity={count:rows.length,allSucceeded:rows.length>0&&rows.every(r=>r.outcome==="succeeded"),allIdentified:rows.length>0&&rows.every(r=>typeof r.engine==="string"&&typeof r.model==="string"&&r.engine&&r.model),engines:[...new Set(rows.map(r=>String(r.engine??"")))],models:[...new Set(rows.map(r=>String(r.model??"")))]};
+  }catch{invocationIdentity=null;}
+  const budgetWithin=(modeArtifact?.budgetTokens??null)!==null&&(modeArtifact?.tokensUsed??null)!==null&&(modeArtifact!.tokensUsed!)<= (modeArtifact!.budgetTokens!);
   const checks=[
-   {criterion:"modalidad_real",pass:runId.startsWith("real-"),detail:runId.startsWith("real-")?"run productivo":"modalidad "+(runId.startsWith("sim-")?"SIMULACIÓN (no certificable, jamás reetiquetable)":"desconocida")},
+   {criterion:"modalidad_real_persistida",pass:modeArtifact!==null&&modeArtifact.kind==="real"&&!modeArtifact.contractBinary,detail:modeArtifact===null?"SIN ARTEFACTO de modalidad (fail-closed)":modeArtifact.kind==="real"&&!modeArtifact.contractBinary?"run productivo real (artefacto runtime)":"modalidad "+modeArtifact.kind.toUpperCase()+(modeArtifact.contractBinary?" con binario de contrato":"")+" — no es evidencia productiva y jamás se reetiqueta"},
+   {criterion:"consistencia_prefijo_modalidad",pass:modeArtifact!==null&&modeArtifact.kind.startsWith(runId.split("-")[0]),detail:modeArtifact===null?"sin artefacto":"prefijo="+runId.split("-")[0]+" modalidad="+modeArtifact.kind},
+   {criterion:"identidad_invocaciones",pass:invocationIdentity!==null&&invocationIdentity.allSucceeded&&invocationIdentity.allIdentified,detail:invocationIdentity===null?"tabla de invocaciones ilegible (fail-closed)":invocationIdentity.count+" invocaciones; éxito total="+(invocationIdentity.allSucceeded?"sí":"no")+"; identidad completa="+(invocationIdentity.allIdentified?"sí":"no")+"; motores="+invocationIdentity.engines.join(",")},
+   {criterion:"presupuesto_dentro_del_tope",pass:budgetWithin,detail:modeArtifact?.budgetTokens==null?"sin tope declarado en el artefacto (fail-closed)":"usado "+(modeArtifact?.tokensUsed??"?")+" de "+modeArtifact.budgetTokens},
    {criterion:"estado_terminal_completo",pass:row.runStatus==="complete",detail:"run_status="+row.runStatus},
    {criterion:"validadores_oficiales",pass:row.ledgerValidator==="pass"&&row.findingsValidator==="pass",detail:"ledger="+row.ledgerValidator+" findings="+row.findingsValidator},
    {criterion:"finalizacion_persistida",pass:typeof row.finishedAt==="string"&&Boolean(row.finishedAt),detail:row.finishedAt??"sin fecha de cierre"},
    {criterion:"integridad_sqlite",pass:integrityOk,detail:integrityOk?"quick_check ok, sin violaciones FK":"integridad de la BD aislada no superada"}
   ];
   const failed=checks.filter(c=>!c.pass);
-  return {runId,verdict:failed.length?"BLOQUEADO":"CERTIFICABLE",checks,failedCriteria:failed.map(c=>c.criterion),authorizesExecution:false,provenance:"runtime",note:failed.length?"La certificación queda bloqueada hasta cumplir: "+failed.map(c=>c.criterion).join(", ")+".":"Todos los criterios deterministas superados con evidencia persistida. La aprobación definitiva de producción sigue siendo humana y externa a este tool."};
+  return {runId,certificationKind:"security-audit",verdict:failed.length?"BLOQUEADO":"CERTIFICABLE",checks,failedCriteria:failed.map(c=>c.criterion),authorizesExecution:false,provenance:"runtime",note:failed.length?"La certificación queda bloqueada hasta cumplir: "+failed.map(c=>c.criterion).join(", ")+". simulation y contract-test se rechazan siempre; los datos declarados por modelos nunca sustituyen evidencia observada.":"Todos los criterios deterministas superados con evidencia persistida (modalidad real, identidad de invocaciones, presupuesto, validadores, integridad). La aprobación definitiva de producción sigue siendo humana y externa a este tool."};
  }
  if(name==="audit_remediation_real"){
   const auditRunId=typeof args.auditRunId==="string"&&args.auditRunId.trim()&&args.auditRunId.length<=64?args.auditRunId:null;
@@ -301,7 +350,8 @@ async function call(name:unknown,a:unknown){
   if(!binary)return {blocked:true,reason:"Ruta real bloqueada: binario OpenCode no disponible.",authorizesExecution:false};
   // Solo auditorías REALES completas con validadores aprobados; una simulación
   // jamás sirve de base para remediación productiva.
-  if(!auditRunId.startsWith("real-"))return {blocked:true,reason:"Solo un run REAL (prefijo real-) admite remediación productiva; las simulaciones (sim-) no son reetiquetables ni base productiva.",authorizesExecution:false};
+  const auditMode=auditRunId.startsWith("real-")?"real":(auditRunId.startsWith("contract-")?"contract-test":null);
+  if(auditMode===null)return {blocked:true,reason:"Solo un run REAL (o de contrato, prefijos real-/contract-) admite remediación por esta ruta; las simulaciones (sim-) no son reetiquetables ni base productiva.",authorizesExecution:false};
   const db=getFactoryDatabase();
   const original=getSecurityAuditRun(db,auditRunId);
   if(!original||original.runStatus!=="complete"||original.ledgerValidator!=="pass"||original.findingsValidator!=="pass")return {blocked:true,reason:"La auditoría real debe estar completa con ambos validadores aprobados.",authorizesExecution:false};
@@ -385,14 +435,14 @@ async function call(name:unknown,a:unknown){
    });
    finishFocusedVerificationLedger(db,focusedExecutionRunId,focusedOutcome);
    if(focusedOutcome.status!=="evidence_ready"&&focusedOutcome.status!=="still_present"){
-    return {executionMode:"real",auditRunId,fingerprint,focusedStatus:focusedOutcome.status,reason:focusedOutcome.reason,attempted:focusedOutcome.attempted,remediationState:"in_progress",provenance:"real",note:"La revalidación real no alcanzó consenso; la remediación permanece in_progress y el motivo queda persistido."};
+    return {executionMode:auditMode,auditRunId,fingerprint,focusedStatus:focusedOutcome.status,reason:focusedOutcome.reason,attempted:focusedOutcome.attempted,remediationState:"in_progress",provenance:auditMode,note:"La revalidación no alcanzó consenso; la remediación permanece in_progress y el motivo queda persistido."};
    }
    if(focusedOutcome.status==="evidence_ready"){
     transitionSecurityAuditRemediation(db,auditRunId,fingerprint,"verified_fixed",focusedOutcome.receipts);
-    return {executionMode:"real",auditRunId,fingerprint,focusedStatus:focusedOutcome.status,attempted:focusedOutcome.attempted,receipts:focusedOutcome.receipts.length,remediationState:"verified_fixed",budgetTokens,tokensUsed,provenance:"real",note:"Revalidación real con doble verificador cross-engine; transición verified_fixed con evidencia persistida. La aprobación definitiva sigue siendo humana (evaluate_certification)."};
+    return {executionMode:auditMode,auditRunId,fingerprint,focusedStatus:focusedOutcome.status,attempted:focusedOutcome.attempted,receipts:focusedOutcome.receipts.length,remediationState:"verified_fixed",budgetTokens,tokensUsed,provenance:auditMode,note:auditMode==="real"?"Revalidación real con doble verificador cross-engine; transición verified_fixed con evidencia persistida. La aprobación definitiva sigue siendo humana (evaluate_certification).":"PRUEBA DE CONTRATO: cableado productivo ejercido contra binario de contrato; NO evidencia productiva."};
    }
    transitionSecurityAuditRemediation(db,auditRunId,fingerprint,"rejected",focusedOutcome.receipts);
-   return {executionMode:"real",auditRunId,fingerprint,focusedStatus:focusedOutcome.status,attempted:focusedOutcome.attempted,receipts:focusedOutcome.receipts.length,remediationState:"rejected",budgetTokens,tokensUsed,provenance:"real",note:"Los verificadores reales determinaron que el hallazgo sigue presente; remediación rechazada con evidencia."};
+   return {executionMode:auditMode,auditRunId,fingerprint,focusedStatus:focusedOutcome.status,attempted:focusedOutcome.attempted,receipts:focusedOutcome.receipts.length,remediationState:"rejected",budgetTokens,tokensUsed,provenance:auditMode,note:auditMode==="real"?"Los verificadores reales determinaron que el hallazgo sigue presente; remediación rechazada con evidencia.":"PRUEBA DE CONTRATO: verificación de contrato determinó still_present; no es evidencia productiva."};
   }finally{
    server?.kill();
   }
@@ -488,12 +538,14 @@ async function call(name:unknown,a:unknown){
   if(!runId)throw Error("runId inválido");
   const row=getSecurityAuditRun(getFactoryDatabase(),runId);
   if(!row)throw Error("Run de auditoría no encontrado: "+runId);
-  // Modalidad de ejecución persistida junto al registro: los runId "sim-*"
-  // SOLO los genera audit_run_simulated. Una simulación permanece
-  // identificada como tal en consulta, recuperación y exportación; no puede
-  // reetiquetarse como auditoría real.
-  const executionMode=runId.startsWith("sim-")?"simulation":(runId.startsWith("real-")?"real":"unknown");
-  return {runId:row.runId,status:row.runStatus,profile:row.profile,projectPath:row.projectPath,sourceRef:row.sourceRef,sourceDirty:row.sourceDirty,executionMode,provenance:"runtime",note:"Registro persistido por el orquestador en la BD aislada. La procedencia runtime describe el REGISTRO; la modalidad de ejecución ("+executionMode+") describe cómo se produjo: una simulación no equivale a una auditoría real y así permanece en toda su trazabilidad."};
+  // A1: modalidad leída del ARTEFACTO persistido por el runtime (fuente
+  // confiable); el prefijo del runId solo se usa como etiqueta secundaria y
+  // una discrepancia se reporta explícitamente.
+  const artifact=readExecutionMode(runId);
+  const executionMode=artifact?artifact.kind:"sin-artefacto";
+  const prefixLabel=runId.split("-")[0];
+  const consistency=artifact?(artifact.runId===runId&&artifact.kind.startsWith(prefixLabel==="sim"?"sim":prefixLabel==="contract"?"contract":prefixLabel==="real"?"real":"")?"consistente":"discrepante"):"sin-artefacto";
+  return {runId:row.runId,status:row.runStatus,profile:row.profile,projectPath:row.projectPath,sourceRef:row.sourceRef,sourceDirty:row.sourceDirty,executionMode,modeConsistency:consistency,budgetTokens:artifact?.budgetTokens??null,tokensUsed:artifact?.tokensUsed??null,provenance:"runtime",note:"Registro persistido por el orquestador en la BD aislada; modalidad desde el artefacto native-execution-mode.json (runtime, no reetiquetable). simulation y contract-test NO constituyen evidencia productiva."};
  }
  throw Error("Unknown or disabled tool");
 }
