@@ -5,6 +5,7 @@ model: inherit
 tools:
   - mcp__plugin_factory_filesystem__*
   - mcp__plugin_factory_context7__*
+  - mcp__plugin_factory_rea_lite__*
 ---
 
 # Architect — arquitectura y contexto técnico

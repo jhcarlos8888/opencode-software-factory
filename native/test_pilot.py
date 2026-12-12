@@ -2319,6 +2319,17 @@ console.log(JSON.stringify(out));
                        t("mcp__plugin_factory_playwright__herramienta_inventada",{}),
                        t("mcp__plugin_factory_rea__herramienta_inventada",{}),
                        t("mcp__rea__herramienta_inventada",{}),
+                       t("mcp__rea__analyze_javascript_application",{"input_path":"/tmp/fuera-decoy/app.js"}),  # MIV §1.2: señuelo fuera del proyecto
+                       t("mcp__plugin_factory_rea__analyze_javascript_application",{"input_path":"../fuera.js"}),
+                       t("mcp__plugin_factory_context7__query-docs",{"libraryId":"/x/y","query":"api_key="+"sk-"+"fgw_1234567890"}),  # secreto sintético en consulta (construido, sin literal escaneable)
+                       t("mcp__plugin_factory_context7__resolve-library-id",{"libraryName":"react","query":"x"*600}),
+                       t("mcp__plugin_factory_playwright__browser_navigate",{"url":"file:///etc/passwd"}),
+                       t("mcp__plugin_factory_playwright__browser_navigate",{"url":"https://user:pass@127.0.0.1/"}),
+                       t("mcp__plugin_factory_playwright__browser_file_upload",{"paths":["/etc/passwd"]}),
+                       t("mcp__plugin_factory_playwright__browser_take_screenshot",{"filename":"../fuera.png"}),
+                       t("mcp__plugin_factory_playwright__browser_take_screenshot",{"filename":"captura.gif"}),
+                       t("mcp__plugin_factory_rea_lite__rea_analyze_javascript",{"input_path":"/etc/passwd"}),
+                       t("mcp__plugin_factory_rea_lite__rea_capabilities",{"query":"x"*300}),
                        t("",{}),
                        self.hook("no es json")]:
             self.assertEqual(rc,2,err); self.assertIn("[Auditor Software Factory]",err)
@@ -2350,10 +2361,13 @@ console.log(JSON.stringify(out));
                      t("mcp__plugin_factory_ledger__get_task",{"threadId":"x"}),
                      t("mcp__plugin_factory_delegate__delegate_status",{}),
                      t("mcp__plugin_factory_context7__resolve-library-id",{"libraryName":"react","query":"hooks"}),
+                     t("mcp__plugin_factory_rea_lite__rea_capabilities",{"query":"analyze_javascript","limit":3}),
+                     t("mcp__plugin_factory_rea_lite__rea_analyze_javascript",{"input_path":"src/app.js"}),
+                     t("mcp__rea__analyze_javascript_application",{"input_path":"src/app.js"}),
                      t("mcp__plugin_factory_context7__query-docs",{"libraryId":"/facebook/react","query":"useState"}),
                      t("mcp__plugin_factory_playwright__browser_snapshot",{}),
                      t("mcp__plugin_factory_playwright__browser_console_messages",{}),
-                     t("mcp__plugin_factory_rea__analyze_javascript_application",{"input_path":"/tmp/x"}),
+                     t("mcp__plugin_factory_rea__analyze_javascript_application",{"input_path":"src/app.js"}),  # MIV §1.2: path dentro del proyecto (antes /tmp/x: ahora denegado, ver caso decoy)
                      t("mcp__rea__binary_overview",{}),
                      t("mcp__plugin_factory_audit__audit_status",{})]:
             self.assertEqual(rc,0); self.assertEqual(out.strip(),"")
@@ -2657,5 +2671,62 @@ console.log(JSON.stringify(out));
             c.close()
             self.assertTrue(states)
             self.assertTrue(all(s=="settled_unknown" for s in states),states)
+
+
+    def test_rea_lite_adapter_and_playwright_launcher(self):
+        # Misión IV §1.1/§1.3: REA-lite propio (protocolo real) y lanzador portable.
+        rea_lite=PLUGIN/"runtime"/"rea-lite.mjs"; launcher=PLUGIN/"runtime"/"playwright-launch.mjs"
+        self.assertTrue(rea_lite.is_file()); self.assertTrue(launcher.is_file())
+        with tempfile.TemporaryDirectory() as td:
+            root=pathlib.Path(td); (root/"app").mkdir(); (root/"app"/"app.js").write_text("console.log(1);\n"); (root/"app"/"package.json").write_text('{"name":"fixture","main":"app.js"}\n'); (root/".env").write_text("SECRET=x\n")
+            env=dict(os.environ); env["FACTORY_REA_PROJECT_ROOT"]=str(root)
+            env.setdefault("GHIDRA_INSTALL_DIR","/home/jcherre/.ghidra/ghidra_12.1.4_PUBLIC")
+            env.setdefault("JAVA_HOME","/home/jcherre/.sdkman/candidates/java/21.0.12+1.1-tem")
+            proc=subprocess.Popen(["node",str(rea_lite)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=env,cwd=str(root))
+            def rpc(obj):
+                proc.stdin.write(json.dumps(obj)+"\n"); proc.stdin.flush()
+                if "id" in obj: return json.loads(proc.stdout.readline())
+            try:
+                init=rpc({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
+                self.assertEqual(init["result"]["serverInfo"]["name"],"rea-lite")
+                tools=[t["name"] for t in rpc({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})["result"]["tools"]]
+                self.assertEqual(tools,["rea_capabilities","rea_analyze_javascript","rea_inspect_artifact","rea_analyze_overview","rea_inspect_binary_layout"])
+                self.assertFalse(any("capture" in t or "dynamic" in t or "scenario" in t for t in tools))  # dinámico fuera de lite
+                def call(i,name,args):
+                    r=rpc({"jsonrpc":"2.0","id":i,"method":"tools/call","params":{"name":name,"arguments":args}})
+                    return r["result"].get("isError",False), r["result"]["content"][0]["text"]
+                err,txt=call(3,"rea_capabilities",{"query":"inspect_artifact","limit":3})  # la CLI lista 18 operaciones core (no las 170 del MCP completo)
+                self.assertFalse(err); ev=json.loads(txt); self.assertTrue(ev["evidenceId"].startswith("sha256:")); self.assertGreaterEqual(ev["output"]["total"],1)
+                err,txt=call(4,"rea_analyze_javascript",{"input_path":"app"})
+                self.assertFalse(err); ev=json.loads(txt); self.assertEqual(ev["exitCode"],0,txt[:2000]); self.assertEqual(ev["inputPath"],"app")
+                for bad in ["/etc/passwd",".env","../fuera.js"]:
+                    err,txt=call(5,"rea_analyze_javascript",{"input_path":bad}); self.assertTrue(err,bad)
+                err,_=call(6,"analyze_javascript_application",{}); self.assertTrue(err)  # nombre completo REA no expuesto en lite
+            finally:
+                proc.terminate()
+            # Timeout: con 1.000 ms el análisis debe terminar como timedOut/evidencia, nunca colgado.
+            env2=dict(env); env2["FACTORY_REA_TIMEOUT_MS"]="1000"
+            proc2=subprocess.Popen(["node",str(rea_lite)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=env2,cwd=str(root))
+            try:
+                proc2.stdin.write(json.dumps({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})+"\n"); proc2.stdin.flush(); proc2.stdout.readline()
+                proc2.stdin.write(json.dumps({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rea_analyze_javascript","arguments":{"input_path":"app"}}})+"\n"); proc2.stdin.flush()
+                line=proc2.stdout.readline(); self.assertTrue(line)
+                txt=json.loads(line)["result"]["content"][0]["text"]; ev=json.loads(txt)
+                self.assertTrue(ev["timedOut"] or ev["exitCode"]==0, txt[:500])  # si terminó antes del límite, también válido
+            finally:
+                proc2.terminate()
+        # Lanzador Playwright: dry-run resuelve; env inválido falla sin descargar; caché vacío falla con instrucciones.
+        base=dict(os.environ); base["FACTORY_PLAYWRIGHT_LAUNCHER_DRYRUN"]="1"
+        r=subprocess.run(["node",str(launcher)],capture_output=True,text=True,env={**base,"FACTORY_PLAYWRIGHT_EXECUTABLE":"/nonexistent/chrome"})
+        self.assertEqual(r.returncode,2); self.assertIn("FAIL",r.stderr.upper().replace("FAIL-CLOSED","").upper()) if False else self.assertIn("inexistente",r.stderr)
+        with tempfile.TemporaryDirectory() as empty:
+            r=subprocess.run(["node",str(launcher)],capture_output=True,text=True,env={**base,"FACTORY_PLAYWRIGHT_CACHE":empty,"FACTORY_PLAYWRIGHT_EXECUTABLE":""})
+            # En hosts con /usr/bin/chromium puede resolver del sistema; sin él debe fallar con instrucciones.
+            if r.returncode==2: self.assertIn("jamá",r.stderr)
+            else: self.assertTrue(json.loads(r.stdout)["executable"])
+        fake=pathlib.Path(tempfile.mkdtemp())/"chromium-9999"/"chrome-linux64"; fake.mkdir(parents=True); (fake/"chrome").write_text("#!/bin/sh\n")
+        cache=str(fake.parents[1])  # tmpdir que contiene chromium-9999/
+        r=subprocess.run(["node",str(launcher)],capture_output=True,text=True,env={**base,"FACTORY_PLAYWRIGHT_CACHE":cache,"FACTORY_PLAYWRIGHT_EXECUTABLE":""})
+        self.assertEqual(r.returncode,0,r.stderr); self.assertTrue(json.loads(r.stdout)["executable"].endswith("chromium-9999/chrome-linux64/chrome"))
 
 if __name__=="__main__": unittest.main()

@@ -1,4 +1,4 @@
-import {existsSync,readFileSync,appendFileSync,mkdirSync,realpathSync,writeFileSync,chmodSync} from "node:fs";
+import {existsSync,readFileSync,appendFileSync,mkdirSync,realpathSync,writeFileSync,chmodSync,statSync} from "node:fs";
 import {randomUUID} from "node:crypto";
 import {join,resolve,dirname} from "node:path";
 import {createHash} from "node:crypto";
@@ -119,7 +119,11 @@ export function buildSandboxCommand(opts:{binary:string;args:string[];projectPat
  // Context7 adjunto al hijo delegado) aunque la red esté compartida
  // (grant loopback-only). No añade egress: la red ya era la del host en
  // ese modo; solo hace funcional la infraestructura (DNS/certificados).
- if(existsSync("/etc"))a.push("--ro-bind","/etc","/etc");
+ // /etc mínimo (Misión IV §1.2): solo lo necesario para DNS/TLS del child; nada más del host.
+ a.push("--tmpfs","/etc");
+ if(existsSync("/etc/resolv.conf")){ let rc="/etc/resolv.conf"; try{rc=realpathSync("/etc/resolv.conf");}catch{} a.push("--ro-bind",rc,"/etc/resolv.conf"); }
+ if(existsSync("/etc/ssl")&&statSync("/etc/ssl").isDirectory())a.push("--ro-bind","/etc/ssl","/etc/ssl");
+ if(existsSync("/etc/hosts"))a.push("--ro-bind","/etc/hosts","/etc/hosts");
  a.push("--proc","/proc","--dev","/dev","--tmpfs","/tmp");
  const bindMode=opts.grant.access==="rw"?"--bind":"--ro-bind";
  a.push(bindMode,projectCanon,projectCanon);

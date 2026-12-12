@@ -147,6 +147,7 @@ const REA_ALLOW=new Set([
  "mcp__plugin_factory_rea__verify_reconstruction", "mcp__rea__verify_reconstruction", "mcp__plugin_factory_rea__verify_unknown_resolution",
  "mcp__rea__verify_unknown_resolution", "mcp__plugin_factory_rea__xrefs", "mcp__rea__xrefs",
 ]);
+const REA_LITE_ALLOW=new Set(["mcp__plugin_factory_rea_lite__rea_capabilities","mcp__plugin_factory_rea_lite__rea_analyze_javascript","mcp__plugin_factory_rea_lite__rea_inspect_artifact","mcp__plugin_factory_rea_lite__rea_analyze_overview","mcp__plugin_factory_rea_lite__rea_inspect_binary_layout"]);
 const REA_ASK=new Set([
  "mcp__plugin_factory_rea__annotate_native_function", "mcp__rea__annotate_native_function", "mcp__plugin_factory_rea__build_call_path",
  "mcp__rea__build_call_path", "mcp__plugin_factory_rea__build_reconstruction_obligation_ledger", "mcp__rea__build_reconstruction_obligation_ledger",
@@ -217,6 +218,71 @@ async function canonicalInside(target:string,rootReal:string):Promise<boolean>{
  return false;
 }
 
+
+const SECRET_TEXT_RE=/sk-[A-Za-z0-9]|fgw_[A-Za-z0-9]|Bearer\s+\S+|api[_-]?key\s*[:=]|secret\s*[:=]|password\s*[:=]|x-api-key/i;
+async function validatePathArgValue(value:string,rootReal:string,label:string):Promise<Verdict|null>{
+ if(isSensitiveFilesystemPath(value))return deny("Argumento "+label+" referencia una ruta sensible: "+value);
+ if(!(await canonicalInside(value,rootReal)))return deny("Argumento "+label+" fuera del proyecto canónico de la sesión ("+rootReal+"): "+value);
+ return null;
+}
+async function validateExternalMcpArgs(name:string,input:unknown,rootReal:string):Promise<Verdict|null>{
+ const rec=(input&&typeof input==="object")?input as Record<string,unknown>:{};
+ const str=(k:string)=>typeof rec[k]==="string"?rec[k] as string:null;
+ if(name.startsWith("mcp__plugin_factory_context7__")){
+  for(const k of["query","libraryName","libraryId"]){
+   const v=str(k); if(v===null)continue;
+   if(k==="query"&&v.length>500)return deny("Consulta Context7 demasiado larga (máx. 500 caracteres); se deniega (fail-closed).");
+   if(k!=="query"&&v.length>300)return deny("Argumento Context7 demasiado largo (máx. 300): "+k);
+   if(SECRET_TEXT_RE.test(v))return deny("Consulta Context7 con patrón de secreto/credencial; se deniega: nunca envíes credenciales a servicios externos.");
+  }
+  return null;
+ }
+ if(name.startsWith("mcp__plugin_factory_rea_lite__")){
+  const q=str("query"); if(q!==null&&q.length>200)return deny("query REA-lite demasiado larga (máx. 200).");
+  const ip=str("input_path");
+  if(ip!==null)return validatePathArgValue(ip,rootReal,"input_path");
+  return null;
+ }
+ if(name.startsWith("mcp__plugin_factory_playwright__")){
+  const suffix=name.slice("mcp__plugin_factory_playwright__".length);
+  if(suffix==="browser_navigate"){
+   const url=str("url"); if(!url)return deny("browser_navigate sin URL legible; se deniega (fail-closed).");
+   let u:URL; try{u=new URL(url);}catch{return deny("browser_navigate con URL malformada: "+url.slice(0,120));}
+   if(!["http:","https:","about:"].includes(u.protocol))return deny("browser_navigate: esquema no permitido («"+u.protocol+"»); solo http/https/about (denegado, nunca se descarga desde otros esquemas).");
+   if(u.username||u.password)return deny("browser_navigate: la URL contiene credenciales incrustadas; se deniega.");
+   return null;
+  }
+  if(suffix==="browser_file_upload"){
+   const paths=Array.isArray(rec.paths)?rec.paths:[];
+   for(const v of paths){ if(typeof v!=="string")return deny("browser_file_upload: ruta no textual; se deniega."); const bad=await validatePathArgValue(v,rootReal,"paths[]"); if(bad)return bad; }
+   return null;
+  }
+  if(suffix==="browser_take_screenshot"){
+   const fn=str("filename"); if(fn===null)return null;
+   if(!/\.(png|jpe?g)$/i.test(fn))return deny("browser_take_screenshot: filename debe terminar en .png/.jpg/.jpeg: "+fn);
+   const abs=resolvePath(rootReal,fn);
+   if(abs!==rootReal&&!abs.startsWith(rootReal+"/"))return deny("browser_take_screenshot: filename fuera del proyecto: "+fn);
+   if(isSensitiveFilesystemPath(fn))return deny("browser_take_screenshot: filename sensible: "+fn);
+   return null;
+  }
+  if(suffix==="browser_evaluate"){
+   const fn=str("function")??str("script")??"";
+   if(fn.length>20000)return deny("browser_evaluate: script demasiado largo (máx. 20000); se deniega.");
+   return null;
+  }
+  return null;
+ }
+ if(name.startsWith("mcp__plugin_factory_rea__")||name.startsWith("mcp__rea__")){
+  for(const [k,v] of Object.entries(rec)){
+   if(typeof v!=="string")continue;
+   if(/path|file|dir|input|target|artifact/i.test(k)){
+    const bad=await validatePathArgValue(v,rootReal,k); if(bad)return bad;
+   }
+  }
+  return null;
+ }
+ return null;
+}
 async function decide(name:unknown,input:unknown,cwd:unknown):Promise<Verdict>{
  if(typeof name!=="string"||!name)return deny("Payload sin nombre de herramienta; se deniega (fail-closed).");
  if(!input||typeof input!=="object"||Array.isArray(input))return deny("Entrada de herramienta ilegible; se deniega (fail-closed).");
@@ -229,11 +295,13 @@ async function decide(name:unknown,input:unknown,cwd:unknown):Promise<Verdict>{
   if(PLUGIN_MCP_ALLOW.has(name))return allow();
   if(PLUGIN_MCP_ASK.has(name))return ask("Operación de persistencia/delegación de la fábrica; requiere aprobación humana.");
   // MCP externos oficiales (paridad): clasificación explícita por herramienta.
+  const argVerdict=await validateExternalMcpArgs(name,input,rootReal); if(argVerdict)return argVerdict;
   if(CONTEXT7_ALLOW.has(name)||PLAYWRIGHT_ALLOW.has(name)||REA_ALLOW.has(name))return allow();
+  if(REA_LITE_ALLOW.has(name))return allow();
   if(PLAYWRIGHT_DENY.has(name))return deny("browser_run_code_unsafe ejecuta código arbitrario del servidor MCP de Playwright; denegado siempre por diseño (fail-closed): "+name);
   if(PLAYWRIGHT_ASK.has(name))return ask("Playwright: navegación/interacción/captura/ejecución en página con efectos; requiere aprobación humana (perfil aislado, sin datos personales).");
   if(REA_ASK.has(name))return ask("REA: operación dinámica, de captura, adb, mutación del análisis o escritura de artefactos; requiere aprobación humana y aislamiento proporcional.");
-  if(name.startsWith("mcp__plugin_factory_context7__")||name.startsWith("mcp__plugin_factory_playwright__")||name.startsWith("mcp__plugin_factory_rea__")||name.startsWith("mcp__rea__"))return deny("Herramienta MCP externa no catalogada; se deniega (fail-closed): "+name);
+  if(name.startsWith("mcp__plugin_factory_context7__")||name.startsWith("mcp__plugin_factory_playwright__")||name.startsWith("mcp__plugin_factory_rea__")||name.startsWith("mcp__plugin_factory_rea_lite__")||name.startsWith("mcp__rea__"))return deny("Herramienta MCP externa no catalogada; se deniega (fail-closed): "+name);
   if(name.startsWith("mcp__plugin_factory_"))return deny("Herramienta MCP de la fábrica no catalogada; se deniega (fail-closed): "+name);
   return ask("Servidor MCP ajeno a la fábrica; requiere valoración humana.");
  }

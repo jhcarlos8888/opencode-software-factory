@@ -53,15 +53,20 @@
       "url": "https://mcp.context7.com/mcp"
     },
     "playwright": {
-      "command": "npx",
+      "command": "node",
       "args": [
-        "-y",
-        "@playwright/mcp@0.0.78",
-        "--headless",
-        "--isolated",
-        "--executable-path",
-        "${HOME:-/home/jcherre}/.cache/ms-playwright/chromium-1248/chrome-linux64/chrome"
+        "${CLAUDE_PLUGIN_ROOT}/runtime/playwright-launch.mjs"
       ]
+    },
+    "rea_lite": {
+      "command": "node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/runtime/rea-lite.mjs"
+      ],
+      "env": {
+        "GHIDRA_INSTALL_DIR": "/home/jcherre/.ghidra/ghidra_12.1.4_PUBLIC",
+        "JAVA_HOME": "/home/jcherre/.sdkman/candidates/java/21.0.12+1.1-tem"
+      }
     }
   }
 }

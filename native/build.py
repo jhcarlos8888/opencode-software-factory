@@ -54,6 +54,8 @@ def main():
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/gateway.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"gateway.mjs")],check=True)
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/delegate.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"delegate.mjs")],check=True)
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/auditor-receipt.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"auditor-receipt.mjs")],check=True)
+        subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/rea-lite.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"rea-lite.mjs")],check=True)
+        subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/playwright-launch.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"playwright-launch.mjs")],check=True)
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/audit.mts"),"--bundle","--platform=node","--format=esm","--target=node24",f"--alias:@anthropic-ai/claude-agent-sdk={sdk_entry}","--outfile="+str(runtime/"audit.mjs"),
             # El orquestador resuelve los validadores oficiales relativos a import.meta.url
             # (tres niveles hacia .opencode/skills/security-audit). El bundle vive en
