@@ -152,3 +152,21 @@ plugin instalado desde el marketplace local generado por el build.
    doble hash; ningún comando conversacional habilita rutas.
 7. Actualización/rollback del plugin instalado:
    `bash scripts/factory-claude.sh update` / `bash scripts/factory-claude.sh rollback`.
+
+## §6 Verificación final y publicación
+
+- Suite nativa completa: **58/58 OK**, también con
+  `-W error::ResourceWarning`.
+- Secretos: `scripts/provision-provider-secrets.test.py` **8/8 OK**;
+  escaneo de patrones de secretos sobre el diff `ecfc1e9..af6e934` sin
+  hallazgos; `git diff --check` limpio.
+- `npm run verify` (control-center): **PASS**.
+- Tests del orquestador de auditoría (control-center): **78/78**.
+- Commits pequeños por sección (`4be8409`, `40147d3`, `b546b98`, `43e5018`,
+  `af6e934`) y push normal a `master` (`ecfc1e9..af6e934`).
+- Artefactos locales ajenos (`.playwright-mcp/`, PNG sueltos) preservados sin
+  tocar ni versionar.
+- **Veredicto integral: NO certificada.** Bloqueos vigentes: un solo proveedor
+  elegible (OpenRouter Ember free); la auditoría real se descarta por formato
+  del modelo pese al endurecimiento; LM Studio apagado (acción del operador).
+  ASE permanece bloqueado hasta cumplir los criterios.
