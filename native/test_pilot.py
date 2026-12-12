@@ -802,7 +802,7 @@ class Pilot(unittest.TestCase):
         # --- Adaptador Claude fase 3: identidad observada, tools, usage null, SDK empaquetado ---
         with tempfile.TemporaryDirectory() as d:
             mod=pathlib.Path(d,"fake-query.mjs")
-            mod.write_text("export async function queryClaudeNative(req){ if(req.prompt.includes('CANCEL')){ const e=new Error('cancelled'); throw e;} if(req.prompt.includes('SINUSAGE'))return {text:'sin usage',observedModelId:null,toolsUsed:[],events:['message']}; return {text:'respuesta de contrato',usage:{inputTokens:10,outputTokens:5},sessionId:'sess-contract-1',events:['message_start','message_stop'],observedModelId:req.modelId,toolsUsed:['Read']}; }\n")
+            mod.write_text("export async function queryClaudeNative(req){ if(req.prompt.includes('CANCEL')){ const e=new Error('cancelled'); throw e;} if(req.prompt.includes('SINUSAGE'))return {text:'sin usage',observedModelId:null,toolsUsed:[],events:['message']}; if(req.prompt.includes('CTX7'))return {text:'docs ok',usage:{inputTokens:10,outputTokens:5},sessionId:'sess-ctx7',events:['message_start','message_stop'],observedModelId:req.modelId,toolsUsed:['mcp__context7__query-docs']}; return {text:'respuesta de contrato',usage:{inputTokens:10,outputTokens:5},sessionId:'sess-contract-1',events:['message_start','message_stop'],observedModelId:req.modelId,toolsUsed:['Read']}; }\n")
             def run_adapter(payload,script=None,env_extra=None):
                 env=dict(os.environ,FACTORY_NATIVE_CLAUDE_QUERY_MODULE=str(mod)); env.update(env_extra or {})
                 r=subprocess.run(["node",str(script or (PLUGIN/"runtime"/"claude-adapter.mjs"))],input=json.dumps(payload),text=True,capture_output=True,timeout=30,env=env,cwd=ROOT)
@@ -813,6 +813,13 @@ class Pilot(unittest.TestCase):
             self.assertTrue(out["usageKnown"]); self.assertEqual(out["toolsUsed"],["Read"]); self.assertIn("Bash",out["authorizedTools"]); self.assertNotIn("Bash",out["toolsUsed"])
             code,out=run_adapter({"prompt":"SINUSAGE","modelId":"anthropic/claude-sonnet-4-5","cwd":d})
             self.assertEqual(code,0,out); self.assertIsNone(out["usage"]); self.assertFalse(out["usageKnown"]); self.assertIsNone(out["observedModelId"])  # desconocido jamás 0 ni fabricado
+            # Paridad MCP: mcpTools válidas se autorizan; inválidas/ huérfanas fallan cerrado
+            code,out=run_adapter({"prompt":"hola","modelId":"anthropic/claude-sonnet-4-5","cwd":d,"permissionProfile":"read-only","mcpServers":{"context7":{"type":"http","url":"https://mcp.context7.com/mcp"}},"mcpTools":["mcp__context7__resolve-library-id","mcp__context7__query-docs"]})
+            self.assertEqual(code,0,out); self.assertIn("mcp__context7__query-docs",out["authorizedTools"]); self.assertNotIn("Bash",out["authorizedTools"])
+            code,out=run_adapter({"prompt":"hola","modelId":"anthropic/claude-sonnet-4-5","cwd":d,"mcpTools":["HerramientaInventada"]})
+            self.assertNotEqual(code,0,out)
+            code,out=run_adapter({"prompt":"hola","modelId":"anthropic/claude-sonnet-4-5","cwd":d,"mcpTools":["mcp__context7__query-docs"]})
+            self.assertNotEqual(code,0,out)  # tools sin servidores: fail-closed
             code,out=run_adapter({"prompt":"CANCEL","modelId":"x/y","cwd":d})
             self.assertEqual(code,2); self.assertEqual(out["code"],"cancelled")
             # SDK resoluble desde artefacto COPIADO FUERA del repo (sin checkout)

@@ -277,9 +277,18 @@ async function runClaudeReal(runId:string,agentId:string,args:Record<string,unkn
    command={file:spec.file,args:spec.args};spawnEnv={};
    appendSandboxReceipt(explicitReal,{kind:"delegate-claude-real",agentId,model:agent.modelId,projectPath:projectReal,access:sandboxGrant.access,network:sandboxGrant.network,unshareNet:spec.unshareNet,envKeys:spec.envKeys,binary:process.execPath,grantId:sandboxGrant.id,executorRoot:spec.executorRoot});
   }
+  // Paridad MCP (Misión III §7): Context7 adjunto por agente en el hijo SDK
+  // SOLO con grant loopback-only (con network=none el hijo no tiene red y el
+  // servidor HTTP sería inalcanzable: no se adjunta). Playwright/REA no se
+  // adjuntan al hijo: el sandbox no enlaza el caché de navegadores ni el
+  // runtime REA del host (frontera documentada en 16/17-mision-iii).
+  const CONTEXT7_AGENTS=new Set(["architect","build","implementer","reviewer","reverse","tester"]);
+  const attachContext7=CONTEXT7_AGENTS.has(agentId)&&sandboxGrant?.network!=="none";
+  const context7Tools=["mcp__context7__resolve-library-id","mcp__context7__query-docs"];
   const r=await runClaudeViaAdapter({
    adapterPath,env:spawnEnv,signal:ac.signal,command,
-   request:{prompt:instructions,modelId:agent.modelId,cwd:projectReal,permissionProfile:"read-only",timeoutMs},
+   request:{prompt:instructions,modelId:agent.modelId,cwd:projectReal,permissionProfile:"read-only",timeoutMs,
+    ...(attachContext7?{mcpServers:{context7:{type:"http",url:"https://mcp.context7.com/mcp"}},mcpTools:context7Tools}:{})},
   });
   if(ac.signal.aborted)throw Error("Claude real: ronda cancelada.");
   // Fase I §I.1: TODA identidad observada (cada turno) debe pertenecer a la
@@ -290,7 +299,8 @@ async function runClaudeReal(runId:string,agentId:string,args:Record<string,unkn
   if(!observedIds.length||observedIds.some(o=>!effectiveFor(String(o))))throw Error("Claude real: identidad del modelo no verificable en algún turno (observados="+JSON.stringify(observedIds)+"); identidad desconocida jamás se acepta.");
   const effectiveModelId=effectiveFor(String(observedIds[observedIds.length-1])) as string;
   if(typeof r.sessionId!=="string"||!r.sessionId||typeof r.text!=="string"||!r.text.trim())throw Error("Claude real: sesión o resultado no verificable.");
-  if(!Array.isArray(r.toolsUsed)||r.toolsUsed.some(t=>!["Read","Grep","Glob","LS"].includes(String(t))))throw Error("Claude real: herramienta fuera del contrato read-only.");
+  const allowedUsed=["Read","Grep","Glob","LS",...(attachContext7?context7Tools:[])];
+  if(!Array.isArray(r.toolsUsed)||r.toolsUsed.some(t=>!allowedUsed.includes(String(t))))throw Error("Claude real: herramienta fuera del contrato read-only.");
   // Fase I §I.2: reconciliación AUTORITATIVA contra las reservas del gateway
   // de ESTA credencial (incluye auxiliares). Cualquier settled_unknown o la
   // ausencia de requests ⇒ consumo desconocido: NO se declara éxito (sin
@@ -305,7 +315,7 @@ async function runClaudeReal(runId:string,agentId:string,args:Record<string,unkn
   addExecutionEvent(runId,"delegate","delegation-executed","Claude real vía gateway FAMR; agente="+agentId+" modelo="+agent.modelId+" credencial="+credentialPrefix);
   addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"claude",agent:agentId,model:effectiveModelId,requestedModel:agent.modelId,observedModel:r.observedModelId,observedModels:observedIds,sessionId:r.sessionId,mode:"real",gateway:true,credentialPrefix,usage:{input:i,output:o},cacheReadTokens:gwUsage.cacheReadTokens,cacheCreationTokens:gwUsage.cacheCreationTokens,usageKnown:true,usageSource:"gateway-reservations",budgetTokens:budget,toolsUsed:r.toolsUsed}));
   addExecutionEvent(runId,"delegate","handoff-observed",safeText);
-  return {runId,agentId,engine:"claude",modelId:agent.modelId,effectiveModelId,observedModelId:r.observedModelId,observedModelIds:observedIds,sessionId:r.sessionId,mode:"real",usage:{input:i,output:o},cacheReadTokens:gwUsage.cacheReadTokens,cacheCreationTokens:gwUsage.cacheCreationTokens,usageKnown:true,resultText:safeText.slice(0,4000),provenance:"runtime",productionCertified:false,note:"Ejecución real contra el gateway FAMR local con credencial efímera por invocación (presupuesto efectivo y modelos autorizados vinculados a la credencial); consumo reconciliado contra las reservas del gateway. Certificación productiva independiente pendiente."};
+  return {runId,agentId,engine:"claude",modelId:agent.modelId,effectiveModelId,observedModelId:r.observedModelId,observedModelIds:observedIds,sessionId:r.sessionId,mode:"real",mcpServersAttached:attachContext7?["context7"]:[],usage:{input:i,output:o},cacheReadTokens:gwUsage.cacheReadTokens,cacheCreationTokens:gwUsage.cacheCreationTokens,usageKnown:true,resultText:safeText.slice(0,4000),provenance:"runtime",productionCertified:false,note:"Ejecución real contra el gateway FAMR local con credencial efímera por invocación (presupuesto efectivo y modelos autorizados vinculados a la credencial); consumo reconciliado contra las reservas del gateway. Certificación productiva independiente pendiente."};
  }catch(e){
   const reason=redactSecrets(String(e instanceof Error?e.message:e).slice(0,300));
   try{updateExecutionAgent(agent.id,{status:ac.signal.aborted?"cancelled":"failed",error:reason,finishedAt:new Date().toISOString()});}catch{}

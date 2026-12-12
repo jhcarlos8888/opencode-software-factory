@@ -33,6 +33,9 @@ export interface ClaudeNativeRequest{
  prompt:string; modelId:string; cwd:string;
  permissionProfile?:string; handoffs?:string[];
  signal?:AbortSignal; timeoutMs?:number;
+ // MCP externos proporcionales (paridad Misión III): el padre (delegate)
+ // adjunta servidores por agente; el adaptador jamás los inventa.
+ mcpServers?:Record<string,unknown>; mcpTools?:string[];
 }
 import {modelIdentityMatches,gatewayEnvPresent,sdkChildEnv} from "./claude-subprocess.mjs";
 export {modelIdentityMatches,gatewayEnvPresent,sdkChildEnv} from "./claude-subprocess.mjs";
@@ -60,7 +63,10 @@ export async function runClaudeNative(req:ClaudeNativeRequest,queryFn?:ClaudeQue
  if(!st.isDirectory())throw Error("cwd must be a directory");
  if(req.signal?.aborted)throw cancelledError();
  const readOnly=(req.permissionProfile??"read-only")==="read-only";
- const tools=readOnly?[...READONLY_TOOLS]:[...READONLY_TOOLS,...WRITE_TOOLS];
+ const mcpTools=Array.isArray(req.mcpTools)?req.mcpTools.map(String):[];
+ if(mcpTools.some(t=>!/^mcp__[a-z0-9_-]+__[a-z0-9_-]+$/i.test(t)||mcpTools.length>64))throw Error("MCP tools inválidas en la petición (fail-closed)");
+ if(mcpTools.length&&!req.mcpServers)throw Error("MCP tools sin servidores adjuntos (fail-closed)");
+ const tools=[...(readOnly?READONLY_TOOLS:[...READONLY_TOOLS,...WRITE_TOOLS]),...mcpTools];
  const disallowedTools=readOnly?[...WRITE_TOOLS]:[];
  // B: AbortController interno conectado a la señal del llamador Y al SDK,
  // con timeout propio (el padre también mata el proceso; doble barrera).
@@ -94,6 +100,7 @@ export async function runClaudeNative(req:ClaudeNativeRequest,queryFn?:ClaudeQue
     model:r.modelId,cwd:r.cwd,tools:r.tools,disallowedTools:r.disallowedTools,
     allowedTools:r.tools,permissionMode:readOnly?"plan":"dontAsk",abortController:ac,
     env:sdkChildEnv(),settingSources:[],skills:[],maxTurns:25,
+    ...(req.mcpServers?{mcpServers:req.mcpServers}:{}),
     ...(claudeExe?{pathToClaudeCodeExecutable:claudeExe}:{}),
    }});
    for await(const msg of stream as AsyncIterable<Record<string,unknown>>){
