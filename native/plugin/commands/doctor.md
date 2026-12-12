@@ -4,11 +4,13 @@ allowed-tools:
   - mcp__plugin_factory_planner__pilot_status
   - mcp__plugin_factory_ledger__ledger_status
   - mcp__plugin_factory_delegate__delegate_status
+  - mcp__plugin_factory_router__router_status
+  - mcp__plugin_factory_audit__audit_status
 ---
 
 # Doctor del piloto nativo
 
-Llama en orden a `pilot_status` (planner), `ledger_status` (ledger) y `delegate_status` (delegate) y presenta un diagnóstico honesto:
+Llama en orden a `pilot_status` (planner), `ledger_status` (ledger), `delegate_status` (delegate), `router_status` (FAMR) y `audit_status` (audit) y presenta un diagnóstico honesto:
 
 1. **Disponible**: capacidades reportadas como activas por cada servidor.
 2. **Pendiente**: capacidades declaradas pendientes, con la fase correspondiente.
