@@ -84,7 +84,7 @@ export function findBwrap():string|null{
  return null;
 }
 export interface SandboxSpec{file:string;args:string[];grant:SandboxGrant;unshareNet:boolean;executorRoot:string;envKeys:string[]}
-export function buildSandboxCommand(opts:{binary:string;args:string[];projectPath:string;executorRoot:string;grant:SandboxGrant;env:Record<string,string>;serverMode?:boolean;unshareNet?:boolean}):SandboxSpec{
+export function buildSandboxCommand(opts:{binary:string;args:string[];projectPath:string;executorRoot:string;grant:SandboxGrant;env:Record<string,string>;serverMode?:boolean;unshareNet?:boolean;extraRoBinds?:string[]}):SandboxSpec{
  const bwrap=findBwrap();
  if(!bwrap)throw Error("bwrap no disponible en el host (se esperaba /usr/bin/bwrap); sandbox fail-closed.");
  // network=none ⇒ SIEMPRE --unshare-net (un grant "none" jamás deja red);
@@ -111,6 +111,13 @@ export function buildSandboxCommand(opts:{binary:string;args:string[];projectPat
  // El binario puede vivir fuera de los binds anteriores (p. ej. script de contrato).
  const binDir=resolve(opts.binary,"..");
  if(!opts.binary.startsWith("/usr")&&!opts.binary.startsWith("/bin")&&!covered(binDir))a.push("--ro-bind",binDir,binDir);
+ // Binds RO adicionales explícitos (p. ej. directorio del adaptador Claude):
+ // cada uno se valida contra el estado administrativo (jamás se enlaza).
+ for(const extra of opts.extraRoBinds??[]){
+  const dir=resolve(extra);
+  if(dir==="/"||covered(dir))continue;
+  a.push("--ro-bind",dir,dir);
+ }
  a.push("--chdir",opts.projectPath,"--",opts.binary,...opts.args);
  return {file:bwrap,args:a,grant:opts.grant,unshareNet:effectiveUnshareNet,executorRoot:opts.executorRoot,envKeys:Object.keys(env).sort()};
 }

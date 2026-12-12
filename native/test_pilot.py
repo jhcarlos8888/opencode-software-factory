@@ -9,6 +9,18 @@ def msg(i,method,params=None):
     return {"jsonrpc":"2.0","id":i,"method":method,"params":params or {}}
 def tool(i,name,args): return msg(i,"tools/call",{"name":name,"arguments":args})
 def body(r): return json.loads(r["result"]["content"][0]["text"])
+from contextlib import contextmanager
+@contextmanager
+def _conn(path):
+    """Conexión con cierre garantizado: `with _conn(...) as c` NO cierra
+    (solo confirma/revierte), lo que producía ResourceWarning: unclosed database."""
+    c=sqlite3.connect(path)
+    try:
+        yield c; c.commit()
+    except Exception:
+        c.rollback(); raise
+    finally:
+        c.close()
 
 def seed_assignments(d,agents=("architect","build","implementer","reviewer","tester","reverse","cloud-arbiter")):
     db=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
@@ -177,7 +189,7 @@ class Pilot(unittest.TestCase):
             closed=rpc("ledger.mjs",[tool(1,"finish_run",{"runId":rid,"status":"succeeded"})],ROOT,env)[0]
             self.assertTrue(closed["result"]["isError"])
             # Historical records from the pre-namespace version remain declared.
-            with sqlite3.connect(pathlib.Path(d,"control-center","control-center.sqlite")) as c:
+            with _conn(pathlib.Path(d,"control-center","control-center.sqlite")) as c:
                 c.execute("UPDATE execution_events SET kind='delegation-executed' WHERE run_id=? AND kind='declared-evidence' AND message LIKE '%kind solicitado: delegation-executed%'",(rid,))
             snap=body(rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,env)[0])
             self.assertEqual(snap["run"]["status"],"running")
@@ -941,11 +953,11 @@ class Pilot(unittest.TestCase):
             db=state/"control-center/control-center.sqlite"
             now=datetime.datetime.now(datetime.timezone.utc).isoformat()
             exact="openrouter/fixture-claude"
-            with sqlite3.connect(db) as c:
+            with _conn(db) as c:
                 for ag in ("architect","reviewer","tester","implementer"):
                     c.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES (?,'claude',?,'read-only','manual',1,?)",(ag,exact,now))
             self._seed_registry(str(db),[("openrouter","fixture-claude","free","enabled",{"priceVerifiedAt":now,"toolsVerified":True})])
-            with sqlite3.connect(db) as c:
+            with _conn(db) as c:
                 c.execute("UPDATE router_providers SET harness='claude'")
                 for ag in ("architect","reviewer","tester","implementer"):
                     c.execute("INSERT INTO router_agent_prefs VALUES (?,?,?)",(ag,json.dumps({"preferredEngine":"claude","providerPolicy":"free-only","budget":{"maxTokensPerRun":1000}}),now))
@@ -961,15 +973,138 @@ class Pilot(unittest.TestCase):
             self.assertTrue(delegate("architect")["result"]["isError"])
             self.assertTrue(delegate("reviewer","MISMATCH")["result"]["isError"])
             self.assertTrue(delegate("tester","UNKNOWN")["result"]["isError"])
-            with sqlite3.connect(db) as c:
+            with _conn(db) as c:
                 c.execute("UPDATE router_agent_prefs SET payload_json=? WHERE agent_id='implementer'",(json.dumps({"preferredEngine":"claude","providerPolicy":"free-only","budget":{"maxTokensPerRun":0}}),))
             self.assertTrue(body(delegate("implementer"))["blocked"])
             snap=body(call("ledger.mjs","get_run",{"runId":rid}))
             self.assertEqual({a["agentId"]:a["status"] for a in snap["agents"]},{"architect":"succeeded","reviewer":"failed","tester":"failed","implementer":"queued"})
             self.assertTrue(call("ledger.mjs","finish_run",{"runId":rid,"status":"succeeded"})["result"]["isError"])
-            with sqlite3.connect(db) as c:
+            with _conn(db) as c:
                 states=dict(c.execute("SELECT agent_id,state FROM router_budget_reservations"))
             self.assertEqual(states,{"architect":"settled","reviewer":"settled","tester":"settled_unknown"})
+
+    def _seed_claude_run(self,d,exact="openrouter/fixture-claude",agents=("architect","reviewer")):
+        """Estado+proyecto sintéticos con roster Claude y registro FAMR mínimo."""
+        import datetime
+        state=pathlib.Path(d,"state");state.mkdir(exist_ok=True)
+        project=pathlib.Path(d,"project");project.mkdir(exist_ok=True)
+        (project/"README.md").write_text("synthetic project\n")
+        base_env=dict(os.environ,FACTORY_STATE_DIR=str(state))
+        def call(script,name,args,extra=None):
+            return rpc(script,[tool(1,name,args)],project,extra if extra is not None else base_env)[0]
+        tid=body(call("ledger.mjs","create_task",{"objective":"Claude gates"}))["threadId"]
+        db=state/"control-center/control-center.sqlite"
+        now=datetime.datetime.now(datetime.timezone.utc).isoformat()
+        prov,mid=exact.split("/",1)
+        with _conn(db) as c:
+            for ag in agents:
+                c.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES (?,'claude',?,'read-only','manual',1,?)",(ag,exact,now))
+        self._seed_registry(str(db),[(prov,mid,"free","enabled",{"priceVerifiedAt":now,"toolsVerified":True})])
+        with _conn(db) as c:
+            c.execute("UPDATE router_providers SET harness='claude'")
+            c.execute("UPDATE router_models SET capabilities_json=?",(json.dumps({"tools":True,"streaming":True}),))
+            for ag in agents:
+                c.execute("INSERT INTO router_agent_prefs VALUES (?,?,?)",(ag,json.dumps({"preferredEngine":"claude","providerPolicy":"free-only","budget":{"maxTokensPerRun":1000000}}),now))
+        rid=body(call("ledger.mjs","start_run",{"threadId":tid,"roster":list(agents)}))["runId"]
+        return state,project,db,rid,call
+
+    def test_claude_adapter_gateway_required(self):
+        # Sin módulo de contrato ni gateway loopback+credencial en el entorno,
+        # la ruta SDK jamás spawnea el CLI con credenciales generales: fail-closed.
+        with tempfile.TemporaryDirectory() as d:
+            env={k:v for k,v in os.environ.items() if k not in ("ANTHROPIC_BASE_URL","ANTHROPIC_API_KEY","FACTORY_NATIVE_CLAUDE_QUERY_MODULE")}
+            r=subprocess.run(["node",str(PLUGIN/"runtime"/"claude-adapter.mjs")],input=json.dumps({"prompt":"hola","modelId":"openrouter/synthetic-claude","cwd":d}),text=True,capture_output=True,timeout=30,env=env,cwd=d)
+            self.assertEqual(r.returncode,2,r.stdout+r.stderr)
+            self.assertIn("claude_gateway_required",json.loads(r.stdout)["error"])
+
+    def test_delegate_claude_real_gates_and_identity_normalization(self):
+        with tempfile.TemporaryDirectory() as d:
+            state,project,db,rid,call=self._seed_claude_run(d)
+            module=pathlib.Path(d,"contract.mjs")
+            # Observado SIN prefijo de proveedor (passthrough del gateway): aceptado.
+            module.write_text("export async function queryClaudeNative(req){ return {text:'ok',sessionId:'s1',observedModelId:'fixture-claude',usage:{inputTokens:3,outputTokens:2},toolsUsed:['Read']}; }\n")
+            contract_env=dict(os.environ,FACTORY_STATE_DIR=str(state),FACTORY_NATIVE_CLAUDE_CONTRACT="1",FACTORY_NATIVE_CLAUDE_QUERY_MODULE=str(module),FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS="1000")
+            def delegate(ag,extra):
+                return body(call("delegate.mjs","run_delegation",{"runId":rid,"agentId":ag,"instructions":"Analyze"},extra))
+            ok=delegate("architect",contract_env)
+            self.assertEqual(ok["mode"],"contract-test")
+            # Gates de la ruta real (bloqueos antes de cualquier invocación):
+            real_base=dict(os.environ,FACTORY_STATE_DIR=str(state),FACTORY_NATIVE_CLAUDE_REAL="1",FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS="100000")
+            for extra,label in [
+                (dict(real_base),"sin gateway"),
+                (dict(real_base,FACTORY_NATIVE_CLAUDE_GATEWAY_URL="https://example.com"),"gateway externo"),
+                (dict(real_base,FACTORY_NATIVE_CLAUDE_GATEWAY_URL="http://127.0.0.1:9",FACTORY_NATIVE_CLAUDE_QUERY_MODULE=str(module)),"módulo de contrato"),
+                (dict(real_base,FACTORY_NATIVE_CLAUDE_GATEWAY_URL="http://127.0.0.1:9",FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS="2000000"),"presupuesto>pref"),
+            ]:
+                blocked=delegate("reviewer",extra)
+                self.assertTrue(blocked.get("blocked"),label+": "+json.dumps(blocked)[:200])
+            with _conn(db) as c:
+                st=c.execute("SELECT status FROM execution_agents WHERE agent_id='reviewer'").fetchone()[0]
+            self.assertEqual(st,"queued")  # jamás invocado en los bloqueos
+
+    def test_delegate_claude_real_via_synthetic_gateway(self):
+        """SDK+CLI reales contra gateway FAMR local con upstream sintético
+        Anthropic (cero gasto externo): identidad normalizada, reserva única
+        en el gateway y credencial efímera revocada."""
+        import threading
+        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        class Up(BaseHTTPRequestHandler):
+            def log_message(self,*a): pass
+            def do_POST(self):
+                raw=self.rfile.read(int(self.headers.get("content-length",0)))
+                try: b=json.loads(raw)
+                except Exception: b={}
+                mid=b.get("model","synthetic-claude")
+                if not b.get("stream"):
+                    self.send_response(200);self.send_header("content-type","application/json");self.end_headers()
+                    self.wfile.write(json.dumps({"id":"msg_syn","type":"message","role":"assistant","model":mid,"content":[{"type":"text","text":"OK synthetic"}],"stop_reason":"end_turn","usage":{"input_tokens":42,"output_tokens":7}}).encode());return
+                self.send_response(200);self.send_header("content-type","text/event-stream");self.end_headers()
+                def ev(x): self.wfile.write(("data: "+json.dumps(x)+"\n\n").encode());self.wfile.flush()
+                ev({"type":"message_start","message":{"id":"msg_syn","type":"message","role":"assistant","model":mid,"content":[],"stop_reason":None,"usage":{"input_tokens":42,"output_tokens":0}}})
+                ev({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})
+                ev({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OK synthetic"}})
+                ev({"type":"content_block_stop","index":0})
+                ev({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}})
+                ev({"type":"message_stop"})
+        up=ThreadingHTTPServer(("127.0.0.1",0),Up);threading.Thread(target=up.serve_forever,daemon=True).start()
+        gw=None
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                state,project,db,rid,call=self._seed_claude_run(d,exact="openrouter/synthetic-claude",agents=("architect",))
+                gw_env={**os.environ,"FACTORY_GATEWAY_PORT":"0","FACTORY_GATEWAY_TOKEN":"synthetic-global","FACTORY_GATEWAY_STATE_DIR":str(state),"FACTORY_GATEWAY_REQUIRE_REGISTRY":"1","FACTORY_GATEWAY_PROVIDERS":"openrouter","FACTORY_GATEWAY_UPSTREAM_OPENROUTER":f"http://127.0.0.1:{up.server_address[1]}/v1","FACTORY_GATEWAY_PROTOCOL_OPENROUTER":"anthropic","FACTORY_GATEWAY_MODELS":"openrouter/synthetic-claude","FACTORY_GATEWAY_TIMEOUT_MS":"30000"}
+                gw_env.pop("FACTORY_NATIVE_CLAUDE_QUERY_MODULE",None)
+                gw=subprocess.Popen(["node",str(PLUGIN/"runtime/gateway.mjs")],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=gw_env,cwd=str(ROOT))
+                info=json.loads(gw.stdout.readline())
+                real_env=dict(os.environ,FACTORY_STATE_DIR=str(state),FACTORY_NATIVE_CLAUDE_REAL="1",FACTORY_NATIVE_CLAUDE_GATEWAY_URL=f"http://127.0.0.1:{info['port']}",FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS="1000000",FACTORY_NATIVE_CLAUDE_TIMEOUT_MS="120000")
+                real_env.pop("FACTORY_NATIVE_CLAUDE_QUERY_MODULE",None);real_env.pop("FACTORY_NATIVE_CLAUDE_CONTRACT",None)
+                r=call("delegate.mjs","run_delegation",{"runId":rid,"agentId":"architect","instructions":"Reply exactly: OK synthetic"},real_env)
+                self.assertFalse(r["result"]["isError"],json.dumps(r)[:400])
+                out=body(r)
+                self.assertEqual(out["mode"],"real")
+                self.assertEqual(out["observedModelId"],"synthetic-claude")  # normalización prefijo
+                self.assertTrue(out["usageKnown"])
+                self.assertFalse(out["productionCertified"])
+                gw.terminate()
+                try: gw.wait(timeout=5)
+                except subprocess.TimeoutExpired: gw.kill();gw.wait()
+                if gw.stdout: gw.stdout.close()
+                if gw.stderr: gw.stderr.close()
+                gw=None
+                with _conn(db) as c:
+                    creds=c.execute("SELECT revoked FROM gateway_credentials").fetchall()
+                    reservations=c.execute("SELECT state FROM router_budget_reservations").fetchall()
+                    attempts=c.execute("SELECT COUNT(*) FROM router_attempts WHERE error_kind='success'").fetchone()[0]
+                self.assertEqual(creds,[(1,)])  # credencial efímera revocada al terminar
+                self.assertTrue(reservations and all(s[0]=="settled" for s in reservations))
+                self.assertEqual(len(reservations),attempts)  # reserva ÚNICA: solo el gateway reservó (una por petición)
+        finally:
+            up.shutdown();up.server_close()
+            if gw:
+                gw.terminate()
+                try: gw.wait(timeout=5)
+                except subprocess.TimeoutExpired: gw.kill();gw.wait()
+                if gw.stdout: gw.stdout.close()
+                if gw.stderr: gw.stderr.close()
 
     def test_famr_delegate_guard(self):
         mock=str(ROOT/"test"/"opencode-mock.mjs")
@@ -1364,7 +1499,7 @@ console.log(JSON.stringify(out));
                 models.append(("secondary","fallback","free","enabled",{"priceVerifiedAt":now}))
                 self._seed_registry(str(db),models)
                 token="synthetic-stream-credential";h=hashlib.sha256(token.encode()).hexdigest()
-                with sqlite3.connect(db) as c:
+                with _conn(db) as c:
                     c.execute("INSERT INTO router_agent_prefs VALUES ('tester',?,?)",(json.dumps({"preferredEngine":"claude","providerPolicy":"free-only","budget":{"maxTokensPerRun":100000}}),now))
                     c.execute("INSERT INTO execution_runs VALUES ('run-stream','thread-stream','active')")
                     c.execute("INSERT INTO execution_agents VALUES ('a-stream','run-stream','tester')")
@@ -1384,7 +1519,7 @@ console.log(JSON.stringify(out));
                     status,body=request("complete",True)
                     self.assertEqual(status,200);self.assertIn("message_stop",body)
                     self.assertEqual(seen["complete"]["max_tokens"],1024)
-                    with sqlite3.connect(db) as c:
+                    with _conn(db) as c:
                         receipt=json.loads(c.execute("SELECT consumption_json FROM router_attempts WHERE error_kind='success' ORDER BY id DESC LIMIT 1").fetchone()[0])
                         usage=json.loads(c.execute("SELECT consumption_json FROM router_budget_reservations ORDER BY decision_id DESC LIMIT 1").fetchone()[0])
                     self.assertEqual(receipt["observedModel"],"observed-complete");self.assertTrue(receipt["usageKnown"])
@@ -1394,7 +1529,7 @@ console.log(JSON.stringify(out));
                     self.assertEqual(status,504);self.assertLess(time.monotonic()-start,2.4);self.assertEqual(hits["secondary"],0)
                     try:request("partial",True)
                     except (OSError,__import__("http.client",fromlist=["IncompleteRead"]).IncompleteRead):pass
-                    with sqlite3.connect(db) as c:
+                    with _conn(db) as c:
                         rows=c.execute("SELECT model_id,error_kind FROM router_attempts").fetchall()
                         states=c.execute("SELECT state FROM router_budget_reservations ORDER BY decision_id").fetchall()
                     self.assertIn(("partial","response-incomplete"),rows)
@@ -1402,7 +1537,7 @@ console.log(JSON.stringify(out));
                     self.assertEqual([x[0] for x in states],["settled","settled_unknown","settled_unknown","settled_unknown"])
                     # A fresh thread with a small output cap cannot bypass its
                     # budget by sending a large prompt or tool schema.
-                    with sqlite3.connect(db) as c:
+                    with _conn(db) as c:
                         c.execute("UPDATE execution_runs SET thread_id='thread-budget' WHERE id='run-stream'")
                         c.execute("UPDATE gateway_credentials SET thread_id='thread-budget' WHERE token_hash=?",(h,))
                         pref={"preferredEngine":"claude","providerPolicy":"free-only","budget":{"maxTokensPerRun":1000}}
@@ -1421,7 +1556,7 @@ console.log(JSON.stringify(out));
                     self.assertEqual(budget_request("x","constructor"),400)
                     self.assertEqual(hits["primary"],before)
                     self.assertEqual(budget_request("x"),200)
-                    with sqlite3.connect(db) as c:
+                    with _conn(db) as c:
                         row=c.execute("SELECT snapshot_json FROM router_decisions ORDER BY id DESC LIMIT 1").fetchone()
                         estimate=json.loads(row[0])["budgetEstimate"]
                         self.assertGreater(estimate["reservedTokens"],64)
@@ -1430,7 +1565,7 @@ console.log(JSON.stringify(out));
                         c.execute("INSERT INTO router_budget_reservations VALUES (990001,'thread-budget','tester',900,'settled','{}',?,?)",(now,now))
                     before=hits["primary"]
                     self.assertEqual(budget_request("x"),429)
-                    with sqlite3.connect(db) as c:
+                    with _conn(db) as c:
                         c.execute("UPDATE router_agent_prefs SET payload_json=? WHERE agent_id='tester'",(json.dumps({**pref,"budget":{"maxTokensPerRun":"1000"}}),))
                     self.assertEqual(budget_request("x"),403)
                     self.assertEqual(hits["primary"],before)

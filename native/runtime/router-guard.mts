@@ -1,4 +1,5 @@
 import {DatabaseSync} from "node:sqlite";
+import {createHash,randomBytes} from "node:crypto";
 import {evaluateEligibility,mergeCaps,parseJsonObj,type ModelRow,type ProviderRow} from "./router-select.mjs";
 
 // Guardia FAMR compartida (fase 3, A1/A2/A3) — FAIL-CLOSED:
@@ -152,6 +153,31 @@ export function listFamrCandidates(dbPath:string,agentId:string,engine:string,se
   }finally{db.close();}
  }catch{/* sin registro legible: solo semilla; routerGuard decidirá fail-closed/legacy */}
  return pool;
+}
+/** Credenciales efímeras de ejecución del gateway (Fase B): el ejecutor
+ * emite UNA por invocación, vinculada a agente+run+thread; solo el SHA-256
+ * vive en BD. El token viaja únicamente al proceso hijo (env), jamás a
+ * logs, SQLite (en claro), argumentos ni eventos. Revocación inmediata al
+ * terminar; TTL corto como segunda barrera. */
+export interface GatewayCredentialIssued{token:string;prefix:string;expiresAt:string}
+const GW_CRED_DDL=`CREATE TABLE IF NOT EXISTS gateway_credentials (token_hash TEXT PRIMARY KEY, token_prefix TEXT NOT NULL, agent_id TEXT NOT NULL, run_id TEXT NOT NULL, thread_id TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);`;
+export function issueGatewayCredential(dbPath:string,input:{agentId:string;runId:string;threadId:string;ttlMs:number}):GatewayCredentialIssued|null{
+ let db:DatabaseSync;try{db=openDb(dbPath);}catch{return null;}
+ try{
+  db.exec(GW_CRED_DDL);
+  if(!input.agentId||!input.runId||!input.threadId||!Number.isSafeInteger(input.ttlMs)||input.ttlMs<=0)return null;
+  const token="fgw_"+randomBytes(32).toString("base64url");
+  const hash=createHash("sha256").update(token).digest("hex");
+  const now=new Date();const expiresAt=new Date(now.getTime()+input.ttlMs).toISOString();
+  db.prepare("INSERT INTO gateway_credentials (token_hash,token_prefix,agent_id,run_id,thread_id,created_at,expires_at,revoked) VALUES (?,?,?,?,?,?,?,0)")
+   .run(hash,hash.slice(0,12),input.agentId,input.runId,input.threadId,now.toISOString(),expiresAt);
+  return {token,prefix:hash.slice(0,12),expiresAt};
+ }catch{return null;}finally{db.close();}
+}
+export function revokeGatewayCredential(dbPath:string,prefix:string):void{
+ if(!prefix)return;
+ let db:DatabaseSync;try{db=openDb(dbPath);}catch{return;}
+ try{db.exec(GW_CRED_DDL);db.prepare("UPDATE gateway_credentials SET revoked=1 WHERE token_prefix=? AND revoked=0").run(prefix);}catch{}finally{db.close();}
 }
 /** Cooldown de proveedor persistido (p. ej. 429 del ejecutor): la cuota es compartida. */
 export function setProviderCooldown(dbPath:string,providerId:string,seconds:number,reason:string):void{

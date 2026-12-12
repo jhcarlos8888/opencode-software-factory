@@ -6,8 +6,9 @@ import {spawn,execFile,type ChildProcess} from "node:child_process";
 import {fileURLToPath} from "node:url";
 import {createServer as netServer} from "node:net";
 import {request as httpRequest} from "node:http";
-import {routerGuard,routerReserve,routerSettle,routerRelease,listFamrCandidates,setProviderCooldown} from "./router-guard.mjs";
+import {routerGuard,routerReserve,routerSettle,routerRelease,listFamrCandidates,setProviderCooldown,issueGatewayCredential,revokeGatewayCredential} from "./router-guard.mjs";
 import {sandboxEnabledFromEnv,activeSandboxGrant,buildSandboxCommand,appendSandboxReceipt,findBwrap,prepareSandboxExecutorRoot,buildSandboxEnv,sandboxServerBlockReason,type SandboxGrant,type SandboxExecutorRoot} from "./sandbox.mjs";
+import {runClaudeViaAdapter,validateLoopbackGatewayUrl,modelIdentityMatches} from "./claude-subprocess.mjs";
 
 // Fase 5 — OpenCode como motor auxiliar (slice 1: preparación validada).
 // Contrato: la delegación se PREPARA con validación determinista completa
@@ -151,7 +152,7 @@ async function runClaudeContract(runId:string,agentId:string,args:Record<string,
   const i=r.usage?.inputTokens,o=r.usage?.outputTokens;
   const known=r.usageKnown===true&&typeof i==="number"&&typeof o==="number"&&Number.isSafeInteger(i)&&Number.isSafeInteger(o)&&i>=0&&o>=0&&Number.isSafeInteger(i+o);
   routerSettle(dbPath,decisionId,known?{inputTokens:i as number,outputTokens:o as number}:null);
-  if(r.observedModelId!==agent.modelId||typeof r.sessionId!=="string"||!r.sessionId||typeof r.text!=="string"||!r.text.trim())throw Error("Claude: identidad, sesión o resultado no verificable.");
+  if(!modelIdentityMatches(agent.modelId,r.observedModelId)||typeof r.sessionId!=="string"||!r.sessionId||typeof r.text!=="string"||!r.text.trim())throw Error("Claude: identidad, sesión o resultado no verificable.");
   if(!Array.isArray(r.toolsUsed)||r.toolsUsed.some(t=>!["Read","Grep","Glob","LS"].includes(String(t))))throw Error("Claude: herramienta fuera del contrato read-only.");
   if(!known)throw Error("Claude: consumo desconocido; reserva conservada.");
   if((i as number)+(o as number)>budget)throw Error("Claude: presupuesto excedido.");
@@ -172,10 +173,119 @@ async function runClaudeContract(runId:string,agentId:string,args:Record<string,
  }finally{clearInterval(poll);}
 }
 
+// Fase B — ruta PRODUCTIVA Claude vía gateway FAMR (deshabilitada por
+// defecto). Gates del OPERADOR (entorno del proceso MCP, nunca argumentos
+// del modelo): FACTORY_NATIVE_CLAUDE_REAL=1, presupuesto efectivo entero
+// positivo ≤ tope persistido del pref, URL de gateway loopback, sin módulo
+// de contrato (un contrato jamás se reetiqueta como real). La reserva
+// presupuestaria es ÚNICA y la hace el gateway por petición (el delegador
+// valida con record:false y NO reserva: sin doble reserva). Se emite una
+// credencial efímera por invocación (hash en BD, token solo en el env del
+// hijo) y se revoca al terminar, éxito o fallo. HOME/estado del hijo = raíz
+// ejecutora efímera; el proyecto no puede solaparse con el almacenamiento
+// administrativo. Con bwrap=1 se exige grant humano vigente (ro para esta
+// ruta read-only) y el hijo corre confinado; network=none es incompatible
+// con el gateway loopback del host y bloquea (nunca se finge aislamiento).
+async function runClaudeReal(runId:string,agentId:string,args:Record<string,unknown>){
+ const snap=requireActiveRun(runId);
+ const agent=snap.agents.find(a=>a.agentId===agentId&&a.engine==="claude");
+ if(!agent)throw Error("Especialista Claude ajeno al roster.");
+ const blocked=(reason:string)=>{addExecutionEvent(runId,"delegate","delegation-blocked",reason);return {runId,agentId,blocked:true,reason,authorizesExecution:false};};
+ if(process.env.FACTORY_NATIVE_CLAUDE_QUERY_MODULE)return blocked("Claude real: hay un módulo de contrato configurado; la ruta productiva no acepta queryFn de prueba (evitar reetiquetado).");
+ const gatewayUrl=validateLoopbackGatewayUrl(process.env.FACTORY_NATIVE_CLAUDE_GATEWAY_URL);
+ if(!gatewayUrl)return blocked("Claude real: FACTORY_NATIVE_CLAUDE_GATEWAY_URL ausente o no-loopback; el gateway FAMR local es obligatorio (sin ruta directa a proveedores).");
+ const budget=Number(process.env.FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS??0);
+ if(!Number.isSafeInteger(budget)||budget<=0||budget>10000000)return blocked("Claude real: presupuesto efectivo inválido o ausente (entero positivo, tope de cordura 10M).");
+ const timeoutMs=Number(process.env.FACTORY_NATIVE_CLAUDE_TIMEOUT_MS??120000);
+ if(!Number.isSafeInteger(timeoutMs)||timeoutMs<1000||timeoutMs>600000)return blocked("Claude real: timeout inválido (1000..600000 ms).");
+ const projectReal=realpathSync(snap.run.projectPath);
+ if(projectReal!==realpathSync(process.cwd()))return blocked("Claude real: proyecto de ejecución distinto del registrado.");
+ // El proyecto no puede contener ni estar contenido en el estado
+ // administrativo (donde viven BD, grants y la raíz ejecutora): si se
+ // solapan, el hijo vería/materializaría estado autoritativo.
+ if(projectReal===explicitReal||projectReal.startsWith(explicitReal+SEP)||explicitReal.startsWith(projectReal+SEP))return blocked("Claude real: el proyecto se solapa con el almacenamiento administrativo aislado; prohibido.");
+ if(agent.status!=="queued")throw Error("Claude real: ejecución duplicada o reintento no autorizado.");
+ const instructions=redactSecrets(text(args.instructions,MAX_INSTRUCTIONS));
+ const dbPath=join(explicitReal,"control-center","control-center.sqlite");
+ const threadId=snap.run.threadId;
+ if(!threadId)return blocked("Claude real: thread de ejecución ausente.");
+ // Validación FAMR sin reserva (record:false): el gateway es la única
+ // reserva (por petición Messages) liquidada contra el mismo pref.
+ const guard=routerGuard({dbPath,threadId,agentId,engine:"claude",exactModelId:agent.modelId,provenance:"delegate-claude-real",record:false});
+ if(!guard.allowed||guard.legacy||!guard.hasPref)return blocked("Claude real: FAMR exige registro y política persistida: "+(guard.reason??"sin política"));
+ const prefMax=guard.prefMaxTokensPerRun;
+ if(typeof prefMax!=="number"||!Number.isSafeInteger(prefMax)||prefMax<=0)return blocked("Claude real: el pref persistido no declara un presupuesto por run positivo; sin tope verificable no se ejecuta.");
+ if(budget>prefMax)return blocked("Claude real: el presupuesto efectivo ("+budget+") supera el tope persistido del pref ("+prefMax+"); no se eleva por entorno del ejecutor.");
+ // Sandbox bwrap (si el operador lo exige): grant humano vigente, acceso
+ // ro para esta ruta read-only, network=none incompatible con gateway.
+ let sandboxGrant:SandboxGrant|null=null;
+ if(sandboxEnabledFromEnv()){
+  if(!findBwrap())return blocked("Claude real: FACTORY_SANDBOX_BWRAP=1 pero bwrap no está disponible; fail-closed.");
+  const gc=activeSandboxGrant(explicitReal,projectReal);
+  if(!gc.grant)return blocked("Claude real (sandbox): "+gc.reason+".");
+  if(gc.grant.access!=="ro")return blocked("Claude real (sandbox): esta ruta es read-only y exige grant de solo lectura.");
+  const netBlock=sandboxServerBlockReason(gc.grant);
+  if(netBlock)return blocked("Claude real (sandbox): "+netBlock+".");
+  sandboxGrant=gc.grant;
+ }
+ const db=getFactoryDatabase();
+ const startedAt=new Date().toISOString();
+ const claim=db.prepare("UPDATE execution_agents SET status='running',started_at=? WHERE id=? AND status='queued' AND EXISTS (SELECT 1 FROM execution_runs WHERE id=? AND status IN ('queued','running','waiting'))").run(startedAt,agent.id,runId);
+ if(Number(claim.changes)!==1)return blocked("Claude real: especialista o ronda ya reclamados/cerrados.");
+ const ac=new AbortController();
+ const poll=setInterval(()=>{try{const r=getExecutionSnapshot(runId);if(!r||!["queued","running","waiting"].includes(r.run.status))ac.abort();}catch{ac.abort();}},150);
+ let credentialPrefix="";
+ try{
+  const cred=issueGatewayCredential(dbPath,{agentId,runId,threadId,ttlMs:timeoutMs+60000});
+  if(!cred)throw Error("Claude real: no se pudo emitir la credencial efímera de ejecución del gateway.");
+  credentialPrefix=cred.prefix;
+  const scratch=prepareSandboxExecutorRoot(explicitReal,sandboxGrant?sandboxGrant.id:"claude-real");
+  const adapterPath=fileURLToPath(new URL("./claude-adapter.mjs",import.meta.url));
+  const extraEnv:Record<string,string>={PATH:process.env.PATH??"/usr/bin:/bin",ANTHROPIC_BASE_URL:gatewayUrl,ANTHROPIC_API_KEY:cred.token,CLAUDE_CONFIG_DIR:join(scratch.home,".claude")};
+  const childEnv=buildSandboxEnv({executor:scratch,sourceEnv:{LANG:process.env.LANG},extra:extraEnv});
+  const adapterDir=dirname(adapterPath);
+  let command:{file:string;args:string[]}|undefined;
+  let spawnEnv:Record<string,string>=childEnv;
+  if(sandboxGrant){
+   // Hijo confinado: bwrap con proyecto RO, raíz ejecutora RW y binds RO del
+   // adaptador y del ejecutable Claude del SDK si vivieran fuera.
+   const spec=buildSandboxCommand({binary:process.execPath,args:[adapterPath],projectPath:projectReal,executorRoot:scratch.root,grant:sandboxGrant,env:childEnv,extraRoBinds:[adapterDir]});
+   command={file:spec.file,args:spec.args};spawnEnv={};
+   appendSandboxReceipt(explicitReal,{kind:"delegate-claude-real",agentId,model:agent.modelId,projectPath:projectReal,access:sandboxGrant.access,network:sandboxGrant.network,unshareNet:spec.unshareNet,envKeys:spec.envKeys,binary:process.execPath,grantId:sandboxGrant.id,executorRoot:spec.executorRoot});
+  }
+  const r=await runClaudeViaAdapter({
+   adapterPath,env:spawnEnv,signal:ac.signal,command,
+   request:{prompt:instructions,modelId:agent.modelId,cwd:projectReal,permissionProfile:"read-only",timeoutMs},
+  });
+  if(ac.signal.aborted)throw Error("Claude real: ronda cancelada.");
+  const i=r.usage?.inputTokens,o=r.usage?.outputTokens;
+  const known=r.usageKnown===true&&typeof i==="number"&&typeof o==="number"&&Number.isSafeInteger(i)&&Number.isSafeInteger(o)&&i>=0&&o>=0&&Number.isSafeInteger(i+o);
+  if(!modelIdentityMatches(agent.modelId,r.observedModelId))throw Error("Claude real: identidad del modelo no verificable (observado="+String(r.observedModelId)+"); identidad desconocida jamás se acepta.");
+  if(typeof r.sessionId!=="string"||!r.sessionId||typeof r.text!=="string"||!r.text.trim())throw Error("Claude real: sesión o resultado no verificable.");
+  if(!Array.isArray(r.toolsUsed)||r.toolsUsed.some(t=>!["Read","Grep","Glob","LS"].includes(String(t))))throw Error("Claude real: herramienta fuera del contrato read-only.");
+  // Consumo desconocido: el gateway ya liquidó settled_unknown por petición;
+  // aquí NO se declara éxito (conservador, sin reintento ni liberación).
+  if(!known)throw Error("Claude real: consumo desconocido reportado por el adaptador; resultado no declarado exitoso.");
+  if((i as number)+(o as number)>budget)throw Error("Claude real: presupuesto efectivo excedido.");
+  const safeText=redactSecrets(r.text).slice(0,12000);
+  const done=db.prepare("UPDATE execution_agents SET status='succeeded',session_id=?,finished_at=? WHERE id=? AND status='running' AND EXISTS (SELECT 1 FROM execution_runs WHERE id=? AND status IN ('queued','running','waiting'))").run(r.sessionId,new Date().toISOString(),agent.id,runId);
+  if(Number(done.changes)!==1)throw Error("Claude real: ronda cerrada durante ejecución.");
+  addExecutionEvent(runId,"delegate","delegation-executed","Claude real vía gateway FAMR; agente="+agentId+" modelo="+agent.modelId+" credencial="+credentialPrefix);
+  addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"claude",agent:agentId,model:agent.modelId,observedModel:r.observedModelId,sessionId:r.sessionId,mode:"real",gateway:true,credentialPrefix,usage:{input:i,output:o},usageKnown:true,budgetTokens:budget,toolsUsed:r.toolsUsed}));
+  addExecutionEvent(runId,"delegate","handoff-observed",safeText);
+  return {runId,agentId,engine:"claude",modelId:agent.modelId,observedModelId:r.observedModelId,sessionId:r.sessionId,mode:"real",usage:{input:i,output:o},usageKnown:true,resultText:safeText.slice(0,4000),provenance:"runtime",productionCertified:false,note:"Ejecución real contra el gateway FAMR local con credencial efímera por invocación; la reserva presupuestaria la liquidó el gateway (sin doble reserva). Certificación productiva independiente pendiente."};
+ }catch(e){
+  const reason=redactSecrets(String(e instanceof Error?e.message:e).slice(0,300));
+  try{updateExecutionAgent(agent.id,{status:ac.signal.aborted?"cancelled":"failed",error:reason,finishedAt:new Date().toISOString()});}catch{}
+  try{addExecutionEvent(runId,"delegate","delegation-failed","Claude real: "+reason);}catch{}
+  throw Error(reason);
+ }finally{clearInterval(poll);if(credentialPrefix)revokeGatewayCredential(dbPath,credentialPrefix);}
+}
+
 const defs=[
  {name:"delegate_status",description:"Estado del adaptador OpenCode auxiliar (preparación validada; ejecución bloqueada).",inputSchema:{type:"object",properties:{},additionalProperties:false}},
  {name:"prepare_delegation",description:"Valida y registra una delegación OpenCode read-only para una ronda activa; devuelve el contrato exacto sin ejecutar nada.",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},agentId:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},instructions:{type:"string",minLength:1,maxLength:20000},modelId:{type:"string",minLength:1,maxLength:128}},required:["runId","agentId","instructions"],additionalProperties:false}},
- {name:"run_delegation",description:"Ejecuta una delegación OpenCode read-only. Ruta real (productiva): FACTORY_NATIVE_OPENCODE_REAL + presupuesto efectivo + binario real, deshabilitada por defecto. Ruta de simulación: FACTORY_NATIVE_OPENCODE_ENABLED + FACTORY_NATIVE_OPENCODE_MOCK (pruebas controladas). Sin gates, bloqueada por presupuesto.",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},agentId:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},instructions:{type:"string",minLength:1,maxLength:20000}},required:["runId","agentId","instructions"],additionalProperties:false}}
+ {name:"run_delegation",description:"Ejecuta una delegación read-only del especialista del roster. OpenCode: ruta real con FACTORY_NATIVE_OPENCODE_REAL + presupuesto + binario, o simulación controlada con FACTORY_NATIVE_OPENCODE_MOCK. Claude: ruta productiva vía gateway FAMR con FACTORY_NATIVE_CLAUDE_REAL + FACTORY_NATIVE_CLAUDE_GATEWAY_URL (loopback) + presupuesto efectivo (reserva única en el gateway, credencial efímera por invocación), o contrato de prueba con FACTORY_NATIVE_CLAUDE_CONTRACT + módulo explícito. Sin gates, bloqueada.",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},agentId:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},instructions:{type:"string",minLength:1,maxLength:20000}},required:["runId","agentId","instructions"],additionalProperties:false}}
 ];
 
 async function call(name:unknown,a:unknown){
@@ -187,6 +297,7 @@ async function call(name:unknown,a:unknown){
   const env=await prepareFactoryOpenCodeEnvironment(explicitReal);
   const profile=readProfiles();
   return {mode:"aux-engine-preparation",binary:binary??"no-encontrado",isolatedDatabase:factoryOpenCodeDatabasePath(explicitReal),readOnlyRules:buildOpenCodePermissionRules("read-only").length,executionEnabled:false,authorizesExecution:false,blocked:EXECUTION_BLOCK,
+   claudeRoute:{realGate:process.env.FACTORY_NATIVE_CLAUDE_REAL==="1",gatewayLoopback:validateLoopbackGatewayUrl(process.env.FACTORY_NATIVE_CLAUDE_GATEWAY_URL)!==null,contractGate:process.env.FACTORY_NATIVE_CLAUDE_CONTRACT==="1",note:"Ruta productiva Claude solo vía gateway FAMR loopback con credencial efímera por invocación (Fase B); sin gates, bloqueada. La reserva presupuestaria es única: la hace el gateway."},
    profiles:{path:PROFILES_PATH,active:profile.active,defaultsUsed:profile.defaultsUsed,auxEngine:auxEngineOf(profile),available:Object.keys(profile.profiles),howToChange:"Editores del usuario: edita profiles.json junto al estado aislado y las asignaciones en la BD aislada. El modelo no modifica perfiles. No se toca ~/.claude/settings.json ni credenciales."}};
  }
  if(name==="prepare_delegation"){
@@ -216,6 +327,10 @@ async function call(name:unknown,a:unknown){
   const snapshotModelId=rosterAgent.modelId;
   let modelId=snapshotModelId;
   if(rosterAgent.engine==="claude"){
+   // Fase B: ruta productiva vía gateway solo con el gate explícito del
+   // operador; en cualquier otro caso la ruta de contrato (bloqueada por
+   // defecto salvo autorización de prueba + módulo de contrato).
+   if(process.env.FACTORY_NATIVE_CLAUDE_REAL==="1")return await runClaudeReal(runId,agentId,args);
    return await runClaudeContract(runId,agentId,args);
   }
   // B (FAMR): la selección efectiva por candidatos se resuelve más abajo

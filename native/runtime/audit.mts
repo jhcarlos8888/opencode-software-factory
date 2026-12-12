@@ -7,9 +7,11 @@ import {tmpdir} from "node:os";
 import {spawn,type ChildProcess} from "node:child_process";
 import {createServer as netServer} from "node:net";
 import {request as httpRequest} from "node:http";
-import {routerGuard,routerReserve,routerSettle,listFamrCandidates,type GuardResult} from "./router-guard.mjs";
+import {fileURLToPath} from "node:url";
+import {routerGuard,routerReserve,routerSettle,listFamrCandidates,issueGatewayCredential,revokeGatewayCredential,type GuardResult} from "./router-guard.mjs";
 import {sandboxEnabledFromEnv,activeSandboxGrant,buildSandboxCommand,appendSandboxReceipt,prepareSandboxExecutorRoot,buildSandboxEnv,sandboxServerBlockReason} from "./sandbox.mjs";
 import {runClaudeNative} from "./claude-adapter.mjs";
+import {runClaudeViaAdapter,validateLoopbackGatewayUrl,modelIdentityMatches} from "./claude-subprocess.mjs";
 
 // Fase 9 — flujo especializado de auditoría de seguridad, NATIVO.
 // Reutiliza el orquestador real (security-audit-orchestrator.ts) con su
@@ -277,6 +279,27 @@ async function call(name:unknown,a:unknown){
   const usageLog:{agent:string;model:string;turnTokens:number|null;total:number}[]=[];
   try{
    const runId=(contractBinary?"contract-":"real-")+randomUUID();
+   // Fase B (auditor Claude): la ruta SDK en proceso HEREDABA las credenciales
+   // generales y eludía el gateway — cerrada. Ahora el motor Claude solo
+   // ejecuta (a) con módulo de contrato explícito del operador (en proceso,
+   // etiquetado contrato), o (b) como proceso hijo acotado contra el
+   // gateway FAMR loopback con credencial efímera por invocación vinculada
+   // a una execution_run de identidad para esta auditoría (el gateway exige
+   // run+roster+thread reales). Sin ninguna de las dos: fail-closed
+   // claude_gateway_required, jamás SDK directo. Con bwrap=1 el subproceso
+   // Claude no se envuelve en esta ruta (no hay servidor): fail-closed.
+   const auditGatewayUrl=validateLoopbackGatewayUrl(process.env.FACTORY_NATIVE_CLAUDE_GATEWAY_URL);
+   const auditClaudeQueryModule=process.env.FACTORY_NATIVE_CLAUDE_QUERY_MODULE;
+   const auditGatewayExecId="auditgw-"+runId;
+   let auditGatewayReady=false;
+   if(!contractBinary&&!auditClaudeQueryModule&&auditGatewayUrl&&!sandboxEnabledFromEnv()&&roster.some(r=>r.engine==="claude")){
+    try{
+     createExecutionRecords({id:auditGatewayExecId,threadId:auditGatewayExecId,roundNumber:1,configurationSnapshot:{securityAuditGateway:{auditRunId:runId}} as never,continuityContext:"",projectPath,instructions:"Identidad gateway FAMR para invocaciones Claude de auditoría "+runId,status:"queued",startedAt:new Date().toISOString()},
+      roster.filter(r=>r.engine==="claude").map(r=>({id:auditGatewayExecId+"-"+r.agentId,agentId:r.agentId,engine:r.engine,modelId:r.modelId,permissionProfile:"read-only" as const,status:"queued" as const})));
+     updateExecutionRun(auditGatewayExecId,"running");
+     auditGatewayReady=true;
+    }catch{auditGatewayReady=false;}
+   }
    const invoker:SecurityAuditAgentInvoker={
     async invoke(request){
      // B: resolver política → elegibilidad (núcleo único) → reserva, ANTES de
@@ -287,12 +310,15 @@ async function call(name:unknown,a:unknown){
      // efectivo ejecuta esta invocación; el snapshot histórico no se toca.
      const famrCandidates=listFamrCandidates(famrDbPath,request.agentId,request.engine,request.modelId,"seed-first");
      const reserveAmount=Math.max(1,Math.floor(budgetTokens/Math.max(1,budget.maxInvocations)));
+     // Modo gateway (Fase B): el gateway es la ÚNICA reserva (sin doble reserva
+     // auditor+gateway); la guardia aquí solo valida (record:false).
+     const claudeGatewayMode=request.engine==="claude"&&!contractBinary&&!auditClaudeQueryModule&&auditGatewayUrl!==null&&auditGatewayReady;
      let effectiveModelId=request.modelId;
      let decidedGuard:GuardResult|null=null;
      for(const cand of famrCandidates){
-      const g=routerGuard({dbPath:famrDbPath,threadId:runId,agentId:request.agentId,engine:request.engine,exactModelId:cand,provenance:contractBinary?"audit-contract-test":"audit-runtime"});
+      const g=routerGuard({dbPath:famrDbPath,threadId:runId,agentId:request.agentId,engine:request.engine,exactModelId:cand,provenance:contractBinary?"audit-contract-test":claudeGatewayMode?"audit-claude-gateway":"audit-runtime",record:!claudeGatewayMode});
       if(!g.allowed)continue;
-      if(g.decisionId!=null&&!routerReserve(famrDbPath,g.decisionId,runId,request.agentId,reserveAmount,g.prefMaxTokensPerRun??budgetTokens))continue;
+      if(!claudeGatewayMode&&g.decisionId!=null&&!routerReserve(famrDbPath,g.decisionId,runId,request.agentId,reserveAmount,g.prefMaxTokensPerRun??budgetTokens))continue;
       effectiveModelId=cand;decidedGuard=g;break;
      }
      if(!decidedGuard){
@@ -300,15 +326,36 @@ async function call(name:unknown,a:unknown){
      }
      let famrSettled=false;
      const famrSettle=(u:{inputTokens:number;outputTokens:number}|null)=>{if(decidedGuard.decisionId!=null&&!famrSettled){famrSettled=true;routerSettle(famrDbPath,decidedGuard.decisionId,u);}};
-     if(request.engine==="claude"&&(!CONTRACT_BINARY||process.env.FACTORY_NATIVE_CLAUDE_QUERY_MODULE)){
+     // Con binario de contrato y sin módulo Claude, el motor claude se ejerce
+     // contra el doble de contrato (servidor controlado) más abajo: semántica
+     // contract-test histórica, jamás evidencia productiva.
+     if(request.engine==="claude"&&(!CONTRACT_BINARY||auditClaudeQueryModule)){
       const startedAt=new Date().toISOString();
+      let gatewayCredentialPrefix="";
       try{
-       const queryModule=process.env.FACTORY_NATIVE_CLAUDE_QUERY_MODULE;
-       let queryFn:Parameters<typeof runClaudeNative>[1];
-       if(queryModule){const mod=await import(queryModule) as {queryClaudeNative?:unknown};if(typeof mod.queryClaudeNative==="function")queryFn=mod.queryClaudeNative as typeof queryFn;}
-       const r=await runClaudeNative({prompt:request.prompt+"\n[MODELO EFECTIVO AUTORIZADO FAMR: "+effectiveModelId+(effectiveModelId!==request.modelId?" — contingencia §2; snapshot histórico intacto":"")+"]",modelId:effectiveModelId,cwd:projectPath,permissionProfile:"read-only"},queryFn);
+       let r:Awaited<ReturnType<typeof runClaudeNative>>;
+       if(auditClaudeQueryModule){
+        // Contrato explícito del operador (pruebas): módulo confiado en proceso.
+        const mod=await import(auditClaudeQueryModule) as {queryClaudeNative?:unknown};
+        if(typeof mod.queryClaudeNative!=="function")throw Error("claude_gateway_required: módulo de contrato sin queryClaudeNative.");
+        r=await runClaudeNative({prompt:request.prompt+"\n[MODELO EFECTIVO AUTORIZADO FAMR: "+effectiveModelId+(effectiveModelId!==request.modelId?" — contingencia §2; snapshot histórico intacto":"")+"]",modelId:effectiveModelId,cwd:projectPath,permissionProfile:"read-only"},mod.queryClaudeNative as Parameters<typeof runClaudeNative>[1]);
+       }else if(claudeGatewayMode){
+        // Productiva vía gateway: hijo acotado, credencial efímera por
+        // invocación (agente+run de identidad+thread), revocada al salir.
+        const cred=issueGatewayCredential(famrDbPath,{agentId:request.agentId,runId:auditGatewayExecId,threadId:auditGatewayExecId,ttlMs:invocationTimeoutMs+60000});
+        if(!cred)throw Error("claude_gateway_required: no se pudo emitir la credencial efímera del gateway para la auditoría.");
+        gatewayCredentialPrefix=cred.prefix;
+        const scratch=prepareSandboxExecutorRoot(explicitReal,"audit-claude-gateway");
+        const childEnvGw=buildSandboxEnv({executor:scratch,sourceEnv:{LANG:process.env.LANG},extra:{PATH:process.env.PATH??"/usr/bin:/bin",ANTHROPIC_BASE_URL:auditGatewayUrl!,ANTHROPIC_API_KEY:cred.token,CLAUDE_CONFIG_DIR:join(scratch.home,".claude")}});
+        try{
+         r=await runClaudeViaAdapter({adapterPath:fileURLToPath(new URL("./claude-adapter.mjs",import.meta.url)),env:childEnvGw,request:{prompt:request.prompt+"\n[MODELO EFECTIVO AUTORIZADO FAMR: "+effectiveModelId+(effectiveModelId!==request.modelId?" — contingencia §2; snapshot histórico intacto":"")+"]",modelId:effectiveModelId,cwd:projectPath,permissionProfile:"read-only",timeoutMs:invocationTimeoutMs}});
+        }finally{revokeGatewayCredential(famrDbPath,gatewayCredentialPrefix);gatewayCredentialPrefix="";}
+        if(!Array.isArray(r.toolsUsed)||r.toolsUsed.some(t=>!["Read","Grep","Glob","LS"].includes(String(t))))throw Error("tool_not_authorized: herramienta fuera del contrato read-only de auditoría.");
+       }else{
+        throw Error("claude_gateway_required: sin módulo de contrato ni gateway FAMR loopback con identidad de ejecución para esta auditoría; ruta SDK directa con credenciales generales bloqueada (Fase B).");
+       }
        if(r.observedModelId===null)throw Error("identity_unknown: el adaptador no observó la identidad del modelo; identidad ausente no es verificación");
-       if(r.observedModelId!==effectiveModelId)throw Error("identity_mismatch: observado="+r.observedModelId+" solicitado(efectivo)="+effectiveModelId);
+       if(!modelIdentityMatches(effectiveModelId,r.observedModelId))throw Error("identity_mismatch: observado="+r.observedModelId+" solicitado(efectivo)="+effectiveModelId);
        // C: sin usage conocido NO se contabiliza 0: la reserva se liquida
        // settled_unknown y se conserva su máximo en el acumulado conservador.
        if(r.usageKnown&&r.usage){
@@ -322,8 +369,9 @@ async function call(name:unknown,a:unknown){
        if(tokensUsed+unknownReservedTokens>budgetTokens)throw Error("presupuesto_excedido: uso acumulado conservador "+(tokensUsed+unknownReservedTokens)+" tokens > tope autorizado "+budgetTokens);
        return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:r.sessionId,handoffId:request.handoffId,status:"succeeded",output:r.text,startedAt,finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:null};
       }catch(e){
+       if(gatewayCredentialPrefix)revokeGatewayCredential(famrDbPath,gatewayCredentialPrefix);
        famrSettle(null);
-       const kind=e instanceof Error&&e.message==="cancelled"?"cancelled":(e instanceof Error&&e.message.startsWith("identity_mismatch")?"claude_identity_mismatch":e instanceof Error&&e.message.startsWith("identity_unknown")?"claude_identity_unknown":e instanceof Error&&e.message.startsWith("presupuesto_excedido")?"budget_exceeded":"claude_engine_not_implemented_productively");
+       const kind=e instanceof Error&&e.message==="cancelled"?"cancelled":(e instanceof Error&&e.message.startsWith("identity_mismatch")?"claude_identity_mismatch":e instanceof Error&&e.message.startsWith("identity_unknown")?"claude_identity_unknown":e instanceof Error&&e.message.startsWith("presupuesto_excedido")?"budget_exceeded":e instanceof Error&&e.message.startsWith("claude_gateway_required")?"claude_gateway_required":e instanceof Error&&e.message.startsWith("tool_not_authorized")?"claude_tool_not_authorized":"claude_gateway_required");
        return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:null,handoffId:request.handoffId,status:"failed",output:"",startedAt,finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:{kind,status:null}};
       }
      }

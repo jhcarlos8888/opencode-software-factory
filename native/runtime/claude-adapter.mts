@@ -1,4 +1,21 @@
-import {statSync} from "node:fs";
+import {accessSync,constants,statSync} from "node:fs";
+import {homedir} from "node:os";
+import {join,isAbsolute} from "node:path";
+/** Ejecutable Claude Code para el SDK: el binario nativo empaquetado viaja
+ * en el paquete opcional del SDK y NO en el bundle de esbuild (buscarlo
+ * relativo al bundle falla fuera del checkout). Se resuelve, en orden:
+ * FACTORY_CLAUDE_CODE_EXECUTABLE (absoluto, ejecutable, fijado por el
+ * operador del proceso padre), `claude` en PATH, ~/.local/bin/claude.
+ * Sin resolución se deja el defecto del SDK (fallará cerrado si no hay
+ * binario nativo junto al bundle). Jamás se descarga nada. */
+export function resolveClaudeExecutable():string|undefined{
+ const isExec=(p:string):boolean=>{try{accessSync(p,constants.X_OK);return statSync(p).isFile();}catch{return false;}};
+ const override=process.env.FACTORY_CLAUDE_CODE_EXECUTABLE;
+ if(override&&isAbsolute(override)&&isExec(override))return override;
+ for(const dir of (process.env.PATH??"").split(":").filter(Boolean)){const c=join(dir,"claude");if(isExec(c))return c;}
+ const homeBin=join(homedir(),".local","bin","claude");
+ return isExec(homeBin)?homeBin:undefined;
+}
 import {pathToFileURL} from "node:url";
 import {resolve} from "node:path";
 // FAMR fase 3 A4/B: el SDK real se importa estáticamente y build.py lo
@@ -15,8 +32,10 @@ export class ClaudeAdapterNotImplemented extends Error{
 export interface ClaudeNativeRequest{
  prompt:string; modelId:string; cwd:string;
  permissionProfile?:string; handoffs?:string[];
- signal?:AbortSignal;
+ signal?:AbortSignal; timeoutMs?:number;
 }
+import {modelIdentityMatches,gatewayEnvPresent,sdkChildEnv} from "./claude-subprocess.mjs";
+export {modelIdentityMatches,gatewayEnvPresent,sdkChildEnv} from "./claude-subprocess.mjs";
 export interface ClaudeNativeResult{
  text:string;
  requestedModelId:string;
@@ -42,22 +61,44 @@ export async function runClaudeNative(req:ClaudeNativeRequest,queryFn?:ClaudeQue
  const readOnly=(req.permissionProfile??"read-only")==="read-only";
  const tools=readOnly?[...READONLY_TOOLS]:[...READONLY_TOOLS,...WRITE_TOOLS];
  const disallowedTools=readOnly?[...WRITE_TOOLS]:[];
- // B: AbortController interno conectado a la señal del llamador Y al SDK.
+ // B: AbortController interno conectado a la señal del llamador Y al SDK,
+ // con timeout propio (el padre también mata el proceso; doble barrera).
  const ac=new AbortController();
  const onAbort=()=>ac.abort();
  if(req.signal)req.signal.addEventListener("abort",onAbort,{once:true});
+ let timedOut=false;let timer:ReturnType<typeof setTimeout>|undefined;
+ if(typeof req.timeoutMs==="number"&&Number.isSafeInteger(req.timeoutMs)&&req.timeoutMs>0){
+  timer=setTimeout(()=>{timedOut=true;ac.abort();},req.timeoutMs);
+ }
  let fn=queryFn;
  if(!fn){
   fn=async (r)=>{
+   // Ruta productiva SOLO vía gateway loopback con credencial efímera del
+   // proceso (lo fija el padre). Sin gateway: fail-closed — jamás SDK directo
+   // con las credenciales generales del entorno (Fase B).
+   if(!gatewayEnvPresent())throw Error("claude_gateway_required: la ruta SDK productiva exige ANTHROPIC_BASE_URL loopback del gateway FAMR y credencial efímera de ejecución; ruta directa bloqueada.");
    const prompt=(r.handoffs?.length?("HANDOFFS:\n"+r.handoffs.join("\n---\n")+"\n\n"):"")+r.prompt;
    let text="",sessionId:string|null=null,observedModelId:string|null=null;
-   let usage:{inputTokens:number|null;outputTokens:number|null}|null=null;
    const events:string[]=[];const toolsUsed:string[]=[];
-   const stream=sdkQuery({prompt,options:{model:r.modelId,cwd:r.cwd,tools:r.tools,disallowedTools:r.disallowedTools,permissionMode:readOnly?"plan":"default",abortController:ac}});
+   // Uso agregado: el resultado final del SDK (type=result) manda si trae
+   // usage total; en su defecto se SUMAN los mensajes (input de cada
+   // message_start + output final de cada message_delta). Sobrescribir por
+   // mensaje (comportamiento anterior) subcontaba sesiones multiturno.
+   let resultUsage:{inputTokens:number|null;outputTokens:number|null}|null=null;
+   let sumIn=0,sumOut=0,curIn:number|null=null,curOut=0,sawUsage=false;
+   const num=(v:unknown):number|null=>typeof v==="number"&&Number.isSafeInteger(v)&&v>=0?v:null;
+   const claudeExe=resolveClaudeExecutable();
+   const stream=sdkQuery({prompt,options:{
+    model:r.modelId,cwd:r.cwd,tools:r.tools,disallowedTools:r.disallowedTools,
+    allowedTools:r.tools,permissionMode:readOnly?"plan":"dontAsk",abortController:ac,
+    env:sdkChildEnv(),settingSources:[],skills:[],maxTurns:25,
+    ...(claudeExe?{pathToClaudeCodeExecutable:claudeExe}:{}),
+   }});
    for await(const msg of stream as AsyncIterable<Record<string,unknown>>){
     if(ac.signal.aborted)throw cancelledError();
     events.push(String(msg.type??"message"));
     if(typeof msg.session_id==="string")sessionId=msg.session_id;
+    if(typeof msg.sessionId==="string")sessionId=msg.sessionId;
     const inner=(msg.message&&typeof msg.message==="object"?msg.message:{} ) as {model?:unknown;content?:unknown;usage?:{input_tokens?:unknown;output_tokens?:unknown}};
     if(typeof inner.model==="string")observedModelId=inner.model;
     if(Array.isArray(inner.content))for(const b of inner.content){
@@ -67,18 +108,30 @@ export async function runClaudeNative(req:ClaudeNativeRequest,queryFn?:ClaudeQue
       if(bb.type==="tool_use"&&typeof bb.name==="string"&&!toolsUsed.includes(bb.name))toolsUsed.push(bb.name);
      }
     }
-    if(inner.usage)usage={inputTokens:typeof inner.usage.input_tokens==="number"?inner.usage.input_tokens:null,outputTokens:typeof inner.usage.output_tokens==="number"?inner.usage.output_tokens:null};
+    if(msg.type==="message_start"&&inner.usage){curIn=num(inner.usage.input_tokens);curOut=num(inner.usage.output_tokens)??0;}
+    if(msg.type==="message_delta"){const d=(msg as {usage?:{output_tokens?:unknown}}).usage;const o=d?num(d.output_tokens):null;if(o!==null)curOut=o;}
+    if(msg.type==="message_stop"){if(curIn!==null||curOut>0){sumIn+=curIn??0;sumOut+=curOut;sawUsage=true;}curIn=null;curOut=0;}
     const topUsage=(msg as {usage?:{input_tokens?:unknown;output_tokens?:unknown}}).usage;
-    if(topUsage)usage={inputTokens:typeof topUsage.input_tokens==="number"?topUsage.input_tokens:null,outputTokens:typeof topUsage.output_tokens==="number"?topUsage.output_tokens:null};
+    if(msg.type==="result"&&topUsage){resultUsage={inputTokens:num(topUsage.input_tokens),outputTokens:num(topUsage.output_tokens)};}
+    else if(msg.type==="result"&&sawUsage){resultUsage={inputTokens:sumIn,outputTokens:sumOut};}
+    if(typeof (msg as {model?:unknown}).model==="string"&&(msg as {model?:unknown}).model)observedModelId=String((msg as {model?:unknown}).model);
    }
    if(ac.signal.aborted)throw cancelledError();
+   const usage=resultUsage??(sawUsage?{inputTokens:sumIn,outputTokens:sumOut}:null);
    return {text,usage,sessionId,events,observedModelId,toolsUsed};
   };
  }
  try{
   const out=await fn({...req,tools,disallowedTools,abortSignal:ac.signal});
+  if(timedOut)throw Error("timeout");
   if(ac.signal.aborted)throw cancelledError();
   if(!out||typeof out.text!=="string")throw Error("Invalid adapter result: text required");
+  // Herramientas observadas fuera del conjunto autorizado: rechazo
+  // (fail-closed) — un resultado con herramientas no permitidas jamás se
+  // entrega como éxito, aunque el texto parezca válido.
+  const usedNow=Array.isArray(out.toolsUsed)?out.toolsUsed.map(String):[];
+  const rogue=usedNow.filter(t=>!tools.includes(t));
+  if(rogue.length)throw Error("tool_not_authorized: "+rogue.join(","));
   const usageRaw=out.usage??null;
   const usage=usageRaw?{inputTokens:typeof usageRaw.inputTokens==="number"?usageRaw.inputTokens:null,outputTokens:typeof usageRaw.outputTokens==="number"?usageRaw.outputTokens:null}:null;
   const usageKnown=usage!==null&&usage.inputTokens!==null&&usage.outputTokens!==null;
@@ -92,7 +145,11 @@ export async function runClaudeNative(req:ClaudeNativeRequest,queryFn?:ClaudeQue
    authorizedTools:tools,
    toolsUsed:Array.isArray(out.toolsUsed)?out.toolsUsed.map(String):[],
   };
+ }catch(e){
+  if(timedOut&&!(e instanceof Error&&e.message==="cancelled"))throw Error("timeout");
+  throw e;
  }finally{
+  if(timer)clearTimeout(timer);
   if(req.signal)req.signal.removeEventListener("abort",onAbort);
  }
 }
