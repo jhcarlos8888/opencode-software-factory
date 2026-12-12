@@ -17,7 +17,7 @@
     "typecheck": "tsc -p tsconfig.api.json --noEmit && tsc -p tsconfig.web.json --noEmit",
     "test:orchestration": "tsx --test src/api/*.test.ts && node --test ../scripts/factory-filesystem.test.mjs ../scripts/build-info.test.mjs scripts/security-audit.test.mjs",
     "deploy": "bash scripts/deploy.sh",
-    "verify": "npm run test:orchestration && npm run typecheck && npm run security:audit && python3 -m py_compile ../scripts/factory.py ../scripts/verify-opencode-agents.py ../scripts/verify-opencode-agents.test.py && bash ../scripts/verify-factory.sh && git -C .. diff --check",
+    "verify": "npm run test:orchestration && npm run typecheck && npm run security:audit && python3 -m py_compile ../scripts/factory.py ../scripts/verify-opencode-agents.py ../scripts/verify-opencode-agents.test.py ../scripts/provision-provider-secrets.py ../scripts/provision-provider-secrets.test.py && python3 ../scripts/provision-provider-secrets.test.py && bash ../scripts/verify-factory.sh && git -C .. diff --check",
     "security:audit": "node scripts/security-audit.mjs"
   },
   "dependencies": {
