@@ -155,6 +155,7 @@ function structuredUpstreamError(txt:string,key:string,status:number):Record<str
   out=out.replace(/sk-[A-Za-z0-9_-]{8,}/g,"sk-[redacted]");
   out=out.replace(/(api[_-]?key|token|secret|password)\s*[:=]\s*[^\s,"}]+/gi,"$1=[redacted]");
   out=out.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,"[redacted-email]");
+  out=out.replace(/\borg_[A-Za-z0-9]{6,}\b/g,"[redacted-org]");
   return out.slice(0,160);
  };
  try{
