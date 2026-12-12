@@ -1,4 +1,4 @@
-import hashlib,json,os,pathlib,sqlite3,subprocess,tempfile,time,unittest
+import hashlib,json,os,pathlib,sqlite3,subprocess,sys,tempfile,time,unittest
 ROOT=pathlib.Path(__file__).resolve().parent
 PLUGIN=ROOT/"dist/factory"
 def rpc(script,requests,cwd,env=None):
@@ -21,7 +21,7 @@ class Pilot(unittest.TestCase):
         self.assertEqual(len(inv["skills"]),13)
         for k,v in inv["sha256"].items(): self.assertEqual(hashlib.sha256((PLUGIN/k).read_bytes()).hexdigest(),v)
         self.assertEqual(len(list((PLUGIN/"agents").glob("*.md"))),7)
-        self.assertEqual(sorted(p.name for p in (PLUGIN/"commands").glob("*.md")),["build.md","certify.md","config.md","doctor.md","resume.md","reverse.md","review.md","security.md","test.md","usage.md"])
+        self.assertEqual(sorted(p.name for p in (PLUGIN/"commands").glob("*.md")),["assign.md","build.md","certify.md","config.md","doctor.md","favorites.md","models.md","profile.md","resume.md","reverse.md","review.md","security.md","test.md","usage.md"])
         for skill in ("plan","status","workflow"): self.assertTrue((PLUGIN/"skills"/skill/"SKILL.md").is_file())
         hooks=json.loads((PLUGIN/"hooks"/"hooks.json").read_text())
         pre=hooks["hooks"]["PreToolUse"][0]
@@ -69,7 +69,7 @@ class Pilot(unittest.TestCase):
                 tool(4,"create_task",{"objective":"Objetivo de prueba con password=hunter2secretvalue dentro"}),
                 tool(5,"create_task",{"objective":"x","projectPath":"no/existe/dir"}),
                 tool(6,"execute",{})],ROOT,env)
-            self.assertEqual({t["name"] for t in first[1]["result"]["tools"]},{"ledger_status","create_task","get_task","list_threads","record_specialist_report","record_evidence","start_run","get_run","record_run_evidence","cancel_run","finish_run","recover_state","record_handoff","verify_integrity","get_usage","list_grants"})
+            self.assertEqual({t["name"] for t in first[1]["result"]["tools"]},{"ledger_status","create_task","get_task","list_threads","record_specialist_report","record_evidence","start_run","get_run","record_run_evidence","cancel_run","finish_run","recover_state","record_handoff","verify_integrity","get_usage","list_grants","get_model_config"})
             self.assertFalse(body(first[2])["authorizesExecution"])
             thread=body(first[3])
             self.assertIn("[REDACTED]",thread["thread"]["objective"])
@@ -484,6 +484,97 @@ class Pilot(unittest.TestCase):
             self.assertEqual(row[0],"verified_fixed")
             evidence=json.loads(row[1])
             self.assertGreaterEqual(len(evidence),2)
+
+    def test_model_config_management(self):
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_OPENCODE_ENABLED="1",FACTORY_NATIVE_OPENCODE_MOCK=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="30000")
+            # B1: configuración VACÍA reportada como vacía (no inventada)
+            empty=rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Gestión de modelos"})],ROOT,env)
+            tid=body(empty[0])["threadId"]
+            cfg=rpc("ledger.mjs",[tool(1,"get_model_config",{})],ROOT,env)
+            cfgBody=body(cfg[0])
+            self.assertEqual(cfgBody["favorites"],[]); self.assertEqual(cfgBody["assignments"],[])
+            self.assertIn("models.py",cfgBody["administrationChannel"])  # canal humano explícito
+            # Cambios NO autorizados por modelo: el ledger no expone herramienta de escritura de configuración
+            tools={t["name"] for t in rpc("ledger.mjs",[msg(1,"tools/list")],ROOT,env)[0]["result"]["tools"]}
+            self.assertNotIn("save_assignments",tools); self.assertNotIn("set_model",tools)
+            # B4/B10: importación transaccional por CLI HUMANA con diff, respaldo y reversión;
+            # la ronda creada antes del cambio conserva su snapshot (identidad histórica inmutable)
+            seed_assignments(d,agents=("architect",))
+            runs=rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect"]})],ROOT,env)
+            rid=body(runs[0])["runId"]
+            snapshot_model=body(runs[0])["configurationSnapshot"]["assignments"][0]["modelId"]
+            self.assertEqual(snapshot_model,"opencode-go/deepseek-v4.1-flash")
+            changed={"version":1,"favorites":[{"engine":"opencode","provider":"opencode-go","modelId":"glm-5.3-flash","tier":"balanced"}],
+              "assignments":[{"agentId":"architect","engine":"opencode","modelId":"opencode-go/mimo-v2.6-flash","permissionMode":"manual","permissionProfile":"read-only","enabled":True}]}
+            cfg_file=os.path.join(d,"nueva-config.json")
+            pathlib.Path(cfg_file).write_text(json.dumps(changed))
+            preview=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",cfg_file],capture_output=True,text=True,timeout=30)
+            self.assertIn("PREVIEW sin --apply",preview.stdout)  # sin --apply no escribe
+            self.assertIn("PREPARADA (no aplicada)",preview.stdout)
+            import re as _re
+            mhash=_re.search(r"configHash=([0-9a-f]{64})",preview.stdout); self.assertIsNotNone(mhash)
+            # --apply SIN hash del preview: rechazado (--apply solo no es autorización)
+            nohash=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",cfg_file,"--apply"],capture_output=True,text=True,timeout=30)
+            self.assertNotEqual(nohash.returncode,0); self.assertIn("--expect-hash",nohash.stderr+nohash.stdout)
+            wrong=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",cfg_file,"--apply","--expect-hash","0"*64],capture_output=True,text=True,timeout=30)
+            self.assertNotEqual(wrong.returncode,0); self.assertIn("concurrencia",wrong.stderr+wrong.stdout)
+            apply=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",cfg_file,"--apply","--expect-hash",mhash.group(1)],capture_output=True,text=True,timeout=30)
+            self.assertIn("importación transaccional aplicada",apply.stdout); self.assertIn("APLICADA",apply.stdout)
+            backup=[f for f in os.listdir(d) if f.startswith("model-config-backup-")]
+            self.assertEqual(len(backup),1)
+            self.assertEqual(oct(pathlib.Path(d,backup[0]).stat().st_mode & 0o777),"0o600")  # respaldo protegido
+            # updated_at obligatorio cumplido: favoritos legibles vía ledger (sin NOT NULL violation)
+            _db=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite")); _rows=_db.execute("SELECT updated_at FROM favorite_models").fetchall(); _db.close()
+            self.assertTrue(_rows and all(r[0] for r in _rows))
+            after=rpc("ledger.mjs",[tool(1,"get_model_config",{})],ROOT,env)
+            afterBody=body(after[0])
+            self.assertEqual(afterBody["assignments"][0]["modelId"],"opencode-go/mimo-v2.6-flash")  # importación visible
+            self.assertEqual(afterBody["favorites"][0]["modelId"],"glm-5.3-flash")
+            # La ronda PREVIA conserva su asignación histórica (snapshot inmutable)
+            run_after=rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,env)
+            arch=[a for a in body(run_after[0])["agents"] if a["agentId"]=="architect"][0]
+            self.assertEqual(arch["modelId"],snapshot_model)
+            # JSON inválido rechazado por la CLI
+            bad=os.path.join(d,"bad.json"); pathlib.Path(bad).write_text(json.dumps({"version":1,"assignments":[{"agentId":"inexistente","engine":"opencode","modelId":"x","permissionProfile":"read-only"}]}))
+            invalid=subprocess.run([sys.executable,str(ROOT/"models.py"),"validate","--file",bad],capture_output=True,text=True,timeout=30)
+            self.assertNotEqual(invalid.returncode,0); self.assertIn("asignación[0] inválida",invalid.stderr+invalid.stdout)
+            # Negativas A2: marcador, duplicados, opencode sin proveedor, enabled no-bool, clave secreta, state-dir activo/symlink
+            neg_cases=[
+              {"version":1,"assignments":[{"agentId":"architect","engine":"opencode","modelId":"CAMBIAR_MODELO_PREMIUM","permissionProfile":"read-only"}]},
+              {"version":1,"favorites":[{"engine":"opencode","provider":"opencode-go","modelId":"x","tier":"balanced"},{"engine":"opencode","provider":"opencode-go","modelId":"x","tier":"balanced"}]},
+              {"version":1,"assignments":[{"agentId":"architect","engine":"opencode","modelId":"sin-proveedor","permissionProfile":"read-only"}]},
+              {"version":1,"assignments":[{"agentId":"architect","engine":"opencode","modelId":"opencode-go/x","permissionProfile":"read-only","enabled":"si"}]},
+              {"version":1,"apiKey":"sk-xxx","assignments":[]},
+              {"version":1,"profiles":{"premium":{"assignments":{"architect":"CAMBIAR_MODELO_PREMIUM"}}}}]
+            for idx,case in enumerate(neg_cases):
+                nf=os.path.join(d,f"neg{idx}.json"); pathlib.Path(nf).write_text(json.dumps(case))
+                nv=subprocess.run([sys.executable,str(ROOT/"models.py"),"validate","--file",nf],capture_output=True,text=True,timeout=30)
+                self.assertNotEqual(nv.returncode,0,f"negativa {idx} aceptada")
+            active=os.path.expanduser("~/.local/state/opencode-software-factory")
+            act=subprocess.run([sys.executable,str(ROOT/"models.py"),"export","--state-dir",active],capture_output=True,text=True,timeout=30)
+            self.assertNotEqual(act.returncode,0); self.assertIn("solapa",act.stderr+act.stdout)
+            link=os.path.join(tempfile.mkdtemp(),"state-link"); os.symlink(d,link)
+            lnk=subprocess.run([sys.executable,str(ROOT/"models.py"),"export","--state-dir",link],capture_output=True,text=True,timeout=30)
+            self.assertNotEqual(lnk.returncode,0); self.assertIn("enlaces simbólicos",lnk.stderr+lnk.stdout); os.unlink(link)
+            # Borrado REAL de favoritos ausentes en el JSON (anunciado = ejecutado) y backups sin sobrescritura
+            pre2=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",cfg_file],capture_output=True,text=True,timeout=30)
+            h2=_re.search(r"configHash=([0-9a-f]{64})",pre2.stdout).group(1)
+            empty_fav=os.path.join(d,"sin-favs.json"); pathlib.Path(empty_fav).write_text(json.dumps({"version":1,"favorites":[],"assignments":changed["assignments"]}))
+            pre3=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",empty_fav],capture_output=True,text=True,timeout=30)
+            h3=_re.search(r"configHash=([0-9a-f]{64})",pre3.stdout).group(1)
+            app2=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",empty_fav,"--apply","--expect-hash",h3],capture_output=True,text=True,timeout=30)
+            self.assertEqual(app2.returncode,0,app2.stderr)
+            after_del=rpc("ledger.mjs",[tool(1,"get_model_config",{})],ROOT,env)
+            self.assertEqual(body(after_del[0])["favorites"],[])  # favorito ausente eliminado en la misma transacción
+            backups2=[f for f in os.listdir(d) if f.startswith("model-config-backup-")]
+            self.assertEqual(len(backups2),2)  # segundo respaldo no sobrescribió el primero
+            # Reversión restaura el estado previo
+            revert=subprocess.run([sys.executable,str(ROOT/"models.py"),"revert","--state-dir",d,"--backup",os.path.join(d,backup[0])],capture_output=True,text=True,timeout=30)
+            self.assertIn("reversión aplicada",revert.stdout)
+            restored=rpc("ledger.mjs",[tool(1,"get_model_config",{})],ROOT,env)
+            self.assertEqual(body(restored[0])["assignments"][0]["modelId"],snapshot_model)
     def test_audit_simulation(self):
         with tempfile.TemporaryDirectory() as d:
             env=dict(os.environ,FACTORY_STATE_DIR=d)

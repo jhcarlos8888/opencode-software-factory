@@ -25,7 +25,7 @@ if(explicitReal!==explicitStateDir)throw Error("FACTORY_STATE_DIR contiene enlac
 const activeReal=(()=>{try{return realpathSync(ACTIVE_STATE_ROOT);}catch{return ACTIVE_STATE_ROOT;}})();
 const SEP=resolve("/");
 if(explicitReal===activeReal||explicitReal.startsWith(activeReal+SEP)||activeReal.startsWith(explicitReal+SEP))throw Error("FACTORY_STATE_DIR se solapa con el estado activo de la fábrica; el ledger nativo se niega (fail-closed).");
-const {createWorkThread,getWorkThreadSnapshot,listWorkThreadHistory,addWorkMessage,createExecutionRecords,getExecutionSnapshot,getFactoryDatabase,updateExecutionRun,updateExecutionAgent,addExecutionEvent,markUnfinishedExecutionsInterrupted,recoverMetricsOnlySummaries,listAssignments}=await import("../../control-center/src/api/database.js");
+const {createWorkThread,getWorkThreadSnapshot,listWorkThreadHistory,addWorkMessage,createExecutionRecords,getExecutionSnapshot,getFactoryDatabase,updateExecutionRun,updateExecutionAgent,addExecutionEvent,markUnfinishedExecutionsInterrupted,recoverMetricsOnlySummaries,listAssignments,listFavoriteModels}=await import("../../control-center/src/api/database.js");
 const {redactSecrets}=await import("../../control-center/src/api/redaction.js");
 const {createHandoffId,prepareHandoffOutput,createHandoffDescriptor}=await import("../../control-center/src/api/orchestration.js");
 const {historicalPermissionInventory}=await import("../../control-center/src/api/auditor-registry.js");
@@ -51,7 +51,8 @@ const defs=[
  {name:"record_handoff",description:"Registra un handoff con descriptor original e integridad SHA-256 (contenido declarado por el modelo, integridad verificada por el runtime).",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},agentId:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},toAgent:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},content:{type:"string",minLength:1,maxLength:30000}},required:["runId","agentId","toAgent","content"],additionalProperties:false}},
  {name:"verify_integrity",description:"Integridad de la BD aislada: PRAGMA quick_check y foreign_key_check (procedencia runtime).",inputSchema:{type:"object",properties:{},additionalProperties:false}},
  {name:"get_usage",description:"Uso observado de una tarea: rondas, delegaciones ejecutadas y uso agregado de procesos controlados (procedencia runtime).",inputSchema:{type:"object",properties:{threadId:{type:"string",minLength:1,maxLength:64}},required:["threadId"],additionalProperties:false}},
- {name:"list_grants",description:"Inventario histórico de decisiones de permiso del registro del Auditor (solo lectura; los cambios de grants son humanos).",inputSchema:{type:"object",properties:{},additionalProperties:false}}
+ {name:"list_grants",description:"Inventario histórico de decisiones de permiso del registro del Auditor (solo lectura; los cambios de grants son humanos).",inputSchema:{type:"object",properties:{},additionalProperties:false}},
+ {name:"get_model_config",description:"Configuración de modelos de solo lectura: favoritos, asignaciones y modelo efectivo por especialista. Los cambios SOLO por CLI humana (native/models.py).",inputSchema:{type:"object",properties:{},additionalProperties:false}}
 ];
 
 function text(v:unknown,max:number):string{
@@ -266,6 +267,15 @@ async function call(name:unknown,a:unknown){
    }
   }
   return {threadId,rounds:snapshot.rounds.length,delegationsExecuted:delegations,structuredUsageEvents:usageEvents,observedUsage:{input:inputTotal,output:outputTotal},modes:{observed:"procesos controlados (JSON estructurado)",real:"bloqueado — requiere autorización de presupuesto",simulated:"sin consumo: el invoker determinista de la auditoría no gasta tokens",unknown:"no reportado"},provenance:"runtime",note:"Uso observado de procesos controlados vía eventos usage-tokens (JSON puro). Presupuestos de proveedor y de auditoría: Fase 9; nada se simula aquí."};
+ }
+ if(name==="get_model_config"){
+  if(Object.keys(args).length)throw Error("Unexpected arguments");
+  const favorites=listFavoriteModels();
+  const assignments=listAssignments();
+  return {favorites,assignments:assignments.map(a=>({agentId:a.agentId,engine:a.engine,modelId:a.modelId,permissionMode:a.permissionMode,permissionProfile:a.permissionProfile,enabled:a.enabled})),
+   effectiveModels:assignments.map(a=>({agentId:a.agentId,engine:a.engine,modelId:a.modelId,effective:a.engine==="opencode"?"delegación OpenCode ejecutará este modelo":a.engine==="claude"?"adaptador productivo claude pendiente; los subagentes nativos heredan el modelo de la sesión":"desconocido"})),
+   administrationChannel:"Cambios de modelos/favoritos SOLO mediante la CLI humana: python3 native/models.py (export | import --apply | revert | migrate-from-original | catalog). Ninguna herramienta MCP modifica esta configuración.",
+   provenance:"runtime"};
  }
  if(name==="list_grants"){
   if(Object.keys(args).length)throw Error("Unexpected arguments");
