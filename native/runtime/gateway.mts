@@ -5,6 +5,7 @@ import {existsSync,lstatSync,realpathSync} from "node:fs";
 import {join,resolve} from "node:path";
 import {evaluateEligibility,mergeCaps,parseJsonObj,type ModelRow,type ProviderRow} from "./router-select.mjs";
 import {routerReserve,routerSettle} from "./router-guard.mjs";
+import {createHash} from "node:crypto";
 
 // C/D fase 3 — Gateway Anthropic Messages multiproveedor AISLADO.
 // Endpoint local estable (loopback) para Claude Code; proveedores
@@ -61,7 +62,8 @@ if(STATE_DIR){
   db.exec(`CREATE TABLE IF NOT EXISTS router_decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, harness TEXT NOT NULL, policy TEXT NOT NULL, selected_provider TEXT, selected_model TEXT, engine_fallback INTEGER NOT NULL DEFAULT 0, snapshot_json TEXT NOT NULL, created_at TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS router_attempts (id INTEGER PRIMARY KEY AUTOINCREMENT, decision_id INTEGER, provider_id TEXT NOT NULL, model_id TEXT NOT NULL, error_kind TEXT NOT NULL, http_status INTEGER, retry_after_seconds INTEGER, side_effects INTEGER NOT NULL DEFAULT 0, consumption_json TEXT, created_at TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS router_provider_cooldowns (provider_id TEXT NOT NULL, scope_key TEXT NOT NULL, cooldown_until TEXT NOT NULL, reason TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (provider_id, scope_key));
-  CREATE TABLE IF NOT EXISTS router_budget_reservations (decision_id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, max_tokens INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'reserved' CHECK (state IN ('reserved','settled','settled_unknown','released')), consumption_json TEXT, created_at TEXT NOT NULL, settled_at TEXT);`);
+  CREATE TABLE IF NOT EXISTS router_budget_reservations (decision_id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, max_tokens INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'reserved' CHECK (state IN ('reserved','settled','settled_unknown','released')), consumption_json TEXT, created_at TEXT NOT NULL, settled_at TEXT);
+  CREATE TABLE IF NOT EXISTS gateway_credentials (token_hash TEXT PRIMARY KEY, token_prefix TEXT NOT NULL, agent_id TEXT NOT NULL, run_id TEXT NOT NULL, thread_id TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);`);
  }catch(e){
   if(REQUIRE_REGISTRY)throw Error(`Registro FAMR ilegible y REQUIRE_REGISTRY=1: ${String(e).slice(0,120)}`);
   db=null;
@@ -88,6 +90,16 @@ function loadGatewayPref(agent:string):GatewayPref|null{
    minCapabilities:(pref.minCapabilities&&typeof pref.minCapabilities==="object"?pref.minCapabilities:{}) as Record<string,unknown>,
    budgetMax:typeof budget.maxTokensPerRun==="number"?budget.maxTokensPerRun:null,
   };
+ }catch{return null;}
+}
+interface GatewayCredential{token_hash:string;token_prefix:string;agent_id:string;run_id:string;thread_id:string;created_at:string;expires_at:string;revoked:number}
+/** §2: credencial de ejecución (solo hash en BD). Devuelve la fila o null. */
+function lookupGatewayCredential(token:string):GatewayCredential|null{
+ if(!db||!token)return null;
+ try{
+  const hash=createHash("sha256").update(token).digest("hex");
+  const row=db.prepare("SELECT token_hash,token_prefix,agent_id,run_id,thread_id,created_at,expires_at,revoked FROM gateway_credentials WHERE token_hash=?").get(hash) as GatewayCredential|undefined;
+  return row??null;
  }catch{return null;}
 }
 function registryEligibility(exactId:string,pref:GatewayPref|null,privacyEff:"local"|"cloud",cls:"public"|"internal"|"confidential",hasTools:boolean):{ok:boolean;reason:string}{
@@ -184,7 +196,19 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
  const url=new URL(req.url??"/","http://127.0.0.1");
  if(req.method==="GET"&&url.pathname==="/healthz"){res.writeHead(200,{"content-type":"application/json"});res.end(JSON.stringify({ok:true,loopbackOnly:true,providers:[...UPSTREAMS.keys()],registry:db?"sqlite":"env-only"}));return;}
  if(url.pathname!=="/v1/messages"||req.method!=="POST"){anthropicError(res,404,"not_found_error","Gateway expone solo POST /v1/messages y GET /healthz.");return;}
- if((req.headers.authorization??"")!==`Bearer ${TOKEN}`){anthropicError(res,401,"authentication_error","Token de gateway ausente o inválido.",{"www-authenticate":"Bearer"});return;}
+ // §2 AUTENTICACIÓN POR CREDENCIAL DE EJECUCIÓN: el token global ya no es
+ // suficiente cuando hay registro. Claude Code presenta UN secreto en
+ // Authorization Bearer (o x-api-key): debe ser una credencial emitida por
+ // el operador (models.py gateway-issue-token) vinculada a agente+run+thread
+ // (solo su SHA-256 vive en BD). El token global solo vale en modo env-only
+ // sin BD (desarrollo aislado), jamás como identidad con registro.
+ const authHeader=String(req.headers.authorization??"");
+ const presentedToken=(authHeader.startsWith("Bearer ")?authHeader.slice(7).trim():"")||String(req.headers["x-api-key"]??"");
+ let credential:GatewayCredential|null=null;
+ if(db){
+  credential=lookupGatewayCredential(presentedToken);
+  if(!credential||credential.revoked===1||!(Date.parse(credential.expires_at)>Date.now())){anthropicError(res,401,"authentication_error","Credencial de ejecución ausente, revocada o caducada: el token global no acredita identidad con registro presente.",{"www-authenticate":"Bearer"});return;}
+ }else if(presentedToken!==TOKEN){anthropicError(res,401,"authentication_error","Token de gateway ausente o inválido.",{"www-authenticate":"Bearer"});return;}
  if(inFlight>=MAX_CONCURRENT){anthropicError(res,429,"rate_limit_error","Concurrencia máxima del gateway alcanzada.",{"retry-after":"1"});return;}
  let body:Record<string,unknown>;
  try{body=JSON.parse(await readBody(req)) as Record<string,unknown>;}catch(e){anthropicError(res,e instanceof Error&&e.message==="body-too-large"?413:400,"invalid_request_error","Cuerpo inválido o demasiado grande.");return;}
@@ -194,23 +218,31 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
  if(body.max_tokens!==undefined&&(typeof body.max_tokens!=="number"||!Number.isFinite(body.max_tokens)||!Number.isInteger(body.max_tokens)||body.max_tokens<=0)){anthropicError(res,400,"invalid_request_error","max_tokens inválido: debe ser un entero positivo finito.");return;}
  const maxTokens=typeof body.max_tokens==="number"?body.max_tokens:1024;
  if(maxTokens>MAX_TOKENS_REQ){anthropicError(res,400,"invalid_request_error",`max_tokens excede el tope por petición (${MAX_TOKENS_REQ}).`);return;}
- const runId=String(req.headers["x-factory-run-id"]??"gateway");
- const agent=String(req.headers["x-factory-agent"]??"gateway");
- // D: la identidad/política salen de la BD (pref persistida del especialista
- // nombrado por el token del operador); las cabeceras solo pueden ENDURECER
- // privacidad/clasificación, jamás relajarlas.
+ // §2: la credencial de ejecución FIJA agente/run/thread. Las cabeceras
+ // x-factory-agent/run solo pueden COINCIDIR (un especialista jamás puede
+ // seleccionar a otro con su credencial); ausentes, manda la credencial.
+ let agent=String(req.headers["x-factory-agent"]??"");
+ let runId=String(req.headers["x-factory-run-id"]??"");
+ if(credential){
+  if(agent&&agent!==credential.agent_id){anthropicError(res,403,"permission_error","La credencial está vinculada a "+credential.agent_id+"; no puede seleccionar a "+agent+".");return;}
+  if(runId&&runId!==credential.run_id){anthropicError(res,403,"permission_error","La credencial está vinculada al run "+credential.run_id+"; no puede operar sobre "+runId+".");return;}
+  agent=credential.agent_id;runId=credential.run_id;
+ }
+ if(!agent)agent="gateway";
+ if(!runId)runId="gateway";
+ // D: la política sale de la pref persistida del agente acreditado; las
+ // cabeceras solo pueden ENDURECER privacidad/clasificación, jamás relajarlas.
  const pref=loadGatewayPref(agent);
- // §1 IDENTIDAD VINCULADA A BD: con registro presente, las cabeceras NO son
- // autoridad. Se exige: agente con pref persistida + run existente y ACTIVO
- // en execution_runs + agente presente en el roster (execution_agents) de
- // ese run. El presupuesto se acumula por el thread_id RESUELTO DEL RUN
- // (jamás por la cabecera manipulable): cambiar x-factory-run-id dentro del
- // mismo thread no reinicia el presupuesto. Sin vínculo ⇒ 403 sin upstream.
+ // §1 IDENTIDAD VINCULADA A BD: con registro presente se exige además
+ // agente con pref persistida + run existente y ACTIVO en execution_runs +
+ // agente en el roster (execution_agents) de ese run, y el thread de la
+ // credencial debe coincidir con el thread del run. El presupuesto se
+ // acumula por el thread RESUELTO (credencial ∩ run), jamás por cabecera.
  let resolvedThreadId=runId;
  if(db){
-  const agentHeader=req.headers["x-factory-agent"];
-  const runHeader=req.headers["x-factory-run-id"];
-  if(typeof agentHeader!=="string"||!agentHeader||typeof runHeader!=="string"||!runHeader){anthropicError(res,403,"permission_error","Identidad de gateway incompleta: se exigen x-factory-agent y x-factory-run-id vinculados a un run registrado.");return;}
+  const agentHeader=agent;
+  const runHeader=runId;
+  if(!credential){anthropicError(res,403,"permission_error","Identidad de gateway incompleta: se exige credencial de ejecución vinculada.");return;}
   if(!pref){anthropicError(res,403,"permission_error","Agente no autorizado en el gateway (sin política persistida): "+agent);return;}
   try{
    const runRow=db.prepare("SELECT thread_id,status FROM execution_runs WHERE id=?").get(runHeader) as {thread_id:string|null;status:string}|undefined;
@@ -218,7 +250,8 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
    if(!["active","queued","running","waiting"].includes(runRow.status)){anthropicError(res,403,"permission_error","Run de gateway no activo (status="+runRow.status+"): "+runHeader);return;}
    const roster=db.prepare("SELECT agent_id FROM execution_agents WHERE run_id=?").all(runHeader) as Array<{agent_id:string}>;
    if(!roster.some(r=>r.agent_id===agent)){anthropicError(res,403,"permission_error","El agente "+agent+" no está en el roster del run "+runHeader+" (roster vacío o ajeno); identidad no verificable.");return;}
-   resolvedThreadId=typeof runRow.thread_id==="string"&&runRow.thread_id?runRow.thread_id:runHeader;
+   if(typeof runRow.thread_id==="string"&&runRow.thread_id&&runRow.thread_id!==credential.thread_id){anthropicError(res,403,"permission_error","El thread de la credencial ("+credential.thread_id+") no coincide con el thread del run ("+runRow.thread_id+").");return;}
+   resolvedThreadId=credential.thread_id;
   }catch(e){
    if(e instanceof Error&&(e as {sentinel?:boolean}).sentinel)throw e;
    anthropicError(res,403,"permission_error","Identidad de gateway no verificable contra el registro (tablas de ejecución ausentes o ilegibles); fail-closed.");return;
@@ -239,7 +272,7 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
  if(db){
   try{
    const info=db.prepare("INSERT INTO router_decisions (thread_id,agent_id,harness,policy,selected_provider,selected_model,engine_fallback,snapshot_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)")
-    .run(resolvedThreadId,agent,"claude",pref?.policy??"subscription+free",null,null,0,JSON.stringify({requested,chain,identity:{agent,runId,threadId:resolvedThreadId,boundToRegistry:db!==null},provenance:"gateway",policy:pref?.policy??"subscription+free",dataClassification:dataCls,privacyRequired:privacyEff,hasPref:pref!==null,at:new Date().toISOString()}),new Date().toISOString());
+    .run(resolvedThreadId,agent,"claude",pref?.policy??"subscription+free",null,null,0,JSON.stringify({requested,chain,identity:{agent,runId,threadId:resolvedThreadId,boundToRegistry:db!==null,credentialPrefix:credential?credential.token_prefix:null},provenance:"gateway",policy:pref?.policy??"subscription+free",dataClassification:dataCls,privacyRequired:privacyEff,hasPref:pref!==null,at:new Date().toISOString()}),new Date().toISOString());
    decisionId=Number(info.lastInsertRowid);
    // C: reserva ÚNICA transaccional (router-guard), ANTES de invocar; el
    // límite es el del pref persistido (0 = cero) o el tope por petición.
@@ -290,8 +323,18 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
    }catch(e){
     clearTimeout(attemptTimer);
     if(clientClosed){recordAttempt(decisionId,providerId,upstreamModel,"client-cancelled",undefined,undefined);settle(null);return;}
-    recordAttempt(decisionId,providerId,upstreamModel,"timeout",undefined,undefined);
-    lastStatus=502;lastKind="api_error";continue;
+    // §3: distinguir rechazo inequívoco ANTES de enviar (sin conexión: el
+    // fallback tiene evidencia de cero efectos) de timeout/corte tras enviar
+    // (resultado DESCONOCIDO: jamás repetir la inferencia en otro modelo).
+    const causeCode=String((e as {cause?:{code?:unknown}})?.cause?.code??"");
+    if(/^(ECONNREFUSED|ENOTFOUND|EAI_AGAIN)$/.test(causeCode)){
+     recordAttempt(decisionId,providerId,upstreamModel,"pre-send-rejected",undefined,undefined);
+     lastStatus=502;lastKind="api_error";continue;
+    }
+    recordAttempt(decisionId,providerId,upstreamModel,"timeout-unknown",undefined,undefined);
+    settle(null); // presupuesto de resultado desconocido: jamás liberar
+    anthropicError(res,504,"api_error","Timeout o corte de red con resultado desconocido tras enviar la solicitud: no se repite la inferencia en un fallback (evitar duplicar efectos).");
+    return;
    }
    clearTimeout(attemptTimer);
    if(!up.ok){

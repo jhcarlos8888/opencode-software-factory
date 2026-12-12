@@ -78,6 +78,17 @@ node native/dist/factory/runtime/gateway.mjs
 # hacerlo solo en la terminal de la prueba, nunca persistido por la fábrica).
 ```
 
+Antes del arranque, el operador emite UNA credencial de ejecución por
+sesión (CLI humana; solo se guarda su SHA-256):
+`python3 native/scripts/models.py gateway-issue-token --state-dir <estado>
+--agent cloud-arbiter --run <runCoord>` (y una por especialista/run que vaya
+a usar el gateway). Claude Code de esa sesión recibe el secreto como
+`ANTHROPIC_API_KEY` (solo en la terminal de la prueba, jamás persistido por
+la fábrica). Con registro presente el token global del gateway ya NO
+acredita identidad: sin credencial emitida/vigente ⇒ 401; credencial de un
+especialista seleccionando a otro o a otro run ⇒ 403; el presupuesto se
+acumula por el thread del run.
+
 Verificaciones tras el arranque (con cuota real autorizada por el usuario):
 `x-factory-agent` = especialista con pref persistida **y** `x-factory-run-id`
 = run existente y activo cuyo roster incluya a ese agente (con registro

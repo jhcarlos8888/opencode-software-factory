@@ -27,7 +27,7 @@ Subcomandos:
   validate --file FILE
 
 Sin credenciales en el JSON. Sin escritura en la fábrica original."""
-import argparse, hashlib, json, os, pathlib, re, sqlite3, subprocess, sys, datetime
+import argparse, hashlib, json, os, pathlib, re, secrets, sqlite3, subprocess, sys, datetime
 
 AGENTS = ("architect", "build", "implementer", "reviewer", "tester", "reverse", "cloud-arbiter")
 ENGINES = ("opencode", "claude")
@@ -630,6 +630,56 @@ def cmd_sandbox_grants_view(args):
     sd = str(canonical_state_dir(args.state_dir))
     print(json.dumps(_read_sandbox_grants(sd), indent=2, ensure_ascii=False))
 
+GW_CRED_DDL = "CREATE TABLE IF NOT EXISTS gateway_credentials (token_hash TEXT PRIMARY KEY, token_prefix TEXT NOT NULL, agent_id TEXT NOT NULL, run_id TEXT NOT NULL, thread_id TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)"
+
+def _gateway_db(sd):
+    pth = pathlib.Path(sd) / "control-center" / "control-center.sqlite"
+    if not pth.is_file(): sys.exit("RECHAZADO: no existe la BD del registro FAMR en el estado indicado (fail-closed).")
+    return sqlite3.connect(pth)
+
+def cmd_gateway_issue_token(args):
+    """Canal HUMANO (§2): emite UNA credencial de ejecución vinculada a
+    agente+run+thread. Solo se guarda su SHA-256; el secreto se imprime una
+    sola vez para que el operador lo entregue a la sesión (p. ej. Claude
+    Code del coordinador cloud-arbiter con ANTHROPIC_API_KEY de esa sesión)."""
+    sd = str(canonical_state_dir(args.state_dir))
+    c = _gateway_db(sd)
+    c.execute(GW_CRED_DDL)
+    run = c.execute("SELECT thread_id, status FROM execution_runs WHERE id=?", (args.run,)).fetchone()
+    if not run: sys.exit("RECHAZADO: run inexistente en execution_runs: " + args.run)
+    thread_id = run[0] or args.run
+    if args.thread and args.thread != thread_id: sys.exit("RECHAZADO: --thread no coincide con el thread del run registrado.")
+    roster = [r[0] for r in c.execute("SELECT agent_id FROM execution_agents WHERE run_id=?", (args.run,)).fetchall()]
+    if args.agent not in roster: sys.exit("RECHAZADO: el agente no está en el roster del run (identidad no acreditable).")
+    token = "fgw_" + secrets.token_urlsafe(32)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    expires = now + datetime.timedelta(minutes=args.ttl_minutes)
+    h = hashlib.sha256(token.encode()).hexdigest()
+    c.execute("INSERT INTO gateway_credentials VALUES (?,?,?,?,?,?,?,0)", (h, h[:12], args.agent, args.run, thread_id, now.isoformat(), expires.isoformat()))
+    c.commit(); c.close()
+    print(f"CREDENCIAL EMITIDA (copiarla ahora; solo queda su hash en BD): {token}")
+    print(f"vinculada a agente={args.agent} run={args.run} thread={thread_id} prefijo={h[:12]} expira={expires.isoformat()}")
+
+def cmd_gateway_revoke_token(args):
+    sd = str(canonical_state_dir(args.state_dir))
+    c = _gateway_db(sd)
+    c.execute(GW_CRED_DDL)
+    if args.token_prefix:
+        cur = c.execute("UPDATE gateway_credentials SET revoked=1 WHERE token_prefix=? AND revoked=0", (args.token_prefix,))
+    else:
+        cur = c.execute("UPDATE gateway_credentials SET revoked=1 WHERE agent_id=? AND run_id=? AND revoked=0", (args.agent, args.run))
+    c.commit(); n = cur.rowcount; c.close()
+    if not n: sys.exit("RECHAZADO: ninguna credencial vigente coincide.")
+    print(f"OK: {n} credencial(es) revocada(s); el gateway las rechazará (401) desde la próxima petición.")
+
+def cmd_gateway_tokens_view(args):
+    sd = str(canonical_state_dir(args.state_dir))
+    c = _gateway_db(sd)
+    c.execute(GW_CRED_DDL)
+    rows = c.execute("SELECT token_prefix,agent_id,run_id,thread_id,created_at,expires_at,revoked FROM gateway_credentials ORDER BY created_at").fetchall()
+    c.close()
+    print(json.dumps({"credentials": [{"prefix": r[0], "agent": r[1], "run": r[2], "thread": r[3], "createdAt": r[4], "expiresAt": r[5], "revoked": bool(r[6])} for r in rows]}, indent=2, ensure_ascii=False))
+
 def cmd_recover_model(args):
     """Reactivación ADMINISTRATIVA (canal humano): un reason por MCP jamás cuenta como autorización."""
     sd = canonical_state_dir(args.state_dir)
@@ -670,6 +720,9 @@ def main():
     p = sub.add_parser("sandbox-grant"); p.add_argument("--state-dir", required=True); p.add_argument("--project", required=True); p.add_argument("--access", choices=["ro","rw"], default="ro"); p.add_argument("--network", choices=["loopback-only","none"], default="loopback-only"); p.add_argument("--ttl-hours", type=int, default=24); p.set_defaults(fn=cmd_sandbox_grant)
     p = sub.add_parser("sandbox-revoke"); p.add_argument("--state-dir", required=True); p.add_argument("--grant-id", required=True); p.set_defaults(fn=cmd_sandbox_revoke)
     p = sub.add_parser("sandbox-grants-view"); p.add_argument("--state-dir", required=True); p.set_defaults(fn=cmd_sandbox_grants_view)
+    p = sub.add_parser("gateway-issue-token"); p.add_argument("--state-dir", required=True); p.add_argument("--agent", required=True); p.add_argument("--run", required=True); p.add_argument("--thread"); p.add_argument("--ttl-minutes", type=int, default=480); p.set_defaults(fn=cmd_gateway_issue_token)
+    p = sub.add_parser("gateway-revoke-token"); p.add_argument("--state-dir", required=True); p.add_argument("--agent"); p.add_argument("--run"); p.add_argument("--token-prefix"); p.set_defaults(fn=cmd_gateway_revoke_token)
+    p = sub.add_parser("gateway-tokens-view"); p.add_argument("--state-dir", required=True); p.set_defaults(fn=cmd_gateway_tokens_view)
     p = sub.add_parser("recover-model"); p.add_argument("--state-dir", required=True); p.add_argument("--provider", required=True); p.add_argument("--model", required=True); p.add_argument("--reason", required=True); p.set_defaults(fn=cmd_recover_model)
     args = ap.parse_args()
     args.fn(args)

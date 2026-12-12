@@ -160,3 +160,51 @@ Coste desconocido excluido SIEMPRE; clases subscription/free/known/unknown con `
   invisible, revocación bloquea). Suite: 40/40, validate --strict ×2 PASS,
   `npm run verify` PASS. Sin inferencia real contra proveedores; la
   certificación productiva sigue BLOQUEADA para ChatGPT/usuario.
+
+## Correcciones finales de fronteras de seguridad (§1–§3)
+
+- **§1 Sandbox**: el estado administrativo autoritativo (SQLite, grants,
+  políticas, presupuestos, recibos) ya NO se enlaza al proceso aislado: el
+  único bind escribible es la raíz ejecutora efímera por invocación
+  (`<estado>/.sandbox-runs/<grant>/<uuid>/`, HOME/XDG migrados ahí). El
+  entorno es una lista explícita (`--clearenv` + HOME/XDG/TMPDIR,
+  LANG/LC_ALL/TZ si existen, PATH del sandbox y las claves extra declaradas
+  por el llamador); jamás se hereda `process.env` completo. Un grant con
+  `network=none` **fuerza** `--unshare-net` y es incompatible con el modo
+  servidor: se bloquea explícitamente. `network=loopback-only` **no es
+  aislamiento de red** (el proceso conserva reachability del host; solo se
+  garantiza bind 127.0.0.1 con contraseña efímera) y los recibos lo registran
+  con honestidad (`network`, `unshareNet`, `envKeys`).
+- **§2 Credenciales de ejecución del gateway**: el token global ya no
+  acredita identidad con registro presente. El operador emite por CLI humana
+  (`models.py gateway-issue-token --agent --run [--ttl-minutes]`) una
+  credencial `fgw_…` vinculada a agente+run+thread (en BD solo su SHA-256);
+  `gateway-revoke-token`/`gateway-tokens-view` la administran. El gateway la
+  acepta en `Authorization: Bearer` o `x-api-key` (compatible con Claude
+  Code: la sesión del coordinador `cloud-arbiter` recibe SU credencial como
+  `ANTHROPIC_API_KEY` de esa sesión; cada especialista, la suya). Las
+  cabeceras `x-factory-agent/run` solo pueden coincidir con el vínculo: una
+  credencial de un especialista jamás puede seleccionar a otro (403), y el
+  thread de la credencial debe coincidir con el del run. Revocada/caducada ⇒
+  401 sin upstream. El token global solo vale en modo env-only sin BD.
+- **§3 Efectos ambiguos**: máquina de estados del envío en delegate
+  (`not-sent → sending → sent | rejected | unknown`), marcada **antes** de
+  transmitir el prompt. Solo `not-sent` (fallo previo a la transmisión) o
+  `rejected` (respuesta HTTP 4xx inequívoca) habilitan fallback con
+  liberación de reserva; `unknown` (respuesta perdida, timeout, corte tras
+  enviar) jamás reintenta en otro modelo y liquida `settled_unknown`
+  (el presupuesto de un resultado desconocido nunca se libera). Auditoría y
+  remediación marcan el mismo estado antes del POST (su liquidación ya era
+  conservadora). En el gateway, `ECONNREFUSED/ENOTFOUND/EAI_AGAIN` (sin
+  conexión, certeza de no-envío) sí permite fallback; timeout/corte tras
+  enviar ⇒ 504 sin fallback, intento `timeout-unknown` y
+  `settled_unknown`.
+- **Regresiones**: `test_gateway_identity_binding_thread_budget`
+  (credenciales, suplantación bloqueada, CLI emite/usa/revoca extremo a
+  extremo), `test_sandbox_bwrap_grants` (network=none bloqueado + spec
+  unshare-net, grants del host intactos tras intento de escritura, entorno
+  sin el token del padre, escritura solo en raíz ejecutora),
+  `test_delegate_prompt_drop_unknown_no_fallback`,
+  `test_audit_prompt_drop_unknown`, G15 actualizado (504 sin duplicar
+  inferencia). Suite: 42/42. Sigue sin inferencia real; certificación
+  productiva BLOQUEADA para ChatGPT/usuario.

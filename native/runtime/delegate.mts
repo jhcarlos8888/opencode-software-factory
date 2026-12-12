@@ -6,7 +6,7 @@ import {spawn,type ChildProcess} from "node:child_process";
 import {createServer as netServer} from "node:net";
 import {request as httpRequest} from "node:http";
 import {routerGuard,routerReserve,routerSettle,routerRelease,listFamrCandidates,setProviderCooldown} from "./router-guard.mjs";
-import {sandboxEnabledFromEnv,activeSandboxGrant,buildSandboxCommand,appendSandboxReceipt,findBwrap,type SandboxGrant} from "./sandbox.mjs";
+import {sandboxEnabledFromEnv,activeSandboxGrant,buildSandboxCommand,appendSandboxReceipt,findBwrap,prepareSandboxExecutorRoot,buildSandboxEnv,sandboxServerBlockReason,type SandboxGrant,type SandboxExecutorRoot} from "./sandbox.mjs";
 
 // Fase 5 — OpenCode como motor auxiliar (slice 1: preparación validada).
 // Contrato: la delegación se PREPARA con validación determinista completa
@@ -277,7 +277,18 @@ async function call(name:unknown,a:unknown){
     return {runId,agentId,blocked:true,reason,authorizesExecution:false};
    }
    sandboxGrant=gc.grant;
+   // network=none jamás es compatible con el servidor (loopback del host):
+   // bloquear explícitamente en lugar de presentar loopback como aislamiento.
+   const netBlock=sandboxServerBlockReason(sandboxGrant);
+   if(netBlock){
+    const reason="Bloqueada (sandbox): "+netBlock+".";
+    addExecutionEvent(runId,"delegate","delegation-blocked",reason);
+    return {runId,agentId,blocked:true,reason,authorizesExecution:false};
+   }
   }
+  // Raíz ejecutora efímera: lo único escribible dentro del sandbox; el estado
+  // administrativo autoritativo NO se enlaza al proceso aislado.
+  const sandboxExecutor:SandboxExecutorRoot|null=sandboxGrant?prepareSandboxExecutorRoot(explicitReal,sandboxGrant.id):null;
   if(!("instructions" in args))throw Error("instructions es obligatorio para ejecutar una delegación.");
   // Prevención de ejecuciones duplicadas (tras los bloqueos de autorización):
   // solo se delega sobre agentes aún no ejecutados o fallidos reintentables;
@@ -290,19 +301,25 @@ async function call(name:unknown,a:unknown){
   const startedAt=new Date().toISOString();
   let child:ChildProcess|null=null;
   let port=0,sessionId="",finalText="",authHeader="";
-  let promptSent=false;
+  // §3 Máquina de estados del envío del prompt (§3): SOLO "not-sent" (fallo
+  // antes de transmitir) o "rejected" (respuesta HTTP 4xx inequívoca del
+  // servidor) autorizan fallback; "sending" con respuesta perdida ⇒
+  // "unknown" (jamás reintentar: podría haber efectos ya ejecutados).
+  let promptSendState:"not-sent"|"sending"|"rejected"|"sent"|"unknown"="not-sent";
   for(let candAttempt=chosenIdx;;candAttempt++){
-   promptSent=false;
+   promptSendState="not-sent";
   try{
    port=await freePort();
    const serveArgs=["serve","--hostname","127.0.0.1","--port",String(port),"--print-logs"];
    let spawnFile=engineBinary!;let spawnArgs=serveArgs;
-   if(sandboxGrant){
-    const spec=buildSandboxCommand({binary:engineBinary!,args:serveArgs,projectPath:process.cwd(),stateDir:explicitReal,grant:sandboxGrant});
-    spawnFile=spec.file;spawnArgs=spec.args;
-    appendSandboxReceipt(explicitReal,{kind:"delegate-opencode-server",agentId,model:modelId,projectPath:process.cwd(),access:sandboxGrant.access,unshareNet:false,binary:engineBinary,grantId:sandboxGrant.id});
+   let spawnEnv:Record<string,string>=engineChildEnv?{...process.env,...engineChildEnv}:process.env;
+   if(sandboxGrant&&sandboxExecutor){
+    const sandboxEnv=buildSandboxEnv({executor:sandboxExecutor,extra:engineChildEnv??{}});
+    const spec=buildSandboxCommand({binary:engineBinary!,args:serveArgs,projectPath:process.cwd(),executorRoot:sandboxExecutor.root,grant:sandboxGrant,env:sandboxEnv,serverMode:true});
+    spawnFile=spec.file;spawnArgs=spec.args;spawnEnv={}; // bwrap aplica --clearenv + lista explícita
+    appendSandboxReceipt(explicitReal,{kind:"delegate-opencode-server",agentId,model:modelId,projectPath:process.cwd(),access:sandboxGrant.access,network:sandboxGrant.network,unshareNet:spec.unshareNet,envKeys:spec.envKeys,binary:engineBinary,grantId:sandboxGrant.id,executorRoot:spec.executorRoot});
    }
-   child=spawn(spawnFile,spawnArgs,{cwd:process.cwd(),env:engineChildEnv?{...process.env,...engineChildEnv}:process.env,stdio:["ignore","pipe","pipe"]});
+   child=spawn(spawnFile,spawnArgs,{cwd:process.cwd(),env:spawnEnv,stdio:["ignore","pipe","pipe"]});
    const password=await new Promise<string>((resolvePassword,rejectPassword)=>{
     const child_=child!;let buffer="";
     const timer=setTimeout(()=>rejectPassword(Error("Tiempo de espera agotado para la contraseña del servidor OpenCode controlado.")),10000);
@@ -329,8 +346,14 @@ async function call(name:unknown,a:unknown){
    const sessionData=session&&typeof session==="object"&&(session as {data?:unknown}).data&&typeof (session as {data?:unknown}).data==="object"?(session as {data:Record<string,unknown>}).data:(session??{}) as Record<string,unknown>;
    sessionId=String(sessionData.id??"");
    if(!sessionId)throw Error("OpenCode creó una sesión sin identificador; no se persiste una ejecución sin identidad.");
-   await req("POST","/api/session/"+encodeURIComponent(sessionId)+"/prompt",{text:instructions+"\n\nEntrega obligatoria: comienza tu respuesta con tu HANDOFF-ID o declara su ausencia."});
-   promptSent=true; // desde aquí hay efectos de inferencia: jamás reintentar en otro modelo
+   promptSendState="sending"; // ANTES de transmitir: si la respuesta se pierde, el resultado es DESCONOCIDO
+   try{
+    await req("POST","/api/session/"+encodeURIComponent(sessionId)+"/prompt",{text:instructions+"\n\nEntrega obligatoria: comienza tu respuesta con tu HANDOFF-ID o declara su ausencia."});
+    promptSendState="sent"; // ejecutado: jamás reintentar en otro modelo
+   }catch(perr){
+    promptSendState=/OpenCode API HTTP 4\d\d/.test(String(perr))?"rejected":"unknown";
+    throw perr;
+   }
    // Cancelación EFECTIVA inter-proceso: el ledger es la fuente de verdad;
    // si otra sesión marca la ronda como cancelada, se interrumpe la sesión
    // real del motor y se termina el proceso — no basta con el estado en SQLite.
@@ -393,7 +416,7 @@ async function call(name:unknown,a:unknown){
    // §2: fallo ANTES de enviar el prompt ⇒ no hubo efectos de inferencia;
    // se liquida la reserva (conservando el máximo) y se ejecuta el siguiente
    // candidato autorizado.Tras el prompt jamás se repite en otro modelo.
-   if(!promptSent&&candAttempt<candidates.length-1){
+   if((promptSendState==="not-sent"||promptSendState==="rejected")&&candAttempt<candidates.length-1){
     // Fallo probado ANTES del prompt: se LIBERA la reserva (jamás representó
     // consumo); tras un prompt sí correspondería settled_unknown conservador.
     if(guardDecisionId!=null)routerRelease(famrDbPath,guardDecisionId);
@@ -418,6 +441,14 @@ async function call(name:unknown,a:unknown){
      continue;
     }
    }
+   // Liquidación según estado de envío (§3): sin efectos probados ⇒ liberar;
+   // resultado desconocido o ejecutado ⇒ settled_unknown (el presupuesto de
+   // una solicitud de resultado desconocido JAMÁS se libera).
+   if(guardDecisionId!=null){
+    if(promptSendState==="not-sent"||promptSendState==="rejected")routerRelease(famrDbPath,guardDecisionId);
+    else routerSettle(famrDbPath,guardDecisionId,null);
+   }
+   addExecutionEvent(runId,"delegate","prompt-send-state","Estado de envío del prompt ("+modelId+"): "+promptSendState);
    try{if(sessionId&&port&&authHeader)await fetch("http://127.0.0.1:"+port+"/api/session/"+encodeURIComponent(sessionId)+"/interrupt",{method:"POST",headers:{Authorization:authHeader},signal:AbortSignal.timeout(3000)});}catch{}
    updateExecutionAgent(executionId,{status:"failed",error:redactSecrets(String(error).slice(0,500)),finishedAt:new Date().toISOString()});
    addExecutionEvent(runId,"delegate","delegation-failed","Fallo de ejecución "+(engineMode==="real"?"real":"controlada")+" (provenance runtime): "+redactSecrets(String(error).slice(0,1000)));

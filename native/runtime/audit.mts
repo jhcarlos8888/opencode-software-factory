@@ -8,7 +8,7 @@ import {spawn,type ChildProcess} from "node:child_process";
 import {createServer as netServer} from "node:net";
 import {request as httpRequest} from "node:http";
 import {routerGuard,routerReserve,routerSettle,listFamrCandidates,type GuardResult} from "./router-guard.mjs";
-import {sandboxEnabledFromEnv,activeSandboxGrant,buildSandboxCommand,appendSandboxReceipt} from "./sandbox.mjs";
+import {sandboxEnabledFromEnv,activeSandboxGrant,buildSandboxCommand,appendSandboxReceipt,prepareSandboxExecutorRoot,buildSandboxEnv,sandboxServerBlockReason} from "./sandbox.mjs";
 import {runClaudeNative} from "./claude-adapter.mjs";
 
 // Fase 9 — flujo especializado de auditoría de seguridad, NATIVO.
@@ -148,15 +148,21 @@ interface ServerHandle{port:number;auth:string;child:ChildProcess;req:(method:st
 async function startOpenCodeServer(binary:string,childEnv:Record<string,string>,timeoutMs:number):Promise<ServerHandle>{
  const port=await freePort();
  let spawnFile=binary;let spawnArgs=["serve","--hostname","127.0.0.1","--port",String(port),"--print-logs"];
+ let spawnEnv:Record<string,string>={...process.env,...childEnv};
  if(sandboxEnabledFromEnv()){
   // §4: servidor OpenCode bajo bwrap con grant humano vigente (fail-closed).
+  // network=none es incompatible con el modo servidor: bloqueo explícito.
   const gc=activeSandboxGrant(explicitReal,process.cwd());
   if(!gc.grant)throw Error("Sandbox §4 fail-closed: "+gc.reason);
-  const spec=buildSandboxCommand({binary,args:spawnArgs,projectPath:process.cwd(),stateDir:explicitReal,grant:gc.grant});
-  spawnFile=spec.file;spawnArgs=spec.args;
-  appendSandboxReceipt(explicitReal,{kind:"audit-opencode-server",projectPath:process.cwd(),access:gc.grant.access,unshareNet:false,binary,grantId:gc.grant.id});
+  const netBlock=sandboxServerBlockReason(gc.grant);
+  if(netBlock)throw Error("Sandbox §4 fail-closed: "+netBlock);
+  const executor=prepareSandboxExecutorRoot(explicitReal,gc.grant.id);
+  const sandboxEnv=buildSandboxEnv({executor,extra:childEnv});
+  const spec=buildSandboxCommand({binary,args:spawnArgs,projectPath:process.cwd(),executorRoot:executor.root,grant:gc.grant,env:sandboxEnv,serverMode:true});
+  spawnFile=spec.file;spawnArgs=spec.args;spawnEnv={}; // bwrap: --clearenv + lista explícita
+  appendSandboxReceipt(explicitReal,{kind:"audit-opencode-server",projectPath:process.cwd(),access:gc.grant.access,network:gc.grant.network,unshareNet:spec.unshareNet,envKeys:spec.envKeys,binary,grantId:gc.grant.id,executorRoot:spec.executorRoot});
  }
- const child=spawn(spawnFile,spawnArgs,{cwd:process.cwd(),env:{...process.env,...childEnv},stdio:["ignore","pipe","pipe"]});
+ const child=spawn(spawnFile,spawnArgs,{cwd:process.cwd(),env:spawnEnv,stdio:["ignore","pipe","pipe"]});
  const password=await new Promise<string>((resolvePassword,rejectPassword)=>{
   let buffer="";
   const timer=setTimeout(()=>rejectPassword(Error("Tiempo de espera agotado para la contraseña del servidor OpenCode.")),10000);
@@ -329,7 +335,11 @@ async function call(name:unknown,a:unknown){
      const sessionData=session&&typeof session==="object"&&(session as {data?:unknown}).data&&typeof (session as {data?:unknown}).data==="object"?(session as {data:Record<string,unknown>}).data:(session??{}) as Record<string,unknown>;
      const sessionId=String(sessionData.id??"");
      if(!sessionId)throw Error("OpenCode creó una sesión sin identificador.");
-     await server.req("POST","/api/session/"+encodeURIComponent(sessionId)+"/prompt",{text:request.prompt+"\n[MODELO EFECTIVO AUTORIZADO FAMR: "+effectiveModelId+(effectiveModelId!==request.modelId?" — contingencia §2; snapshot histórico intacto":"")+"]"});
+     // §3: estado de envío ANTES de transmitir; respuesta perdida ⇒ unknown (jamás repetir inferencia). La liquidación conservadora (settled_unknown) ya ocurre en el catch.
+     let promptSendState="not-sent";
+     promptSendState="sending";
+     try{await server.req("POST","/api/session/"+encodeURIComponent(sessionId)+"/prompt",{text:request.prompt+"\n[MODELO EFECTIVO AUTORIZADO FAMR: "+effectiveModelId+(effectiveModelId!==request.modelId?" — contingencia §2; snapshot histórico intacto":"")+"]"});promptSendState="sent";}
+     catch(perr){promptSendState=/HTTP 4\d\d/.test(String(perr))?"rejected":"unknown";throw Error(String(perr)+" [promptSendState="+promptSendState+"]");}
      await waitForServerIdle(server,sessionId,invocationTimeoutMs);
      const messages=await server.req("GET","/api/session/"+encodeURIComponent(sessionId)+"/message");
      const text=extractCanonicalOpenCodeAssistantText(messages)??"";
@@ -488,7 +498,11 @@ async function call(name:unknown,a:unknown){
      const session=await server.req("POST","/api/session",{title:"Revalidación real · "+request.verifier.agentId,agent:request.verifier.agentId,model:{providerID:remEffectiveModelId.slice(0,slash),id:remEffectiveModelId.slice(slash+1)},location:{directory:projectPath},permissions:buildOpenCodePermissionRules("read-only",true,true)});
      const sessionId=String(((session&&typeof session==="object"&&(session as {data?:unknown}).data)?(session as {data:Record<string,unknown>}).data:(session??{}) as Record<string,unknown>).id??"");
      if(!sessionId)throw Error("OpenCode creó una sesión sin identificador.");
-     await server.req("POST","/api/session/"+encodeURIComponent(sessionId)+"/prompt",{text:request.prompt+"\n[MODELO EFECTIVO AUTORIZADO FAMR: "+remEffectiveModelId+(remEffectiveModelId!==request.verifier.modelId?" — contingencia §2; asignación histórica intacta":"")+"]"});
+     // §3: mismo criterio en remediación (estado antes de transmitir; desconocido ⇒ jamás repetir).
+     let remPromptSendState="not-sent";
+     remPromptSendState="sending";
+     try{await server.req("POST","/api/session/"+encodeURIComponent(sessionId)+"/prompt",{text:request.prompt+"\n[MODELO EFECTIVO AUTORIZADO FAMR: "+remEffectiveModelId+(remEffectiveModelId!==request.verifier.modelId?" — contingencia §2; asignación histórica intacta":"")+"]"});remPromptSendState="sent";}
+     catch(perr){remPromptSendState=/HTTP 4\d\d/.test(String(perr))?"rejected":"unknown";throw Error(String(perr)+" [promptSendState="+remPromptSendState+"]");}
      await waitForServerIdle(server,sessionId,invocationTimeoutMs);
      const messages=await server.req("GET","/api/session/"+encodeURIComponent(sessionId)+"/message");
      const text=extractCanonicalOpenCodeAssistantText(messages)??"";
