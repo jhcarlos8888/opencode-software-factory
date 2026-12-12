@@ -46,7 +46,7 @@ class Pilot(unittest.TestCase):
         self.assertEqual(marketplace["plugins"][0]["source"],"./factory")  # estructura oficial de marketplace
         self.assertIn("Uninstall / rollback",(PLUGIN/"README.md").read_text())
     def test_planner(self):
-        result=rpc("planner.mjs",[msg(1,"initialize"),msg(2,"tools/list"),tool(3,"plan_task",{"instructions":"Explícame este método"}),tool(4,"plan_task",{"instructions":"Corrige un botón","fullTeam":True}),tool(5,"plan_task",{"instructions":"x","fullTeam":"true"}),tool(6,"execute",{}),tool(7,"pilot_status",{}),tool(8,"detect_audit_intent",{"text":"full security audit del proyecto"}),tool(9,"detect_audit_intent",{"text":"fix the vulnerabilities found"}),tool(10,"detect_audit_intent",{"text":"revisa la seguridad del login"}),tool(11,"detect_audit_intent",{"text":"full security audit and fix the findings"}),tool(12,"detect_audit_intent",{"text":""})],ROOT)
+        result=rpc("planner.mjs",[msg(1,"initialize"),msg(2,"tools/list"),tool(3,"plan_task",{"instructions":"Explícame este método"}),tool(4,"plan_task",{"instructions":"Corrige un botón","fullTeam":True}),tool(5,"plan_task",{"instructions":"x","fullTeam":"true"}),tool(6,"execute",{}),tool(7,"pilot_status",{}),tool(8,"detect_audit_intent",{"text":"full security audit del proyecto"}),tool(9,"detect_audit_intent",{"text":"fix the vulnerabilities found"}),tool(10,"detect_audit_intent",{"text":"revisa la seguridad del login"}),tool(11,"detect_audit_intent",{"text":"full security audit and fix the findings"}),tool(12,"detect_audit_intent",{"text":""}),tool(21,"plan_task",{"instructions":"Corrige un botón del formulario y verifica con las pruebas","mode":"quick"}),tool(22,"plan_task",{"instructions":"Explícame este método","mode":"deep"}),tool(23,"plan_task",{"instructions":"x","mode":"turbo"})],ROOT)
         self.assertEqual({t["name"] for t in result[1]["result"]["tools"]},{"plan_task","pilot_status","detect_audit_intent"})
         self.assertEqual(body(result[2])["roster"]["agents"],["architect"])
         self.assertEqual(len(body(result[3])["roster"]["agents"]),7)
@@ -58,6 +58,11 @@ class Pilot(unittest.TestCase):
         self.assertEqual(body(result[10])["intent"],"guidance"); self.assertTrue(body(result[10])["requiresClarification"])
         self.assertFalse(body(result[7])["authorizesExecution"])
         self.assertTrue(result[11]["result"]["isError"])
+        # §2 modalidades: derivada y explícitas
+        self.assertEqual(body(result[2])["derivedMode"],"quick"); self.assertEqual(body(result[2])["mode"],"quick")
+        self.assertEqual(body(result[12])["mode"],"quick"); self.assertEqual(len(body(result[12])["roster"]["agents"]),1)
+        self.assertEqual(body(result[13])["mode"],"deep"); self.assertEqual(len(body(result[13])["roster"]["agents"]),7)
+        self.assertTrue(result[14]["result"]["isError"])
     def test_filesystem(self):
         with tempfile.TemporaryDirectory() as d:
             p=pathlib.Path(d); (p/"example.txt").write_text("example"); (p/".env").write_text("dummy-test-value")

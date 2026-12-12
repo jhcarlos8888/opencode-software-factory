@@ -6,7 +6,7 @@ import {detectSecurityAuditIntent} from "../../control-center/src/api/security-a
 const status={mode:"experimental-read-only",coordinator:"claude-code",available:["adaptive-planning","project-rooted-filesystem","advisory-agents","isolated-persistence-ledger","auditor-invariant-hooks","run-ledger","opencode-delegation-preparation","security-intent-detection","provider-profiles","security-audit-simulation","security-audit-profiles","remediation-revalidation-simulation","productive-engine-routes-gated","deterministic-certifier"],pending:["opencode-real-execution-authorization","audit-real-execution-authorization","claude-engine-productive-adapter"],authorizesExecution:false};
 const defs=[
  {name:"pilot_status",description:"Report experimental native integration capabilities.",inputSchema:{type:"object",properties:{},additionalProperties:false}},
- {name:"plan_task",description:"Recommend specialists from existing deterministic factory planner; never execute.",inputSchema:{type:"object",properties:{instructions:{type:"string",minLength:1,maxLength:20000},fullTeam:{type:"boolean"}},required:["instructions"],additionalProperties:false}},
+ {name:"plan_task",description:"Recommend specialists from existing deterministic factory planner; never execute. mode: quick|adaptive|deep (Misión IV §2; sin mode se deriva de kind/depth/complexity).",inputSchema:{type:"object",properties:{instructions:{type:"string",minLength:1,maxLength:20000},fullTeam:{type:"boolean"},mode:{type:"string",enum:["quick","adaptive","deep"]}},required:["instructions"],additionalProperties:false}},
  {name:"detect_audit_intent",description:"Clasificación determinista de intención de seguridad (guidance/remediation/full_audit) del backend real; ambigüedad exige clarificación.",inputSchema:{type:"object",properties:{text:{type:"string",minLength:1,maxLength:20000}},required:["text"],additionalProperties:false}}
 ];
 function call(name:unknown,a:unknown){
@@ -18,10 +18,23 @@ function call(name:unknown,a:unknown){
   return {...detectSecurityAuditIntent(args.text),authorizesExecution:false,note:"Clasificación determinista del backend; full_audit NO ejecuta la auditoría integral: esa ruta sigue pendiente en el piloto (Fase 9)."};
  }
  if(name!=="plan_task")throw Error("Unknown or disabled tool");
- if(Object.keys(args).some(k=>k!=="instructions"&&k!=="fullTeam")||typeof args.instructions!=="string"||!args.instructions.trim()||args.instructions.length>20000||("fullTeam" in args&&typeof args.fullTeam!=="boolean"))throw Error("Invalid plan arguments");
+ if(Object.keys(args).some(k=>k!=="instructions"&&k!=="fullTeam"&&k!=="mode")||typeof args.instructions!=="string"||!args.instructions.trim()||args.instructions.length>20000||("fullTeam" in args&&typeof args.fullTeam!=="boolean")||("mode" in args&&args.mode!=="quick"&&args.mode!=="adaptive"&&args.mode!=="deep"))throw Error("Invalid plan arguments");
  const p=planTask(args.instructions);
- const roster=adaptiveRosterFromPlan(p,args.instructions,args.fullTeam===true||requiresFullTeamInstructions(args.instructions));
- return {kind:p.kind,depth:p.depth,securityOperation:p.securityOperation,changesExpected:p.changesExpected,roster,waves:deriveWavePlan(roster.agents),authorizesExecution:false,executionAvailable:false};
+ const computed=adaptiveRosterFromPlan(p,args.instructions,args.fullTeam===true||requiresFullTeamInstructions(args.instructions));
+ // Misión IV §2: modalidad explícita derivada. Quick = ejecución mínima
+ // (un especialista); Deep = equipo completo; Adaptive = roster calculado.
+ const derivedMode = computed.tier>=4||p.depth==="deep" ? "deep" : (p.depth==="quick"||computed.tier<=1 ? "quick" : "adaptive");
+ const mode = typeof args.mode==="string" ? args.mode : derivedMode;
+ const modeReasons: string[] = [];
+ let roster = computed;
+ if(mode==="quick" && computed.agents.length>1){
+   roster={tier:1,agents:[computed.agents[0]],reasons:[...computed.reasons,"Modo Quick (Misión IV §2): roster reducido al especialista mínimo; el resto queda disponible si el resultado lo exige."]};
+   modeReasons.push("Modo Quick aplicado sobre el roster adaptativo.");
+ } else if(mode==="deep" && computed.tier<4){
+   roster={tier:4,agents:["architect","build","implementer","reviewer","tester","reverse","cloud-arbiter"],reasons:[...computed.reasons,"Modo Deep (Misión IV §2): equipo completo para máximo contraste."]};
+   modeReasons.push("Modo Deep aplicado: equipo completo.");
+ }
+ return {kind:p.kind,depth:p.depth,securityOperation:p.securityOperation,changesExpected:p.changesExpected,mode,derivedMode,modeReasons,roster,waves:deriveWavePlan(roster.agents),authorizesExecution:false,executionAvailable:false};
 }
 const send=(m:unknown)=>process.stdout.write(JSON.stringify(m)+"\n");
 for await(const line of createInterface({input:process.stdin,crlfDelay:Infinity})){
