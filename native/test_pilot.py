@@ -1042,6 +1042,75 @@ class Pilot(unittest.TestCase):
                 st=c.execute("SELECT status FROM execution_agents WHERE agent_id='reviewer'").fetchone()[0]
             self.assertEqual(st,"queued")  # jamás invocado en los bloqueos
 
+    def test_missionIII_unified_native_state(self):
+        # Misión III §1: ledger, delegate y gateway comparten UNA base vía
+        # FACTORY_NATIVE_STATE_DIR (sin FACTORY_STATE_DIR ni GATEWAY_STATE_DIR):
+        # la tarea se crea con el ledger, la delegación emite credencial y el
+        # gateway real la reconoce contra la misma SQLite; healthz y
+        # ledger_status reportan la misma identidad de estado.
+        import threading,urllib.request
+        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        class Up(BaseHTTPRequestHandler):
+            def log_message(self,*a): pass
+            def do_POST(self):
+                raw=self.rfile.read(int(self.headers.get("content-length",0)))
+                try: b=json.loads(raw)
+                except Exception: b={}
+                mid=b.get("model","synthetic-claude")
+                if not b.get("stream"):
+                    self.send_response(200);self.send_header("content-type","application/json");self.end_headers()
+                    self.wfile.write(json.dumps({"id":"msg_syn","type":"message","role":"assistant","model":mid,"content":[{"type":"text","text":"OK unified"}],"stop_reason":"end_turn","usage":{"input_tokens":42,"output_tokens":7}}).encode());return
+                self.send_response(200);self.send_header("content-type","text/event-stream");self.end_headers()
+                def ev(x): self.wfile.write(("data: "+json.dumps(x)+"\n\n").encode());self.wfile.flush()
+                ev({"type":"message_start","message":{"id":"msg_syn","type":"message","role":"assistant","model":mid,"content":[],"stop_reason":None,"usage":{"input_tokens":42,"output_tokens":0}}})
+                ev({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})
+                ev({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OK unified"}})
+                ev({"type":"content_block_stop","index":0})
+                ev({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}})
+                ev({"type":"message_stop"})
+        up=ThreadingHTTPServer(("127.0.0.1",0),Up);threading.Thread(target=up.serve_forever,daemon=True).start()
+        gw=None
+        def scrub(env):
+            env=dict(env)
+            for k in ("FACTORY_STATE_DIR","FACTORY_GATEWAY_STATE_DIR","FACTORY_NATIVE_CLAUDE_QUERY_MODULE","FACTORY_NATIVE_CLAUDE_CONTRACT"): env.pop(k,None)
+            return env
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                state,project,db,rid,call=self._seed_claude_run(d,exact="openrouter/synthetic-claude",agents=("architect",))
+                native_env=scrub(dict(os.environ,FACTORY_NATIVE_STATE_DIR=str(state)))
+                st=body(call("ledger.mjs","ledger_status",{},native_env))
+                self.assertEqual(st.get("stateSource"),"FACTORY_NATIVE_STATE_DIR")
+                self.assertEqual(pathlib.Path(st.get("stateDir","")).resolve(),pathlib.Path(state).resolve())
+                gw_env=scrub({**os.environ,"FACTORY_NATIVE_STATE_DIR":str(state),"FACTORY_GATEWAY_PORT":"0","FACTORY_GATEWAY_TOKEN":"synthetic-global","FACTORY_GATEWAY_REQUIRE_REGISTRY":"1","FACTORY_GATEWAY_PROVIDERS":"openrouter","FACTORY_GATEWAY_UPSTREAM_OPENROUTER":f"http://127.0.0.1:{up.server_address[1]}/v1","FACTORY_GATEWAY_PROTOCOL_OPENROUTER":"anthropic","FACTORY_GATEWAY_MODELS":"openrouter/synthetic-claude","FACTORY_GATEWAY_TIMEOUT_MS":"30000"})
+                gw=subprocess.Popen(["node",str(PLUGIN/"runtime/gateway.mjs")],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=gw_env,cwd=str(ROOT))
+                info=json.loads(gw.stdout.readline())
+                with urllib.request.urlopen(f"http://127.0.0.1:{info['port']}/healthz",timeout=5) as resp:
+                    hz=json.loads(resp.read().decode())
+                self.assertEqual(hz.get("stateSource"),"FACTORY_NATIVE_STATE_DIR")
+                self.assertEqual(pathlib.Path(hz.get("stateDir","")).resolve(),pathlib.Path(state).resolve())
+                self.assertEqual(pathlib.Path(hz.get("dbPath","")).resolve(),pathlib.Path(db).resolve())
+                real_env=scrub(dict(os.environ,FACTORY_NATIVE_STATE_DIR=str(state),FACTORY_NATIVE_CLAUDE_REAL="1",FACTORY_NATIVE_CLAUDE_GATEWAY_URL=f"http://127.0.0.1:{info['port']}",FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS="1000000",FACTORY_NATIVE_CLAUDE_TIMEOUT_MS="120000",FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL="1"))
+                r=call("delegate.mjs","run_delegation",{"runId":rid,"agentId":"architect","instructions":"Reply exactly: OK unified"},real_env)
+                self.assertFalse(r["result"]["isError"],json.dumps(r)[:400])
+                self.assertEqual(body(r)["mode"],"real")
+                gw.terminate()
+                try: gw.wait(timeout=5)
+                except subprocess.TimeoutExpired: gw.kill();gw.wait()
+                if gw.stdout: gw.stdout.close()
+                if gw.stderr: gw.stderr.close()
+                gw=None
+                with _conn(db) as c:
+                    self.assertEqual(c.execute("SELECT COUNT(*) FROM execution_runs WHERE id=?",(rid,)).fetchone()[0],1)
+                    self.assertGreater(c.execute("SELECT COUNT(*) FROM router_decisions").fetchone()[0],0)
+                    self.assertEqual(c.execute("SELECT COUNT(*) FROM gateway_credentials WHERE revoked=1").fetchone()[0],1)
+        finally:
+            up.shutdown();up.server_close()
+            if gw:
+                gw.terminate()
+                try: gw.wait(timeout=5)
+                except subprocess.TimeoutExpired: gw.kill();gw.wait()
+                if gw.stdout: gw.stdout.close()
+                if gw.stderr: gw.stderr.close()
     def test_delegate_claude_real_via_synthetic_gateway(self):
         """SDK+CLI reales contra gateway FAMR local con upstream sintético
         Anthropic (cero gasto externo): identidad normalizada, reserva única

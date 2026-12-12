@@ -47,7 +47,12 @@ for(const p of PROVIDERS){
  UPSTREAMS.set(p,{base,keyEnv:process.env[`FACTORY_GATEWAY_KEYENV_${suffix(p)}`]??"",protocol:protocol==="anthropic"?"anthropic":"openai"});
 }
 // --- Registro FAMR opcional pero fail-closed si se exige ---
-const STATE_DIR=process.env.FACTORY_GATEWAY_STATE_DIR?resolve(process.env.FACTORY_GATEWAY_STATE_DIR):null;
+// Misión III §1: el gateway comparte el estado nativo unificado con los MCP
+// (FACTORY_NATIVE_STATE_DIR > FACTORY_GATEWAY_STATE_DIR > FACTORY_STATE_DIR).
+import {resolveNativeStateDir} from "./state-dir.mjs";
+const _nativeState=resolveNativeStateDir({required:false});
+const STATE_DIR=_nativeState?.dir??null;
+const STATE_DIR_SOURCE=_nativeState?.source??null;
 const REQUIRE_REGISTRY=process.env.FACTORY_GATEWAY_REQUIRE_REGISTRY==="1";
 let db:DatabaseSync|null=null;
 let dbPathGlobal:string|null=null;
@@ -305,7 +310,7 @@ function toAnthropicContent(choice:Record<string,unknown>):{content:Array<Record
 let inFlight=0;
 async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
  const url=new URL(req.url??"/","http://127.0.0.1");
- if(req.method==="GET"&&url.pathname==="/healthz"){res.writeHead(200,{"content-type":"application/json"});res.end(JSON.stringify({ok:true,loopbackOnly:true,providers:[...UPSTREAMS.keys()],registry:db?"sqlite":"env-only"}));return;}
+ if(req.method==="GET"&&url.pathname==="/healthz"){res.writeHead(200,{"content-type":"application/json"});res.end(JSON.stringify({ok:true,loopbackOnly:true,providers:[...UPSTREAMS.keys()],registry:db?"sqlite":"env-only",stateDir:STATE_DIR,stateSource:STATE_DIR_SOURCE,dbPath:dbPathGlobal}));return;}
  if(url.pathname!=="/v1/messages"||req.method!=="POST"){anthropicError(res,404,"not_found_error","Gateway expone solo POST /v1/messages y GET /healthz.");return;}
  // §2 AUTENTICACIÓN POR CREDENCIAL DE EJECUCIÓN: el token global ya no es
  // suficiente cuando hay registro. Claude Code presenta UN secreto en

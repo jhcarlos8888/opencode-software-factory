@@ -44,6 +44,7 @@ def main():
         if fs.is_symlink(): raise ValueError("Unsafe filesystem source")
         shutil.copyfile(fs,runtime/"factory-filesystem.mjs")
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/sandbox.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"sandbox.mjs")],check=True)
+        subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/state-dir.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"state-dir.mjs")],check=True)
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/router-select.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"router-select.mjs")],check=True)
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/planner.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"planner.mjs")],check=True)
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/ledger.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"ledger.mjs")],check=True)

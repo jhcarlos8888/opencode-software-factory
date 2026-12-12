@@ -31,15 +31,11 @@ import {CHAIN,POLICY_KINDS,evaluateEligibility,mergeCaps,rankModels,parseJsonObj
 //   es autorización.
 // · Elegibilidad: catálogo ≠ elegible. free/subscription exigen
 //   eligibility.priceVerifiedAt; tools exigido ⇒ eligibility.toolsVerified.
-const ACTIVE_STATE_ROOT=resolve(join(homedir(),".local","state","opencode-software-factory"));
-const explicitStateDir=process.env.FACTORY_STATE_DIR?resolve(process.env.FACTORY_STATE_DIR):null;
-if(!explicitStateDir)throw Error("FACTORY_STATE_DIR debe definirse explícitamente (aislado); fail-closed.");
-mkdirSync(explicitStateDir,{recursive:true,mode:0o700});
-const explicitReal=realpathSync(explicitStateDir);
-if(explicitReal!==explicitStateDir)throw Error("FACTORY_STATE_DIR contiene enlaces simbólicos; fail-closed.");
-const activeReal=(()=>{try{return realpathSync(ACTIVE_STATE_ROOT);}catch{return ACTIVE_STATE_ROOT;}})();
-const SEP=resolve("/");
-if(explicitReal===activeReal||explicitReal.startsWith(activeReal+SEP)||activeReal.startsWith(explicitReal+SEP))throw Error("FACTORY_STATE_DIR se solapa con el estado activo; fail-closed.");
+// Misión III §1: estado nativo unificado (FACTORY_NATIVE_STATE_DIR > FACTORY_STATE_DIR).
+import {resolveNativeStateDir} from "./state-dir.mjs";
+const _nativeState=resolveNativeStateDir()!;
+const explicitStateDir=_nativeState.dir;
+const explicitReal=_nativeState.dir;
 const DB_DIR=join(explicitReal,"control-center");
 const DB_PATH=join(DB_DIR,"control-center.sqlite");
 if(!existsSync(DB_PATH))throw Error("BD nativa inexistente; inicializa el estado con una sesión del plugin (ledger) antes de usar el router.");
@@ -278,7 +274,7 @@ async function call(name:string,args:Record<string,unknown>):Promise<unknown>{
   const authorized=(db.prepare("SELECT COUNT(*) c FROM router_providers WHERE enabled=1 AND connection_ref IS NOT NULL").get() as {c:number}).c;
   const activeRes=db.prepare("SELECT COALESCE(SUM(max_tokens),0) s, COUNT(*) c FROM router_budget_reservations WHERE state='reserved'").get() as {s:number;c:number};
   const provCd=db.prepare("SELECT provider_id,scope_key,cooldown_until FROM router_provider_cooldowns").all();
-  return {providers:byKind,modelsByStatus:byStatus,authorizedProviders:Number(authorized),budget:{activeReservations:Number(activeRes.c),activeReservedTokens:Number(activeRes.s)},providerCooldowns:provCd,policies:Object.keys(POLICY_KINDS),chains:{opencode:CHAIN,claude:["subscription(opencode-go)","free(openrouter)","free(groq)","other"]},rankingDefault:"provider-first",blocked:{claudeAdapter:"claude_engine_not_implemented_productively",gatewayAnthropicLocal:"isolated-minimal-implemented-contract-test-only",grants:"blocked (sin callback humano→hook)",sandboxBwrap:"blocked (sandbox_not_implemented)"},catalogIsNotAvailability:true,costUnknownNeverSelected:true,provenance:"runtime"};
+  return {stateDir:explicitReal,stateSource:_nativeState.source,providers:byKind,modelsByStatus:byStatus,authorizedProviders:Number(authorized),budget:{activeReservations:Number(activeRes.c),activeReservedTokens:Number(activeRes.s)},providerCooldowns:provCd,policies:Object.keys(POLICY_KINDS),chains:{opencode:CHAIN,claude:["subscription(opencode-go)","free(openrouter)","free(groq)","other"]},rankingDefault:"provider-first",blocked:{claudeAdapter:"implemented-gated (gateway+credencial+sandbox obligatorios)",gatewayAnthropicLocal:"implemented",grants:"blocked (sin callback humano→hook)",sandboxBwrap:"implemented for delegate/audit Claude routes (bwrap); loopback-only is NOT network isolation"},catalogIsNotAvailability:true,costUnknownNeverSelected:true,provenance:"runtime"};
  }
  if(name==="discover_catalog"){
   let output=typeof args.output==="string"?args.output:undefined;

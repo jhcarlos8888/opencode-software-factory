@@ -27,15 +27,11 @@ import {runClaudeViaAdapter,validateLoopbackGatewayUrl,modelIdentityMatches} fro
 //  - audit_get_run: consulta del run persistido (procedencia runtime).
 // La política source-only se mantiene; el orquestador rechaza sandbox
 // (sandbox_not_implemented) por diseño — no se elude.
-const ACTIVE_STATE_ROOT=resolve(join(homedir(),".local","state","opencode-software-factory"));
-const explicitStateDir=process.env.FACTORY_STATE_DIR?resolve(process.env.FACTORY_STATE_DIR):null;
-if(!explicitStateDir)throw Error("FACTORY_STATE_DIR debe definirse explícitamente con un directorio aislado; audit se niega a arrancar contra el estado por defecto.");
-mkdirSync(explicitStateDir,{recursive:true,mode:0o700});
-const explicitReal=realpathSync(explicitStateDir);
-if(explicitReal!==explicitStateDir)throw Error("FACTORY_STATE_DIR contiene enlaces simbólicos; se exige ruta canónica (fail-closed).");
-const activeReal=(()=>{try{return realpathSync(ACTIVE_STATE_ROOT);}catch{return ACTIVE_STATE_ROOT;}})();
-const SEP=resolve("/");
-if(explicitReal===activeReal||explicitReal.startsWith(activeReal+SEP)||activeReal.startsWith(explicitReal+SEP))throw Error("FACTORY_STATE_DIR se solapa con el estado activo de la fábrica; audit se niega (fail-closed).");
+// Misión III §1: estado nativo unificado (FACTORY_NATIVE_STATE_DIR > FACTORY_STATE_DIR).
+import {resolveNativeStateDir} from "./state-dir.mjs";
+const _nativeState=resolveNativeStateDir()!;
+const explicitStateDir=_nativeState.dir;
+const explicitReal=_nativeState.dir;
 const famrDbPath=join(explicitReal,"control-center","control-center.sqlite");
 const {getFactoryDatabase,createExecutionRecords,updateExecutionRun,updateExecutionAgent,appendExecutionAgent,getExecutionSnapshot,listAssignments}=await import("../../control-center/src/api/database.js");
 const {runSecurityAuditOrchestrator}=await import("../../control-center/src/api/security-audit-orchestrator.js");
