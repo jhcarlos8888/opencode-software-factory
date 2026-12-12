@@ -143,6 +143,15 @@ FACTORY_GATEWAY_TOKEN='<token-que-tu-generas>' scripts/run-factory-gateway.sh
 
 El launcher aplica valores por defecto seguros (solo OpenRouter, registro obligatorio, estado canónico en `~/.local/state/factory-gateway`) y rechaza secretos sin permisos 600. Sin credencial de ejecución válida por request, el gateway falla cerrado aunque conozcas el token global.
 
+La carga de secretos es **estricta y por datos**: el launcher jamás usa `source` ni evalúa shell; valida propiedad/modo/sin-symlinks, lista cerrada de variables y charset de valores, e inyecta solo los proveedores habilitados (`FACTORY_PROVIDER_KEY_APMIX` se conserva deshabilitada y nunca se inyecta). `FACTORY_GATEWAY_DRY_RUN=1` lista solo nombres. La vía operativa recomendada es el lanzador de la fábrica:
+
+```bash
+scripts/factory-claude.sh init            # estado + token local 0600 (nunca impreso)
+scripts/factory-claude.sh gateway start   # o stop | status
+scripts/factory-claude.sh start           # Claude Code con este plugin (nunca unsandboxed por herencia)
+scripts/factory-claude.sh doctor          # diagnóstico sin inferencia
+```
+
 ## Instalación reversible
 
 El builder genera `native/dist/factory` y `native/dist/.claude-plugin/marketplace.json`. Actualmente no se distribuye como paquete publicado en el marketplace oficial. La instalación persistente local requiere autorización del operador y su ciclo completo (instalar → usar → actualizar → desinstalar) aún debe certificarse en un perfil aislado.
@@ -167,6 +176,8 @@ claude plugin marketplace remove factory-local
 ```
 
 La desinstalación no borra el estado histórico, el estado FAMR canónico ni el servicio original. Si instalaste con otro scope, usa el mismo scope al retirar. La sesión temporal con --plugin-dir no requiere desinstalación.
+
+**Verificado 2026-12-12 en un HOME temporal**: el ciclo completo `marketplace add` → `install` → `list` (habilitado) → `update` → `uninstall --keep-data` → `marketplace remove` funcionó, y `claude plugin details` reporta 35 skills, 7 agentes, 2 hooks y 6 MCP. La instalación persistente en tu HOME real no se ejecutó automáticamente: es tu decisión (ver [Misión III](docs/claude-native-factory/16-mision-iii.md)).
 
 ## Comandos de Claude Code
 
@@ -212,6 +223,8 @@ Los comandos conversacionales consumen la cuota normal de la sesión Claude si e
 | cloud-arbiter | Consolidación y discrepancias |
 
 Sus definiciones nativas están en `native/plugin/agents/`. Heredan el modelo de la sesión y utilizan MCP de lectura (build también planner). No inventan resultados de shell ni modificaciones. El delegador permite una ruta separada de especialistas con asignación persistida y gates del operador. No es obligatorio usar todo el roster por tarea.
+
+Asignaciones productivas canónicas preservadas (desde el Control Center original, aplicadas por el canal humano `models.py` con doble hash): architect/reviewer/cloud-arbiter → claude `glm-5.3`; build/implementer/reverse/tester → opencode `opencode-go/deepseek-v4.1-flash` (todos workspace-write/automatic). El perfil `economic` (OpenRouter Ember gratuito para los especialistas compatibles; implementer excluido por ser rol de escritura) es **solo de evaluación, no productivo**: aplicarlo exige el comando humano de perfil. Hallazgo: la delegación Claude real es de solo lectura por diseño; un implementer Claude con grant de escritura es bloqueado por la ruta.
 
 ## Skills y MCP
 
@@ -276,11 +289,11 @@ FAMR no vende modelos ni incluye una suscripción. Cada proveedor tiene sus prop
 | Proveedor | Estado real |
 | --- | --- |
 | OpenRouter | **Elegible**: `meta/muse-ember-1.1:free` con precio 0/0 reverificado en vivo, tools e identidad verificadas, benchmark ligero 3/3. Solo datos públicos |
-| Groq | **Deshabilitado** en el registro: transporte/tools OK, pero TPM free insuficiente y auxiliares del CLI no reconciliables. No usar como primario Claude |
+| Groq | **Deshabilitado** en el registro: TPM free insuficiente para el motor Claude; vía OpenCode los `gpt-oss-*` fallan con herramientas (`search` not in request.tools) y `qwen3.8-27b` excede su ITPM gratuito; solo single-shot sin herramientas verificado. No usar como primario Claude |
 | NVIDIA | **No habilitado**: sus términos gratuitos son solo de evaluación; producción prohibida en free tier. Clave aprovisionada ≠ autorización de inferencia |
-| OpenCode Go | Suscripción del operador (vía OpenCode auxiliar); preservar cuota y saldo adicional desactivado. Sin API pública de cuota: control por ledger local de reservas |
+| OpenCode Go | Suscripción del operador (vía OpenCode auxiliar); preservar cuota y saldo adicional desactivado. La CLI solo ofrece estadísticas **locales** (`opencode stats`), no la cuota remota oficial: el control de consumo propio es el ledger local de reservas, que no debe confundirse con la cuota real |
 | OpenCode Free | Alternativas solo por mecanismos autorizados de OpenCode |
-| LM Studio | Opcional; el 2026-12-12 estaba apagado (sin escucha en 127.0.0.1:1234): bloqueado por disponibilidad |
+| LM Studio | Opcional y bloqueado por disponibilidad en contexto sin GUI: servidor apagado y su daemon no arranca headless (puerto 1234 sin escucha). Modelo instalado: `Qwen3-Coder-30B-A3B-Instruct` GGUF Q4_K_M (~18 GiB) sobre 60 GiB RAM + Intel Arc A770 (offload parcial viable). Sin descargas; lo inicia el operador en su sesión gráfica si lo desea |
 
 Los candidatos Groq observados en catálogo (`openai/gpt-oss-120b`, `openai/gpt-oss-20b`, `qwen/qwen3.8-27b`) no constituyen ranking medido ni garantía. Nunca activar modelos con precio, cuota, gratuidad o privacidad no verificadas, ni habilitar "Use Balance" o consumo de pago sin autorización expresa.
 
@@ -335,7 +348,8 @@ Guarda propuestas y exportaciones fuera del repositorio público. Para aplicar u
 
 - **Dentro de Claude Code:** `/factory:doctor` (capacidades y bloqueos reales por servidor, incluye router), `/factory:status`, `/factory:quota`, `/factory:usage`.
 - **Desde terminal:** `python3 native/models.py quota-view --state-dir "$STATE"` y `decisions-view` muestran consumo, cooldowns, decisiones e intentos persistidos sin inferencia.
-- **Gateway:** arranque con `scripts/run-factory-gateway.sh`, salud en `GET /healthz` (loopback). Un `403` por credencial ausente/revocada con registro presente es comportamiento fail-closed correcto, no una caída.
+- **Gateway:** arranque con `scripts/run-factory-gateway.sh` o `scripts/factory-claude.sh gateway start`, salud en `GET /healthz` (loopback). Un `403` por credencial ausente/revocada con registro presente es comportamiento fail-closed correcto, no una caída.
+- **Estado unificado:** gateway, ledger/MCP, delegador, router y auditor comparten **una** SQLite vía un resolver único (`FACTORY_NATIVE_STATE_DIR` > `FACTORY_GATEWAY_STATE_DIR` > `FACTORY_STATE_DIR`); `/healthz` y `router_status` reportan `stateDir`/`stateSource`/`dbPath`. Solape o estado no canónico ⇒ fail-closed, jamás dos bases silenciosas.
 - **Errores frecuentes honestos:** `429 rate_limit_exceeded` (cuota del proveedor: aplica cooldown automático), identidad observada distinta a la autorizada (502, no se entrega contenido), uso no reportado por el upstream (502 + `settled_unknown`, jamás se inventa 0/0).
 
 ## Seguridad y certificación
@@ -345,6 +359,7 @@ Guarda propuestas y exportaciones fuera del repositorio público. Para aplicar u
 - La identidad, el consumo y todo resultado desconocido se reconcilian contra las reservas del gateway (`settled_unknown` invalida el éxito, incluidos requests auxiliares).
 - La certificación distingue declared, runtime, observed, simulación y contrato. El evaluador rechaza evidencia insuficiente; un resultado CERTIFICABLE no sustituye aceptación humana.
 - No desactivar controles de permisos ni aprobar herramientas de forma global. No presentar capacidades pendientes como funcionales.
+- **Certificación por componentes (Misión III, 2026-12-12):** A núcleo funcional con un proveedor = PASS funcional (E2E real con OpenRouter gratuito); B contingencia multipro-proveedor = BLOQUEADO (un solo proveedor elegible); C auditoría/remediación = NO certificado (`audit_run_real` incomplete/provider_unavailable; certificador `BLOQUEADO`). La certificación integral **no** se declara y ASE sigue bloqueado hasta cumplir B y C.
 
 ## Validación y desarrollo
 
@@ -359,7 +374,7 @@ claude plugin validate native/dist --strict
 git diff --check
 ```
 
-Revisión de referencia (2026-12-12): **52/52** pruebas nativas, **8/8** de aprovisionamiento y dos validaciones estrictas PASS. El backend completo (`npm run verify`) es evidencia de la modalidad anterior, no aceptación productiva de la edición nativa. Actualiza estos números únicamente tras ejecutar la suite sobre el HEAD que se documenta. El README debe reflejar el estado real, no objetivos futuros.
+Revisión de referencia (2026-12-12): **56/56** pruebas nativas (incl. regresiones de Misión III y corrida con `-W error::ResourceWarning`), **8/8** de aprovisionamiento y dos validaciones estrictas PASS. El backend completo (`npm run verify`) es evidencia de la modalidad anterior, no aceptación productiva de la edición nativa. Actualiza estos números únicamente tras ejecutar la suite sobre el HEAD que se documenta. El README debe reflejar el estado real, no objetivos futuros.
 
 Estructura: `native/` (plugin, runtime, builder y tests), `control-center/` (backend y UI histórica), `scripts/` (administración, provisioner e instalador clásico), `.opencode/` (agentes, skills y comandos clásicos), `docs/` (manuales, arquitectura y evidencia).
 
@@ -379,6 +394,7 @@ No es necesario desplegar, desinstalar ni migrar la base de datos del Control Ce
 - [Delegación Claude real y proveedores](docs/claude-native-factory/13-fase-b-claude-real-y-famr.md)
 - [Fase I–II: identidad, uso, presupuesto, sandbox, secretos](docs/claude-native-factory/14-fase-i-ii.md)
 - [Fases III–VII: contingencia, benchmark, E2E, instalación, ASE](docs/claude-native-factory/15-mision-ii-fases-iii-vii.md)
+- [Misión III: estado unificado, instalación, especialistas, certificación por componentes](docs/claude-native-factory/16-mision-iii.md)
 - [Backlog de ingeniería adaptativa ASE](docs/claude-native-factory/06-backlog-ase.md)
 - [Licencia](LICENSE)
 
