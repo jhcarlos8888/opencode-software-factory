@@ -591,6 +591,14 @@ def cmd_routes(args):
                 prov = providers.get(m["providerId"], {})
                 hits.append({"exactId": exact, "modelStatus": m["status"], "providerId": m["providerId"], "providerEnabled": bool(prov.get("enabled"))})
         return hits
+    def verdict(model_id):
+        # Misión V §2: veredicto honesto por capa — jamás presentar una
+        # asignación declarada como ruta ejecutable sin registro habilitado.
+        if not model_id: return "sin-modelo"
+        hits = registry_status(model_id)
+        if not hits: return "sin-registro"
+        if any(h["providerEnabled"] and h["modelStatus"] == "active" for h in hits): return "ejecutable"
+        return "registrado-deshabilitado"
     matrix = []
     for a in asg:
         agent = a["agentId"]
@@ -600,6 +608,11 @@ def cmd_routes(args):
             "runtimePref": prefs.get(agent),
             "profiles": {name: prof.get("assignments", {}).get(agent) for name, prof in profiles.items() if isinstance(prof, dict) and agent in (prof.get("assignments") or {})},
             "registry": registry_status(a["modelId"]),
+            "assignmentVerdict": verdict(a["modelId"]),
+            "runtimeVerdict": verdict((prefs.get(agent) or {}).get("preferredModels", [None])[0] if (prefs.get(agent) or {}).get("preferredModels") else None),
+            "assignmentLayerNote": ("Ruta Claude nativa: los agentes del plugin usan model: inherit (sesión coordinadora); la asignación es declarativa y no fija el modelo ejecutado."
+                if a["engine"] == "claude" else
+                "Ruta OpenCode: solo ejecutable mediante el ejecutor OpenCode con su proveedor autenticado; no es una ruta del gateway FAMR."),
         })
     print(json.dumps({"routes": matrix, "profilesAvailable": sorted(profiles), "note": "Asignación ≠ habilitación: una ruta solo es ejecutable si su proveedor/modelo está enabled/active en el registro y la credencial la autoriza. Esta vista no modifica estado."}, indent=2, ensure_ascii=False))
 

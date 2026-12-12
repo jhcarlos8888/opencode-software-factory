@@ -1450,6 +1450,8 @@ console.log(JSON.stringify(res));
             self.assertEqual([r["agentId"] for r in routes["routes"]],["architect"])
             self.assertEqual(routes["routes"][0]["assignment"]["modelId"],"glm-5.3")
             self.assertEqual(routes["routes"][0]["registry"],[])  # sin fila en registro FAMR: ruta no ejecutable por gateway
+            self.assertEqual(routes["routes"][0]["assignmentVerdict"],"sin-registro")  # MV §2: declarada != ejecutable
+            self.assertIn("inherit",routes["routes"][0]["assignmentLayerNote"])
             for row in routes["routes"]:
                 self.assertIn("assignment",row); self.assertIn("registry",row)
             self.assertIn("note",routes)

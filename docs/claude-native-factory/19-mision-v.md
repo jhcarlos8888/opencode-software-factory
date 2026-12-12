@@ -1,0 +1,74 @@
+# Misión V — Estabilización RC
+
+## §1 Seguridad y corrección de rutas (commit `4be8409`)
+
+- **Precedencia crítica del planificador**: `fullTeam`, la instrucción de
+  participación de los siete agentes (`requiresFullTeamInstructions`) o una
+  auditoría integral de seguridad (`securityOperation.kind = "full_audit"`)
+  anulan `mode=quick`. La salida expone `requestedMode` y `criticalPrecedence`;
+  el roster calculado se conserva completo. Regresión cubierta: el caso
+  «auditoría integral + equipo completo + quick» ya no se reduce al arquitecto.
+- **Contención canónica (auditor)**: `browser_take_screenshot` valida el
+  destino con `canonicalInside` (ancestro existente real resuelto), no con la
+  forma léxica; un directorio simbólico que apunta fuera del proyecto se
+  deniega. Las rutas REA de la herramienta completa se escanean recursivamente
+  (profundidad ≤ 3, también dentro de `context`/`targets` anidados).
+- **REA-lite endurecido**: symlinks dentro del artefacto que apuntan fuera de
+  la raíz autorizada se rechazan (profundidad ≤ 6, ≤ 5000 entradas); el proceso
+  REA corre en su propio grupo (`detached`, cwd = raíz) y al cancelar agota se
+  mata el grupo SIGTERM → SIGKILL cerrando pipes; concurrencia acotada
+  (`FACTORY_REA_MAX_CONCURRENT`, defecto 2, rango 1–4) con rechazo explícito
+  «ocupado»; la evidencia redacta la raíz absoluta y el home; `exitCode != 0`,
+  timeout o truncado devuelven `isError: true` además de `error` en la
+  evidencia. Las peticiones stdio se procesan en paralelo acotado y se
+  correlacionan por id.
+- **Playwright offline**: el lanzador ya no usa `npx -y` (podía descargar).
+  Resuelve `@playwright/mcp@0.0.78` solo desde instalaciones locales
+  verificadas por versión exacta (caché `~/.npm/_npx`, instalación global o
+  `FACTORY_PLAYWRIGHT_MCP_DIR`) y ejecuta su `cli.js` con `node`; si no existe,
+  falla cerrado con la acción humana necesaria. El dry-run añade `mcpEntry`.
+- **Sin advertencias de recursos**: la suite pasa también con
+  `-W error::ResourceWarning` (procesos de test terminados con
+  wait + cierre de pipes).
+
+## §2 Coherencia de rutas de modelo — tres capas, sin confundirlas
+
+`models.py routes` cruza cuatro capas por especialista. Desde la Misión V §2
+cada ruta expone veredictos derivados honestos, calculados de la evidencia
+real del registro:
+
+| Campo | Significado |
+|---|---|
+| `assignmentVerdict` | `ejecutable` solo si existe fila de registro con proveedor habilitado y modelo `active`; `registrado-deshabilitado` si la fila existe pero está deshabilitada; `sin-registro` si no existe fila |
+| `runtimeVerdict` | lo mismo para el primer modelo de `preferredModels` de la preferencia runtime (capa que consume el enrutador FAMR) |
+| `assignmentLayerNote` | explica qué significa la asignación en cada motor |
+
+Estado canónico resultante (verificado por CLI, sin cambiar ninguna
+asignación — la importación fue de solo registro, 0 cambios):
+
+- Las 7 asignaciones canónicas (`glm-5.3` ×3 en Claude;
+  `opencode-go/deepseek-v4.1-flash` ×4 en OpenCode) quedaron registradas como
+  filas **deshabilitadas** (`claude-suscripcion/glm-5.3`,
+  `opencode-go/deepseek-v4.1-flash`, `opencode-go/deepseek-v4-pro`): son
+  declaraciones, NO rutas ejecutables del gateway.
+- En la ruta Claude nativa los agentes del plugin declaran `model: inherit`:
+  ejecutan con el modelo de la sesión coordinadora. La asignación `glm-5.3`
+  no fija el modelo ejecutado; presentarla como ruta efectiva sería falso.
+- Las asignaciones `opencode-go/*` solo pueden ejecutarse mediante el
+  ejecutor OpenCode con su autenticación propia (OpenCode Go es proveedor
+  integrado de OpenCode; la configuración global del operador lo usa). Nunca
+  pasan por el gateway FAMR.
+- La capa runtime (preferencias `router_agent_prefs`) sí es ejecutable por
+  FAMR cuando su modelo está habilitado: en el estado canónico,
+  `openrouter/meta/muse-ember-1.1:free` para seis especialistas; la excepción
+  honesta es `implementer`, cuya preferencia runtime apunta a
+  `opencode-go/deepseek-v4.1-flash` (`registrado-deshabilitado` en FAMR).
+- Los perfiles `economic`/`balanced`/`premium` están guardados, no aplicados
+  como selección viva; `premium` sigue **no habilitado** (exige habilitación
+  económica explícita del operador, fuera de esta misión).
+- La cuarta capa, delegación del coordinador (selector de modelo de la
+  interfaz), es independiente de las tres anteriores y no la gobiernan las
+  asignaciones ni las preferencias.
+
+Regla permanente: **asignación ≠ habilitación ≠ ejecución observada**. Ninguna
+documentación debe presentar una asignación declarada como ruta ejecutable.
