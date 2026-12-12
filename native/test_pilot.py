@@ -575,6 +575,50 @@ class Pilot(unittest.TestCase):
             self.assertIn("reversión aplicada",revert.stdout)
             restored=rpc("ledger.mjs",[tool(1,"get_model_config",{})],ROOT,env)
             self.assertEqual(body(restored[0])["assignments"][0]["modelId"],snapshot_model)
+    def test_catalog_and_migration(self):
+        with tempfile.TemporaryDirectory() as d:
+            # B4: fixture de la fábrica ORIGINAL (solo tablas necesarias) -> migración RO selectiva
+            orig=os.path.join(d,"original.sqlite")
+            odb=sqlite3.connect(orig)
+            odb.executescript("CREATE TABLE favorite_models(engine TEXT,provider TEXT,model_id TEXT,tier TEXT,updated_at TEXT NOT NULL); CREATE TABLE agent_assignments(agent_id TEXT PRIMARY KEY,engine TEXT,model_id TEXT,permission_mode TEXT,permission_profile TEXT,enabled INTEGER,updated_at TEXT NOT NULL);")
+            odb.execute("INSERT INTO favorite_models VALUES ('claude','opencode-go','glm-5.3','premium','2026-01-01')")
+            odb.execute("INSERT INTO favorite_models VALUES ('opencode','opencode-go','deepseek-v4.1-flash','economy','2026-01-01')")
+            odb.execute("INSERT INTO agent_assignments VALUES ('architect','claude','glm-5.3','manual','read-only',1,'2026-01-01')")
+            odb.execute("INSERT INTO agent_assignments VALUES ('build','opencode','opencode-go/deepseek-v4.1-flash','manual','read-only',1,'2026-01-01')")
+            odb.commit(); before=list(odb.execute("SELECT * FROM favorite_models ORDER BY model_id")); odb.close()
+            mig=os.path.join(d,"migracion.json")
+            mr=subprocess.run([sys.executable,str(ROOT/"models.py"),"migrate-from-original","--db",orig,"--out",mig],capture_output=True,text=True,timeout=30)
+            self.assertEqual(mr.returncode,0,mr.stderr)
+            payload=json.loads(pathlib.Path(mig).read_text())
+            self.assertEqual(payload["source"],"factory-original-read-only")
+            self.assertEqual(len(payload["favorites"]),2); self.assertEqual(len(payload["assignments"]),2)
+            self.assertNotIn("profiles",payload)  # migración selectiva: solo favoritos/asignaciones autorizadas
+            odb=sqlite3.connect(orig); after=list(odb.execute("SELECT * FROM favorite_models ORDER BY model_id")); odb.close()
+            self.assertEqual(before,after)  # original intacto (lectura RO)
+            # Importación a la BD nativa aislada vía preview+hash (nunca directa sobre la original)
+            env=dict(os.environ,FACTORY_STATE_DIR=d)
+            rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Migración"})],ROOT,env)  # inicializa BD nativa
+            import re as _re
+            pv=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",mig],capture_output=True,text=True,timeout=30)
+            hh=_re.search(r"configHash=([0-9a-f]{64})",pv.stdout).group(1)
+            ap=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",mig,"--apply","--expect-hash",hh],capture_output=True,text=True,timeout=30)
+            self.assertEqual(ap.returncode,0,ap.stdout+ap.stderr)
+            cfg=rpc("ledger.mjs",[tool(1,"get_model_config",{})],ROOT,env); cfgB=body(cfg[0])
+            self.assertEqual({f["modelId"] for f in cfgB["favorites"]},{"glm-5.3","deepseek-v4.1-flash"})
+            self.assertEqual({a["agentId"] for a in cfgB["assignments"]},{"architect","build"})
+            # B5: catálogo con binario `opencode` FALSO controlado (sin inferencia): declarado + caché
+            bindir=pathlib.Path(d,"bin"); bindir.mkdir()
+            fake=bindir/"opencode"; fake.write_text("#!/bin/sh\necho opencode-go/fake-model-1\n"); fake.chmod(0o755)
+            envcat=dict(os.environ,PATH=str(bindir)+os.pathsep+os.environ["PATH"])
+            cat=subprocess.run([sys.executable,str(ROOT/"models.py"),"catalog","--state-dir",d],capture_output=True,text=True,timeout=30,env=envcat)
+            self.assertEqual(cat.returncode,0,cat.stderr); self.assertIn("fake-model-1",cat.stdout); self.assertIn("NO demuestra cuota",cat.stdout)
+            cache=json.loads(pathlib.Path(d,"model-catalog.json").read_text())
+            self.assertEqual(cache["kind"],"declared-not-probed")
+            fake.write_text("#!/bin/sh\necho opencode-go/fake-model-2\n"); fake.chmod(0o755)
+            cat2=subprocess.run([sys.executable,str(ROOT/"models.py"),"catalog","--state-dir",d],capture_output=True,text=True,timeout=30,env=envcat)
+            self.assertIn("fake-model-1",cat2.stdout); self.assertNotIn("fake-model-2",cat2.stdout)  # caché sin refresh
+            cat3=subprocess.run([sys.executable,str(ROOT/"models.py"),"catalog","--state-dir",d,"--refresh"],capture_output=True,text=True,timeout=30,env=envcat)
+            self.assertIn("fake-model-2",cat3.stdout)  # refresh explícito
     def test_audit_simulation(self):
         with tempfile.TemporaryDirectory() as d:
             env=dict(os.environ,FACTORY_STATE_DIR=d)
