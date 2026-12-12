@@ -4,7 +4,7 @@ Plugin `factory` para Claude Code (marketplace local `factory-local`, instalaci�
 
 ## Qué hay aquí
 
-- `plugin/` — fuente del plugin: 7 agentes consultivos, 19 comandos `/factory:*`, 3 skills invocables (`plan`, `status`, `workflow`) + 13 skills de referencia preservadas, 6 servidores MCP (`filesystem`, `planner`, `ledger`, `delegate`, `audit`, `router`), hooks del auditor determinista.
+- `plugin/` — fuente del plugin: 7 agentes consultivos, 19 comandos `/factory:*`, 3 skills invocables (`plan`, `status`, `workflow`) + 13 skills de referencia preservadas, 8 servidores MCP declarados (6 internos: `filesystem`, `planner`, `ledger`, `delegate`, `audit`, `router`; 2 externos oficiales: `context7`, `playwright` — REA va por CLI oficial, ver `../docs/claude-native-factory/17-mision-iii-paridad-mcp.md`), hooks del auditor determinista.
 - `runtime/` — servidores MCP y gateway FAMR (TypeScript compilado por el builder): identidad upstream auténtica validada pre-entrega, consumo desconocido ⇒ error jamás 0/0, política vinculante por credencial con reserva atómica, sandbox bwrap obligatorio en ruta Claude real.
 - `build.py` — empaqueta `dist/factory` + marketplace (rechaza sobrescribir artefacto existente).
 - `models.py` — CLI **humana** de administración (export/import con doble hash, proveedores, cuotas, grants sandbox, tokens gateway). Ningún MCP la invoca.

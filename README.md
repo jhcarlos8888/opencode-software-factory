@@ -240,8 +240,12 @@ Se consultan como referencia; no conceden permisos adicionales ni garantizan que
 | delegate | Preparación y ejecución condicionada de especialistas (OpenCode auxiliar y Claude vía gateway, ambos con gates) |
 | audit | Auditoría, remediación, validadores y certificación |
 | router | Registro FAMR, decisiones, elegibilidad, consumo y diagnóstico |
+| context7 (externo oficial) | Documentación vigente de librerías/APIs bajo demanda (architect, build, implementer, reviewer, reverse, tester) |
+| playwright (externo oficial) | Navegación e inspección en perfil aislado (tester, implementer, reviewer); acciones con efectos tras aprobación |
 
 El manifiesto MCP es `native/plugin/.mcp.json`. Los servidores se empaquetan en `native/dist/factory/runtime/`; el estado ledger/delegate/audit/router de sesión se configura en `${CLAUDE_PLUGIN_DATA}/ledger-state`. Usa el directorio efectivo reportado por doctor, no el del panel anterior.
+
+**Paridad MCP (Misión III adicional, 2026-12-12):** Context7 y Playwright están integrados y certificados con evidencia en sesión real (coordinador y subagentes; ver coste de esquemas y límites en [17-mision-iii-paridad-mcp.md](docs/claude-native-factory/17-mision-iii-paridad-mcp.md)). REA se integra por su CLI oficial + skill preservada (reverse/architect): su MCP de 170 herramientas mide ~489k tokens de esquemas (inviable como base) y la vía por-agente no despachó en sesión real; el Auditor ya clasifica sus 170 herramientas si el operador lo registra en su scope. Playwright usa perfil aislado y binario fijado del caché local; el Auditor determinista clasifica cada herramienta externa (allow/ask/deny explícitos, fail-closed ante desconocidas; `browser_run_code_unsafe` denegado siempre). Dentro de hijos delegados en sandbox, Context7 va adjunto pero su despacho por el modelo hijo **no** está certificado (frontera documentada).
 
 ## Flujo de trabajo
 
@@ -395,6 +399,7 @@ No es necesario desplegar, desinstalar ni migrar la base de datos del Control Ce
 - [Fase I–II: identidad, uso, presupuesto, sandbox, secretos](docs/claude-native-factory/14-fase-i-ii.md)
 - [Fases III–VII: contingencia, benchmark, E2E, instalación, ASE](docs/claude-native-factory/15-mision-ii-fases-iii-vii.md)
 - [Misión III: estado unificado, instalación, especialistas, certificación por componentes](docs/claude-native-factory/16-mision-iii.md)
+- [Misión III adicional: paridad MCP Context7/Playwright/REA](docs/claude-native-factory/17-mision-iii-paridad-mcp.md)
 - [Backlog de ingeniería adaptativa ASE](docs/claude-native-factory/06-backlog-ase.md)
 - [Licencia](LICENSE)
 
