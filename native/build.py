@@ -45,6 +45,8 @@ def main():
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/ledger.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"ledger.mjs")],check=True)
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/auditor-hook.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"auditor-hook.mjs")],check=True)
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/router.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"router.mjs")],check=True)
+        subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/claude-adapter.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"claude-adapter.mjs")],check=True)
+        subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/gateway.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"gateway.mjs")],check=True)
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/delegate.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"delegate.mjs")],check=True)
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/auditor-receipt.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"auditor-receipt.mjs")],check=True)
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/audit.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"audit.mjs"),

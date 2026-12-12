@@ -21,7 +21,7 @@ class Pilot(unittest.TestCase):
         self.assertEqual(len(inv["skills"]),13)
         for k,v in inv["sha256"].items(): self.assertEqual(hashlib.sha256((PLUGIN/k).read_bytes()).hexdigest(),v)
         self.assertEqual(len(list((PLUGIN/"agents").glob("*.md"))),7)
-        self.assertEqual(sorted(p.name for p in (PLUGIN/"commands").glob("*.md")),["assign.md","benchmark.md","build.md","certify.md","config.md","doctor.md","favorites.md","models.md","profile.md","providers.md","quota.md","resume.md","reverse.md","review.md","router.md","security.md","test.md","usage.md"])
+        self.assertEqual(sorted(p.name for p in (PLUGIN/"commands").glob("*.md")),["assign.md","benchmark.md","build.md","certify.md","config.md","doctor.md","favorites.md","gateway.md","models.md","profile.md","providers.md","quota.md","resume.md","reverse.md","review.md","router.md","security.md","test.md","usage.md"])
         for skill in ("plan","status","workflow"): self.assertTrue((PLUGIN/"skills"/skill/"SKILL.md").is_file())
         hooks=json.loads((PLUGIN/"hooks"/"hooks.json").read_text())
         pre=hooks["hooks"]["PreToolUse"][0]
@@ -653,83 +653,208 @@ class Pilot(unittest.TestCase):
         import re as _re
         with tempfile.TemporaryDirectory() as d:
             env=dict(os.environ,FACTORY_STATE_DIR=d)
-            rpc("ledger.mjs",[tool(1,"create_task",{"objective":"FAMR"})],ROOT,env)  # BD nativa
-            # Descubrimiento DECLARADO con fixture (sin inferencia): ids multiproveedor reales
-            fixture="opencode-go/deepseek-v4.1-flash\nopencode-go/glm-5.3-flash\nopenrouter/meta/muse-ember-1.1:free\ngroq/openai/gpt-oss-120b\nnvidia/z-ai/glm-5.3-flash\nlmstudio/qwen-local\n\nbasura-sin-provider\n"
-            disc=rpc("router.mjs",[tool(1,"discover_catalog",{"output":fixture})],ROOT,env)
-            dsc=body(disc[0]); self.assertEqual(dsc["models"],6); self.assertGreaterEqual(dsc["providers"],5); self.assertEqual(dsc["skipped"],1)
-            st=rpc("router.mjs",[tool(1,"router_status",{})],ROOT,env); stb=body(st[0])
-            self.assertEqual(stb["authorizedProviders"],0)  # descubierto ≠ autorizado
-            self.assertEqual(stb["blocked"]["claudeAdapter"],"claude_engine_not_implemented_productively")
-            self.assertIn("gatewayAnthropicLocal",stb["blocked"])
-            # Autorización humana: registro+prefs vía models.py (preview + AMBOS hashes)
+            rpc("ledger.mjs",[tool(1,"create_task",{"objective":"FAMR2"})],ROOT,env)
+            fixture="opencode-go/deepseek-v4.1-flash\nopenrouter/meta/muse-ember-1.1:free\ngroq/openai/gpt-oss-120b\nnvidia/z-ai/glm-5.3-flash\nlmstudio/qwen-local\n"
+            disc=body(rpc("router.mjs",[tool(1,"discover_catalog",{"output":fixture})],ROOT,env)[0])
+            self.assertEqual(disc["models"],5)
+            elig={"priceVerifiedAt":"2026-12-01","toolsVerified":True,"privacyReviewed":True,"termsReviewed":True}
             payload={"version":1,"favorites":[],"assignments":[],
              "providers":[
               {"providerId":"opencode-go","harness":"opencode","kind":"subscription","privacy":"cloud","connectionRef":"env:FAKE_GO","enabled":True},
               {"providerId":"groq","harness":"opencode","kind":"free","privacy":"cloud","connectionRef":"env:FAKE_GROQ","enabled":True},
               {"providerId":"openrouter","harness":"opencode","kind":"free","privacy":"cloud","connectionRef":"env:FAKE_OR","enabled":True},
+              {"providerId":"nvidia","harness":"opencode","kind":"free","privacy":"cloud","connectionRef":"env:FAKE_NV","enabled":True},
               {"providerId":"lmstudio","harness":"opencode","kind":"local","privacy":"local","connectionRef":"local:lmstudio","enabled":True}],
              "models":[
-              {"providerId":"opencode-go","modelId":"deepseek-v4.1-flash","exactId":"opencode-go/deepseek-v4.1-flash","costClass":"known","costInputPer1M":0.1,"costOutputPer1M":0.2,"quotaKind":"unknown","capabilities":{"tools":True}},
-              {"providerId":"groq","modelId":"openai/gpt-oss-120b","exactId":"groq/openai/gpt-oss-120b","costClass":"free","quotaKind":"unknown","capabilities":{}},
-              {"providerId":"openrouter","modelId":"meta/muse-ember-1.1:free","exactId":"openrouter/meta/muse-ember-1.1:free","costClass":"free","quotaKind":"unknown","capabilities":{"tools":True}},
-              {"providerId":"lmstudio","modelId":"qwen-local","exactId":"lmstudio/qwen-local","costClass":"free","quotaKind":"unknown","capabilities":{}}],
-             "agentPrefs":[{"agentId":"architect","preferredEngine":"opencode","preferredModels":["groq/openai/gpt-oss-120b","openrouter/meta/muse-ember-1.1:free"],"providerPolicy":"subscription+free","privacyRequired":"cloud","allowProviderChange":True,"allowEngineChange":False,"budget":{"maxTokensPerRun":5000}}]}
+              {"providerId":"opencode-go","modelId":"deepseek-v4.1-flash","exactId":"opencode-go/deepseek-v4.1-flash","costClass":"subscription","quotaKind":"unknown","capabilities":{"tools":True},"eligibility":elig},
+              {"providerId":"groq","modelId":"openai/gpt-oss-120b","exactId":"groq/openai/gpt-oss-120b","costClass":"free","quotaKind":"unknown","capabilities":{},"eligibility":elig},
+              {"providerId":"openrouter","modelId":"meta/muse-ember-1.1:free","exactId":"openrouter/meta/muse-ember-1.1:free","costClass":"free","quotaKind":"unknown","capabilities":{"tools":True},"eligibility":elig},
+              {"providerId":"nvidia","modelId":"z-ai/glm-5.3-flash","exactId":"nvidia/z-ai/glm-5.3-flash","costClass":"unknown","quotaKind":"unknown","capabilities":{}},
+              {"providerId":"lmstudio","modelId":"qwen-local","exactId":"lmstudio/qwen-local","costClass":"free","quotaKind":"unknown","capabilities":{"context":1000},"eligibility":elig}],
+             "agentPrefs":[
+              {"agentId":"architect","preferredEngine":"opencode","preferredModels":["groq/openai/gpt-oss-120b","openrouter/meta/muse-ember-1.1:free"],"providerPolicy":"subscription+free","privacyRequired":"cloud","allowProviderChange":True,"allowEngineChange":False,"budget":{"maxTokensPerRun":5000}},
+              {"agentId":"reviewer","preferredEngine":"opencode","preferredModels":["groq/openai/gpt-oss-120b"],"providerPolicy":"subscription+free","ranking":"agent-preferred-first"},
+              {"agentId":"tester","preferredEngine":"opencode","preferredModels":["lmstudio/qwen-local"],"providerPolicy":"subscription+free","privacyRequired":"local","allowProviderChange":False,"allowEngineChange":False,"minCapabilities":{"context":10}}]}
             pf=os.path.join(d,"famr.json"); pathlib.Path(pf).write_text(json.dumps(payload))
             pv=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",pf],capture_output=True,text=True,timeout=30)
+            self.assertEqual(pv.returncode,0,pv.stdout+pv.stderr)
             ch=_re.search(r"configHash=([0-9a-f]{64})",pv.stdout).group(1); ph=_re.search(r"proposalHash=([0-9a-f]{64})",pv.stdout).group(1)
             ap=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",pf,"--apply","--expect-hash",ch,"--expect-proposal-hash",ph],capture_output=True,text=True,timeout=30)
             self.assertEqual(ap.returncode,0,ap.stdout+ap.stderr)
             T="2026-12-12T00:00:00.000Z"
+            dbp=os.path.join(d,"control-center","control-center.sqlite")
+            _seq=[0]
+            def link(exact):
+                _seq[0]+=1; sess=f"sess-exec-{_seq[0]}"
+                c=sqlite3.connect(dbp)
+                c.execute("INSERT OR IGNORE INTO execution_runs (id,project_path,instructions,status,started_at,updated_at) VALUES (?,?,?,?,?,?)",(f"run-exec-{_seq[0]}",d,"FAMR","active",T,T))
+                c.execute("INSERT INTO execution_agents (id,run_id,agent_id,engine,model_id,permission_profile,status,session_id) VALUES (?,?,?,?,?,?,?,?)",(f"agent-exec-{_seq[0]}",f"run-exec-{_seq[0]}","architect","opencode",exact,"read-only","succeeded",sess))
+                c.commit(); c.close(); return sess
             def sel(agent,harness="opencode",at=T,**kw):
                 return body(rpc("router.mjs",[tool(1,"route_select",{"threadId":"t1","agentId":agent,"harness":harness,"at":at,**kw})],ROOT,env)[0])
+            def att(decision,exact,kind,at=T,**kw):
+                sess=link(exact)
+                return rpc("router.mjs",[tool(1,"route_record_attempt",{"decisionId":decision,"executorSessionId":sess,"errorKind":kind,"at":at,**kw})],ROOT,env)
+            # A5 provider-first por defecto: suscripción (deepseek) gana a preferido groq; coste desconocido (nvidia) jamás
             s1=sel("architect",budgetTokens=1000)
-            self.assertEqual(s1["status"],"selected"); self.assertEqual(s1["selected"]["exactId"],"groq/openai/gpt-oss-120b")  # preferido > cadena
-            first_decision=s1["decisionId"]
-            # 429 + Retry-After → cooldown determinista; siguiente selección salta al 2º preferido
-            att=body(rpc("router.mjs",[tool(1,"route_record_attempt",{"providerId":"groq","modelId":"openai/gpt-oss-120b","errorKind":"http_429","httpStatus":429,"retryAfterSeconds":300,"at":T})],ROOT,env)[0])
-            self.assertEqual(att["action"],"cooldown"); self.assertFalse(att["consumptionKnown"])
-            s2=sel("architect",at="2026-12-12T00:01:00.000Z",budgetTokens=1000)
-            self.assertEqual(s2["selected"]["exactId"],"openrouter/meta/muse-ember-1.1:free")
-            # Agotamiento → cooldown largo; la cadena pone suscripción antes que local
-            rpc("router.mjs",[tool(1,"route_record_attempt",{"providerId":"openrouter","modelId":"meta/muse-ember-1.1:free","errorKind":"quota_exhausted","at":T})],ROOT,env)
-            s3=sel("architect",at="2026-12-12T00:02:00.000Z",budgetTokens=1000)
-            self.assertEqual(s3["selected"]["exactId"],"opencode-go/deepseek-v4.1-flash")
-            # Cambio de precio → coste desconocido + cooldown; con presupuesto cae a local
-            rpc("router.mjs",[tool(1,"route_record_attempt",{"providerId":"opencode-go","modelId":"deepseek-v4.1-flash","errorKind":"price_changed","at":T})],ROOT,env)
-            s4=sel("architect",at="2026-12-12T00:03:00.000Z",budgetTokens=1000)
+            self.assertEqual(s1["selected"]["exactId"],"opencode-go/deepseek-v4.1-flash")
+            self.assertEqual(s1["snapshot"]["ranking"],"provider-first")
+            self.assertGreater(s1["snapshot"]["exclusionReasons"].get("cost-unknown-always-excluded",0),0)
+            # A5 política personalizada persistida agent-preferred-first ⇒ groq primero
+            sr=sel("reviewer",at=T,budgetTokens=1000)
+            self.assertEqual(sr["selected"]["exactId"],"groq/openai/gpt-oss-120b")
+            # A7: telemetría SIN vínculo de ejecutor ⇒ rechazada aunque la emita un "modelo"
+            bad=rpc("router.mjs",[tool(1,"route_record_attempt",{"decisionId":s1["decisionId"],"executorSessionId":"sess-inventada","errorKind":"http_429","at":T})],ROOT,env)
+            self.assertTrue(bad[0]["result"]["isError"]); self.assertIn("rechazada",bad[0]["result"]["content"][0]["text"])
+            # Cambio de precio (vinculado) ⇒ coste desconocido permanente + cooldown
+            r=body(att(s1["decisionId"],"opencode-go/deepseek-v4.1-flash","price_changed")[0]); self.assertEqual(r["action"],"cost-unknown+cooldown")
+            s2=sel("architect",at="2026-12-12T00:10:00.000Z",budgetTokens=1000)
+            self.assertEqual(s2["selected"]["exactId"],"groq/openai/gpt-oss-120b")
+            # 429 con Retry-After a nivel MODELO ⇒ cooldown de ese modelo; salta openrouter
+            r=body(att(s2["decisionId"],"groq/openai/gpt-oss-120b","http_429",at="2026-12-12T00:10:00.000Z",httpStatus=429,retryAfterSeconds=300,scope="model")[0])
+            self.assertEqual(r["action"],"cooldown")
+            s3=sel("architect",at="2026-12-12T00:11:00.000Z",budgetTokens=1000)
+            self.assertEqual(s3["selected"]["exactId"],"openrouter/meta/muse-ember-1.1:free")
+            # Cuota agotada ⇒ alcance PROVEEDOR (cuenta/plan completo en cooldown, sin martillar sus modelos)
+            r=body(att(s3["decisionId"],"openrouter/meta/muse-ember-1.1:free","quota_exhausted",at="2026-12-12T00:11:00.000Z")[0])
+            self.assertEqual(r["action"],"provider-cooldown")
+            s4=sel("architect",at="2026-12-12T00:12:00.000Z",budgetTokens=1000)
             self.assertEqual(s4["selected"]["exactId"],"lmstudio/qwen-local")
-            # 401 → disabled (circuit breaker); sin candidatos ⇒ blocked (fail-closed)
-            rpc("router.mjs",[tool(1,"route_record_attempt",{"providerId":"lmstudio","modelId":"qwen-local","errorKind":"http_401","httpStatus":401,"at":T})],ROOT,env)
-            s5=sel("architect",at="2026-12-12T00:04:00.000Z",budgetTokens=1000)
+            # 401 ⇒ disabled; sin candidatos ⇒ blocked
+            att(s4["decisionId"],"lmstudio/qwen-local","http_401",at="2026-12-12T00:12:00.000Z",httpStatus=401)
+            s5=sel("architect",at="2026-12-12T00:13:00.000Z",budgetTokens=1000)
             self.assertEqual(s5["status"],"blocked")
-            # Sin pref (build) + harness claude: fallback de motor NO autorizado ⇒ blocked
-            s6=sel("build",harness="claude",at="2026-12-12T01:00:00.000Z",budgetTokens=1000)
-            self.assertEqual(s6["status"],"blocked"); self.assertTrue(any("fallback" in r for r in s6["blockReasons"]))
-            # Privacidad local: solo lmstudio (disabled) ⇒ blocked por privacidad/estado
-            s7=sel("architect",at="2026-12-12T02:00:00.000Z",budgetTokens=1000,privacyRequired="local")
-            self.assertEqual(s7["status"],"blocked")
-            # Capacidades mínimas: tools=true solo en openrouter/deepseek; deepseek coste desconocido ⇒ con presupuesto no; openrouter (cooldown vencido) sí
-            s8=sel("architect",at="2026-12-12T02:00:00.000Z",budgetTokens=1000,requiredCapabilities={"tools":True})
-            self.assertEqual(s8["status"],"selected"); self.assertEqual(s8["selected"]["exactId"],"openrouter/meta/muse-ember-1.1:free")
-            # Presupuesto del pref excedido ⇒ blocked aunque haya candidato
-            s9=sel("architect",at="2026-12-12T02:00:00.000Z",budgetTokens=99999)
-            self.assertEqual(s9["status"],"blocked"); self.assertTrue(any("budget-exceeded" in r for r in s9["blockReasons"]))
-            # Recuperación: reactivar disabled sin razón ⇒ error; con razón humana ⇒ ok
-            badrec=rpc("router.mjs",[tool(1,"route_recover",{"providerId":"lmstudio","modelId":"qwen-local","manualReenable":True,"at":T})],ROOT,env)
-            self.assertTrue(badrec[0]["result"]["isError"])
-            rec=body(rpc("router.mjs",[tool(1,"route_recover",{"providerId":"lmstudio","modelId":"qwen-local","manualReenable":True,"reason":"clave rotada por el operador","at":T})],ROOT,env)[0])
-            self.assertEqual(rec["modelsReenabled"],1)
-            # Snapshot histórico inmutable: la primera decisión sigue apuntando a groq
+            # A1: SIN budgetTokens el coste desconocido sigue excluido (nvidia jamás aparece)
+            s5b=sel("architect",at="2026-12-12T00:13:00.000Z")
+            self.assertEqual(s5b["status"],"blocked")
+            # A6: reactivar por MCP prohibido (un reason de modelo no es autorización humana)
+            badrec=rpc("router.mjs",[tool(1,"route_recover",{"providerId":"lmstudio","modelId":"qwen-local","manualReenable":True,"reason":"el modelo dice que ya funciona","at":T})],ROOT,env)
+            self.assertTrue(badrec[0]["result"]["isError"]); self.assertIn("recover-model",badrec[0]["result"]["content"][0]["text"])
+            # Canal humano: CLI con --reason ⇒ reactivado y auditado en router_attempts
+            rec=subprocess.run([sys.executable,str(ROOT/"models.py"),"recover-model","--state-dir",d,"--provider","lmstudio","--model","qwen-local","--reason","operador verificó la conexión local"],capture_output=True,text=True,timeout=30)
+            self.assertEqual(rec.returncode,0,rec.stdout+rec.stderr)
+            # A2+A3: tester exige local+ancla lmstudio; harness=claude por argumento NO relaja preferredEngine=opencode
+            st_=sel("tester",harness="claude",at="2026-12-12T00:14:00.000Z",budgetTokens=1000,privacyRequired="cloud")
+            self.assertEqual(st_["status"],"selected"); self.assertEqual(st_["selected"]["exactId"],"lmstudio/qwen-local")
+            self.assertEqual(st_["snapshot"]["harness"],"opencode")
+            # Conflicto de capacidades (pref context>=10 vs caps {} ) ya bloquea a tester con context>=1000 igualado al máximo
+            st2=sel("tester",at="2026-12-12T00:14:00.000Z",budgetTokens=1000,requiredCapabilities={"context":2000})
+            self.assertEqual(st2["status"],"blocked")
+            # A4: reserva transaccional — segunda selección con presupuesto excede la suma reservada
+            _c=sqlite3.connect(dbp); _c.execute("UPDATE router_models SET cooldown_until=NULL WHERE provider_id='groq'"); _c.execute("DELETE FROM router_provider_cooldowns"); _c.execute("UPDATE router_budget_reservations SET state='released'"); _c.commit(); _c.close()
+            b1=sel("architect",at="2026-12-12T01:20:00.000Z",budgetTokens=4000)
+            self.assertEqual(b1["status"],"selected"); self.assertEqual(b1["snapshot"]["budgetReserve"]["state"],"reserved")
+            b2=sel("architect",at="2026-12-12T01:20:00.000Z",budgetTokens=4000)
+            self.assertEqual(b2["status"],"blocked"); self.assertTrue(any("budget-reserved-exceeded" in x for x in b2["blockReasons"]))
+            # Liquidación vinculada con consumo desconocido ⇒ settled_unknown (jamás 0)
+            sess=link(b1["selected"]["exactId"])
+            stl=body(rpc("router.mjs",[tool(1,"route_settle_budget",{"decisionId":b1["decisionId"],"executorSessionId":sess,"at":T})],ROOT,env)[0])
+            self.assertEqual(stl["state"],"settled_unknown")
+            # Snapshot histórico: la primera decisión sigue siendo deepseek
             decs=body(rpc("router.mjs",[tool(1,"router_decisions",{"threadId":"t1","limit":50})],ROOT,env)[0])["decisions"]
-            self.assertGreaterEqual(len(decs),9)
-            first=[x for x in decs if x["id"]==first_decision][0]
-            self.assertEqual(first["selected_provider"],"groq")
-            # CLI empaquetada en el plugin (sin depender del checkout)
-            packaged=PLUGIN/"scripts"/"models.py"
-            self.assertTrue(packaged.is_file())
-            vld=subprocess.run([sys.executable,str(packaged),"validate","--file",pf],capture_output=True,text=True,timeout=30)
-            self.assertEqual(vld.returncode,0,vld.stdout+vld.stderr)
+            first=[x for x in decs if x["id"]==s1["decisionId"]][0]
+            self.assertEqual(first["selected_provider"],"opencode-go")
+            # CLI empaquetada
+            packaged=PLUGIN/"scripts"/"models.py"; self.assertTrue(packaged.is_file())
+    def test_famr_gateway_and_claude_adapter(self):
+        import socket,urllib.request,urllib.error
+        # --- Adaptador Claude: contrato con queryFn falsa (sin proveedor real) ---
+        with tempfile.TemporaryDirectory() as d:
+            mod=pathlib.Path(d,"fake-query.mjs")
+            mod.write_text("export async function queryClaudeNative(req){ if(req.prompt.includes('CANCEL')){ const e=new Error('cancelled'); throw e;} return {text:'respuesta de contrato',usage:{inputTokens:10,outputTokens:5},sessionId:'sess-contract-1',events:['message_start','message_stop'],toolsUsed:req.tools}; }\n")
+            def run_adapter(payload,env_extra=None):
+                env=dict(os.environ,FACTORY_NATIVE_CLAUDE_QUERY_MODULE=str(mod)); env.update(env_extra or {})
+                r=subprocess.run(["node",str(PLUGIN/"runtime"/"claude-adapter.mjs")],input=json.dumps(payload),text=True,capture_output=True,timeout=30,env=env,cwd=ROOT)
+                return r.returncode,(json.loads(r.stdout) if r.stdout.strip() else {})
+            code,out=run_adapter({"prompt":"hola","modelId":"anthropic/claude-sonnet-4-5","cwd":d,"permissionProfile":"read-only"})
+            self.assertEqual(code,0,out); self.assertEqual(out["sessionId"],"sess-contract-1"); self.assertEqual(out["usage"]["inputTokens"],10)
+            self.assertIn("Read",out["toolsUsed"]); self.assertNotIn("Bash",out["toolsUsed"])  # read-only
+            code,out=run_adapter({"prompt":"CANCEL","modelId":"x/y","cwd":d})
+            self.assertEqual(code,2); self.assertEqual(out["code"],"cancelled")
+            # Sin queryFn ni SDK ⇒ fail-closed not-implemented (jamás éxito fingido)
+            r=subprocess.run(["node",str(PLUGIN/"runtime"/"claude-adapter.mjs")],input=json.dumps({"prompt":"hola","modelId":"x/y","cwd":d}),text=True,capture_output=True,timeout=30,cwd=ROOT)
+            self.assertEqual(r.returncode,3); self.assertIn("claude_engine_not_implemented_productively",r.stdout)
+            # --- Gateway: upstream OpenAI-compatible FALSO local (solo contrato) ---
+            from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+            seen={}
+            class Up(BaseHTTPRequestHandler):
+                def log_message(self,*a): pass
+                def do_POST(self):
+                    body=json.loads(self.rfile.read(int(self.headers.get("content-length",0))))
+                    seen["last"]=body; seen["auth"]=self.headers.get("authorization")
+                    model=body.get("model","")
+                    if "rate" in model:
+                        self.send_response(429); self.send_header("retry-after","42"); self.end_headers(); self.wfile.write(b'{"error":"slow"}'); return
+                    if body.get("stream"):
+                        self.send_response(200); self.send_header("content-type","text/event-stream"); self.end_headers()
+                        for chunk in [{"choices":[{"delta":{"content":"hola "}}]},{"choices":[{"delta":{"content":"mundo"}}]},{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}]:
+                            self.wfile.write(("data: "+json.dumps(chunk)+"\n\n").encode())
+                        self.wfile.write(b"data: [DONE]\n\n"); return
+                    self.send_response(200); self.send_header("content-type","application/json"); self.end_headers()
+                    msg={"choices":[{"message":{"content":"respuesta upstream","tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"README.md\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":11,"completion_tokens":7}}
+                    self.wfile.write(json.dumps(msg).encode())
+            up=ThreadingHTTPServer(("127.0.0.1",0),Up); uport=up.server_address[1]
+            import threading; threading.Thread(target=up.serve_forever,daemon=True).start()
+            sock=socket.socket(); sock.bind(("127.0.0.1",0)); gport=sock.getsockname()[1]; sock.close()
+            env=dict(os.environ,FACTORY_GATEWAY_PORT=str(gport),FACTORY_GATEWAY_TOKEN="gw-test-token",FACTORY_GATEWAY_UPSTREAM_BASE=f"http://127.0.0.1:{uport}/v1",FACTORY_GATEWAY_UPSTREAM_KEY_ENV="FAKE_UP_KEY",FAKE_UP_KEY="up-secret",FACTORY_GATEWAY_MODELS="openrouter/meta/muse-ember-1.1:free,groq/openai/gpt-oss-120b,opencode/deepseek-v4.1-flash,groq/rate-model")
+            gw=subprocess.Popen(["node",str(PLUGIN/"runtime"/"gateway.mjs")],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,env=env,cwd=ROOT)
+            def gwreq(path,payload=None,token="gw-test-token",method=None):
+                data=json.dumps(payload).encode() if payload is not None else None
+                rq=urllib.request.Request(f"http://127.0.0.1:{gport}{path}",data=data,method=method or ("POST" if data else "GET"),headers={"content-type":"application/json",**({"authorization":f"Bearer {token}"} if token else {})})
+                try:
+                    with urllib.request.urlopen(rq,timeout=10) as resp: return resp.status,dict(resp.headers),resp.read().decode()
+                except urllib.error.HTTPError as e: return e.code,dict(e.headers),e.read().decode()
+            try:
+                for _ in range(50):
+                    try:
+                        code,_,body=gwreq("/healthz",token=None)
+                        if code==200: break
+                    except Exception: time.sleep(0.1)
+                self.assertEqual(code,200)
+                code,_,_=gwreq("/v1/messages",{"model":"groq/openai/gpt-oss-120b","messages":[{"role":"user","content":"hola"}]},token=None)
+                self.assertEqual(code,401)  # sin auth no hay gateway
+                code,_,body=gwreq("/v1/messages",{"model":"opencode/deepseek-v4.1-flash","messages":[{"role":"user","content":"hola"}]})
+                self.assertEqual(code,403)  # prefijo opencode/ denegado (OpenCode Free no es upstream)
+                code,_,body=gwreq("/v1/messages",{"model":"groq/openai/gpt-oss-120b","messages":[{"role":"user","content":"lee"},{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"read_file","input":{"path":"README.md"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"contenido"}]}]})
+                self.assertEqual(code,200,body)
+                parsed=json.loads(body)
+                tus=[b for b in parsed["content"] if b["type"]=="tool_use"]
+                self.assertEqual(tus[0]["input"],{"path":"README.md"}); self.assertEqual(parsed["stop_reason"],"tool_use")
+                self.assertEqual(parsed["usage"]["input_tokens"],11)
+                self.assertEqual(seen["auth"],"Bearer up-secret")  # clave solo por env del proceso gateway
+                code,_,body=gwreq("/v1/messages",{"model":"groq/openai/gpt-oss-120b","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_x","content":"huérfano"}]}]})
+                self.assertEqual(code,400)  # tool_result huérfano: jamás inventar la llamada
+                code,hdrs,body=gwreq("/v1/messages",{"model":"groq/openai/gpt-oss-120b","messages":[{"role":"user","content":"hola"}],"stream":True})
+                self.assertEqual(code,200); self.assertIn("message_stop",body); self.assertIn("hola",body)
+                code,hdrs,body=gwreq("/v1/messages",{"model":"groq/rate-model","messages":[{"role":"user","content":"hola"}]})
+                self.assertEqual(code,429); self.assertEqual(hdrs.get("retry-after"),"42")  # Retry-After del upstream respetado
+            finally:
+                gw.terminate()
+                try: gw.wait(timeout=5)
+                except Exception: gw.kill()
+                up.shutdown()
+    def test_famr_delegate_guard(self):
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_OPENCODE_REAL="1",FACTORY_NATIVE_OPENCODE_BUDGET_TOKENS="100000",FACTORY_NATIVE_OPENCODE_REAL_BINARY=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="30000")
+            tid=body(rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Guardia FAMR"})],ROOT,env)[0])["threadId"]
+            seed_assignments(d,agents=("architect",))
+            rid=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect"]})],ROOT,env)[0])["runId"]
+            dbp=os.path.join(d,"control-center","control-center.sqlite")
+            c=sqlite3.connect(dbp)
+            c.executescript("CREATE TABLE IF NOT EXISTS router_providers (provider_id TEXT PRIMARY KEY, harness TEXT NOT NULL DEFAULT 'opencode', display_name TEXT, kind TEXT NOT NULL, privacy TEXT NOT NULL DEFAULT 'cloud', connection_ref TEXT, enabled INTEGER NOT NULL DEFAULT 0, notes TEXT, updated_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS router_agent_prefs (agent_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL);")
+            c.execute("INSERT INTO router_providers VALUES ('opencode-go','opencode',NULL,'free','cloud','env:FAKE',1,NULL,'2026-01-01')")
+            c.execute("INSERT INTO router_agent_prefs VALUES ('architect',?,?)",(json.dumps({"preferredEngine":"opencode","providerPolicy":"subscription-only"}),"2026-01-01"))
+            c.commit(); c.close()
+            blocked=body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":"x"})],ROOT,env)[0])
+            self.assertTrue(blocked["blocked"]); self.assertIn("FAMR",blocked["reason"]); self.assertIn("subscription-only",blocked["reason"])
+            # Pref alineada con la asignación ⇒ ejecuta (contrato) y la reserva se liquida
+            c=sqlite3.connect(dbp); c.execute("UPDATE router_agent_prefs SET payload_json=? WHERE agent_id='architect'",(json.dumps({"preferredEngine":"opencode","providerPolicy":"subscription+free"}),)); c.commit(); c.close()
+            ok=body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":"Analiza"})],ROOT,env)[0])
+            self.assertEqual(ok["mode"],"contract-test")
+            c=sqlite3.connect(dbp)
+            rows=c.execute("SELECT state FROM router_budget_reservations").fetchall(); c.close()
+            self.assertTrue(rows and all(s[0] in ("settled","settled_unknown") for s in rows))
     def test_audit_simulation(self):
         with tempfile.TemporaryDirectory() as d:
             env=dict(os.environ,FACTORY_STATE_DIR=d)

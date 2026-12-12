@@ -5,6 +5,7 @@ import {accessSync,constants,mkdirSync,readFileSync,realpathSync} from "node:fs"
 import {spawn,type ChildProcess} from "node:child_process";
 import {createServer as netServer} from "node:net";
 import {request as httpRequest} from "node:http";
+import {routerGuard,routerReserve,routerSettle} from "./router-guard.mjs";
 
 // Fase 5 — OpenCode como motor auxiliar (slice 1: preparación validada).
 // Contrato: la delegación se PREPARA con validación determinista completa
@@ -146,6 +147,15 @@ async function call(name:unknown,a:unknown){
    addExecutionEvent(runId,"delegate","delegation-blocked",reason);
    return {runId,agentId,blocked:true,reason,authorizesExecution:false};
   }
+  // B (FAMR fase 2): guardia del router persistido antes de ejecutar.
+  const famrDbPath=join(explicitReal,"control-center","control-center.sqlite");
+  const guard=routerGuard({dbPath:famrDbPath,threadId:runId,agentId,engine:"opencode",exactModelId:modelId,provenance:"delegate-runtime"});
+  if(!guard.allowed){
+   const reason="Bloqueada (FAMR): "+guard.reason+".";
+   addExecutionEvent(runId,"delegate","delegation-blocked",reason);
+   return {runId,agentId,blocked:true,reason,authorizesExecution:false};
+  }
+  const guardDecisionId=guard.decisionId;
   const profile=readProfiles();
   const auxEngine=auxEngineOf(profile);
   if(auxEngine!=="opencode-go"){
@@ -214,6 +224,7 @@ async function call(name:unknown,a:unknown){
     addExecutionEvent(runId,"delegate","delegation-budget-preventive",reason);
     return {runId,agentId,blocked:true,reason,authorizesExecution:false};
    }
+   if(guardDecisionId!=null)routerReserve(famrDbPath,guardDecisionId,runId,agentId,realBudgetTokens);
    engineChildEnv=await prepareFactoryOpenCodeEnvironment(explicitReal);
   }else{
    // Ruta de simulación (pruebas controladas): nunca ejecuta el motor real.
@@ -314,6 +325,7 @@ async function call(name:unknown,a:unknown){
     if(inputTokens+outputTokens>realBudgetTokens){
      updateExecutionAgent(executionId,{status:"failed",error:"presupuesto_excedido",finishedAt:new Date().toISOString()});
      addExecutionEvent(runId,"delegate","delegation-budget-exceeded","Presupuesto efectivo excedido: uso "+(inputTokens+outputTokens)+" tokens > tope autorizado "+realBudgetTokens+".");
+     if(guardDecisionId!=null)routerSettle(famrDbPath,guardDecisionId,usage);
      return {runId,agentId,engine:"opencode",modelId,sessionId,budgetExceeded:true,usage,provenance:"runtime",note:"El turno se completó pero excedió el tope autorizado; el agente queda failed y el exceso queda registrado."};
     }
    }
@@ -323,6 +335,7 @@ async function call(name:unknown,a:unknown){
    // (sin regex sobre texto libre para extraer métricas).
    addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"opencode",agent:agentId,model:modelId,sessionId,mode:engineMode==="real"?"real":engineMode==="contract-test"?"contract-test":"observed-controlled",...(engineMode!=="controlled"?{budgetTokens:realBudgetTokens}:{}),usage:usage??null,...(usage===null?{unknown:true}:{})}));
    addExecutionEvent(runId,"delegate","handoff-observed",redactSecrets(finalText.slice(0,12000)));
+   if(guardDecisionId!=null)routerSettle(famrDbPath,guardDecisionId,usage);
    return {runId,agentId,engine:"opencode",modelId,sessionId,mode:engineMode,usage,budgetTokens:engineMode!=="controlled"?realBudgetTokens:undefined,provenance:"observed",resultText:finalText.slice(0,4000),note:"Salida observada por el runtime vía HTTP del proceso "+(engineMode==="real"?"real (productivo)":"controlado")+"; identidad auténtica de sesión persistida; no es certificación humana."};
   }catch(error){
    try{if(sessionId&&port&&authHeader)await fetch("http://127.0.0.1:"+port+"/api/session/"+encodeURIComponent(sessionId)+"/interrupt",{method:"POST",headers:{Authorization:authHeader},signal:AbortSignal.timeout(3000)});}catch{}

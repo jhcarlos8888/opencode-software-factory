@@ -1,4 +1,4 @@
-# FAMR — Factory Adaptive Model Router (fundamentos, fase 1)
+# FAMR — Factory Adaptive Model Router (fase 2: endurecimiento e integración)
 
 Router determinista de modelos/proveedores. Claude Code sigue siendo coordinador; OpenCode, motor auxiliar. El router selecciona y registra; NO ejecuta inferencia y NO cambia configuración (eso es solo la CLI humana empaquetada `${CLAUDE_PLUGIN_ROOT}/scripts/models.py`, con `--expect-hash` de estado **y** `--expect-proposal-hash` del contenido exacto revisado).
 
@@ -27,5 +27,13 @@ Tipificados: 429 (+Retry-After o 300 s), 401/403/404 y promo gratuita vencida �
 ## Comandos
 `/factory:providers` (registro/catálogo vs autorizado), `/factory:quota` (cuotas/cooldowns), `/factory:router` (decisión explicada), `/factory:benchmark` (plan; benchmarks reales bloqueados en esta fase). Reutilizan `models|favorites|assign|profile|doctor|usage`.
 
+## Correcciones fase 2 (A)
+Coste desconocido excluido SIEMPRE; clases subscription/free/known/unknown con `eligibility.priceVerifiedAt` exigido por operador para free/subscription y `toolsVerified` si se exigen herramientas. Requisitos = unión más restrictiva pref∪solicitud (conflicto ⇒ insatisfacible). `preferredEngine` persistido manda; `allowProviderChange=false` ancla proveedor. Ranking por defecto provider-first (cadena→preferencias); `agent-preferred-first` solo persistido. Reserva transaccional `router_budget_reservations` (BEGIN IMMEDIATE, suma preventiva, liquidación vinculada). Telemetría solo con decisionId+executorSessionId presentes en `execution_agents` con el modelo seleccionado (la palabra del modelo quedó rechazada en test). Cooldowns por alcance model/provider/account/connection (cuota agotada ⇒ proveedor). `route_recover` solo expiraciones; `disabled` se reactiva SOLO con `models.py recover-model --reason` (canal humano, auditado en `router_attempts`).
+
+## Integración (B), adaptador Claude (C), gateway (D)
+- `router-guard.mts` compartido: delegate y audit verifican la pref persistida contra la asignación del snapshot antes de ejecutar (sin pref ⇒ no-op histórico), registran decisión en delegate y reservan/liquidan presupuesto con telemetría propia (`test_famr_delegate_guard`).
+- `claude-adapter.mts`: interfaz `runClaudeNative` sin RuntimeState; sin queryFn ni SDK ⇒ `claude_engine_not_implemented_productively`; cableado en el invoker de auditoría. Verificado por contrato con queryFn falsa (identidad, read-only tools, cancelación, consumo, sesión, eventos) — NO es certificación real ni prueba con proveedor.
+- `gateway.mts`: mínimo aislado loopback+Bearer, upstream único por env, allowlist cerrada, denegación `opencode/` por defecto, traducción tipada (tool_use/tool_result sin inventar, huérfanos rechazados), streaming SSE de una sola petición, 429+Retry-After propagado, cancelación por desconexión. Verificado contra upstream local falso (`test_famr_gateway_and_claude_adapter`); ningún proveedor real ejercido.
+
 ## Estado verificado
-`test_famr_router` (descubrimiento, autorización por CLI con doble hash, selección por preferencias/cadena, 429/cooldown, cuota agotada, 401→disabled, cambio de precio→coste desconocido, privacidad, capacidades, presupuesto, fallback de motor rechazado, recuperación manual razonada, snapshot histórico, CLI empaquetada). Pendiente: integración delegate/audit←router, benchmarks reales, gateway, adaptador Claude, grants, bwrap.
+27/27 tests, validate --strict ×2, npm run verify exit 0. Pendiente: benchmarks reales, proveedores reales/gateway productivo, adaptador Claude con SDK+proveedor reales, grants, bwrap, certificación.

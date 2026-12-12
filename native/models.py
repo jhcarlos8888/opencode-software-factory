@@ -200,10 +200,10 @@ def validate_payload(data):
         prov_ids.add(pv["providerId"])
     seen_models = set()
     for i, md in enumerate(models):
-        if not isinstance(md, dict) or set(md) - {"providerId", "modelId", "exactId", "capabilities", "costClass", "costInputPer1M", "costOutputPer1M", "quotaKind", "quota", "status", "cooldownUntil"}:
+        if not isinstance(md, dict) or set(md) - {"providerId", "modelId", "exactId", "capabilities", "costClass", "costInputPer1M", "costOutputPer1M", "quotaKind", "quota", "status", "cooldownUntil", "eligibility"}:
             errors.append(f"model[{i}] inválido"); continue
         ok = isinstance(md.get("providerId"), str) and valid_model_id(md.get("modelId")) and valid_model_id(md.get("exactId")) \
-            and md.get("costClass") in ("free", "known", "unknown") and md.get("quotaKind", "unknown") in ("known", "unknown", "exhausted") \
+            and md.get("costClass") in ("free", "known", "unknown", "subscription") and md.get("quotaKind", "unknown") in ("known", "unknown", "exhausted") \
             and md.get("status", "active") in ("active", "cooldown", "disabled") \
             and isinstance(md.get("capabilities", {}), dict)
         if ok and provider_prefix(md["exactId"]) != md["providerId"]:
@@ -215,6 +215,16 @@ def validate_payload(data):
                     errors.append(f"model[{i}].{k} inválido"); ok = False
             if md.get("costClass") == "unknown" and (md.get("costInputPer1M") is not None or md.get("costOutputPer1M") is not None):
                 errors.append(f"model[{i}] coste desconocido no admite precio declarado"); ok = False
+            elig = md.get("eligibility", {})
+            if not isinstance(elig, dict) or set(elig) - {"toolsVerified", "privacyReviewed", "termsReviewed", "priceVerifiedAt"} or any(k in elig and not isinstance(elig[k], bool) for k in ("toolsVerified", "privacyReviewed", "termsReviewed")) or ("priceVerifiedAt" in elig and not isinstance(elig["priceVerifiedAt"], str)):
+                errors.append(f"model[{i}].eligibility inválido"); ok = False
+            cc = md.get("costClass")
+            if cc in ("free", "subscription") and not elig.get("priceVerifiedAt"):
+                errors.append(f"model[{i}] costClass={cc} exige eligibility.priceVerifiedAt (verificación del operador, no del catálogo)"); ok = False
+            if cc == "known" and (md.get("costInputPer1M") is None or md.get("costOutputPer1M") is None):
+                errors.append(f"model[{i}] costClass=known exige ambos precios"); ok = False
+            if cc == "subscription" and (md.get("costInputPer1M") not in (None, 0) or md.get("costOutputPer1M") not in (None, 0)):
+                errors.append(f"model[{i}] subscription = incluido en el plan, sin precio marginal"); ok = False
             if md.get("quotaKind") == "known" and not isinstance(md.get("quota"), dict):
                 errors.append(f"model[{i}] quotaKind=known exige objeto quota"); ok = False
             if md.get("quota") is not None and not isinstance(md.get("quota"), dict):
@@ -225,14 +235,14 @@ def validate_payload(data):
         seen_models.add(key)
     seen_prefs = set()
     for i, pf in enumerate(prefs):
-        if not isinstance(pf, dict) or set(pf) - {"agentId", "preferredEngine", "preferredModels", "minCapabilities", "budget", "privacyRequired", "providerPolicy", "allowProviderChange", "allowEngineChange"}:
+        if not isinstance(pf, dict) or set(pf) - {"agentId", "preferredEngine", "preferredModels", "minCapabilities", "budget", "privacyRequired", "providerPolicy", "allowProviderChange", "allowEngineChange", "ranking"}:
             errors.append(f"agentPref[{i}] inválido"); continue
         ok = pf.get("agentId") in AGENTS and pf.get("preferredEngine") in ENGINES \
             and isinstance(pf.get("preferredModels", []), list) and all(valid_model_id(x) for x in pf.get("preferredModels", [])) \
             and isinstance(pf.get("minCapabilities", {}), dict) and isinstance(pf.get("budget", {}), dict) \
             and pf.get("privacyRequired", "cloud") in ("local", "cloud") \
             and pf.get("providerPolicy", "subscription+free") in ("subscription-only", "subscription+free", "free-only", "local-only", "custom") \
-            and isinstance(pf.get("allowProviderChange", True), bool) and isinstance(pf.get("allowEngineChange", False), bool)
+            and isinstance(pf.get("allowProviderChange", True), bool) and isinstance(pf.get("allowEngineChange", False), bool) and pf.get("ranking", "provider-first") in ("provider-first", "agent-preferred-first")
         if ok:
             b = pf.get("budget", {})
             if set(b) - {"maxTokensPerRun", "maxCostMicrounits"} or any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in b.values()):
@@ -250,8 +260,11 @@ def read_config(conn):
 REGISTRY_DDL = [
     "CREATE TABLE IF NOT EXISTS model_profiles (name TEXT PRIMARY KEY CHECK (name IN ('economic','balanced','premium','custom')), payload_json TEXT NOT NULL, updated_at TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS router_providers (provider_id TEXT PRIMARY KEY, harness TEXT NOT NULL DEFAULT 'opencode', display_name TEXT, kind TEXT NOT NULL CHECK (kind IN ('subscription','free','local','other')), privacy TEXT NOT NULL DEFAULT 'cloud' CHECK (privacy IN ('local','cloud')), connection_ref TEXT, enabled INTEGER NOT NULL DEFAULT 0, notes TEXT, updated_at TEXT NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS router_models (provider_id TEXT NOT NULL, model_id TEXT NOT NULL, exact_id TEXT NOT NULL, capabilities_json TEXT NOT NULL DEFAULT '{}', cost_class TEXT NOT NULL DEFAULT 'unknown' CHECK (cost_class IN ('free','known','unknown')), cost_input_per_1m REAL, cost_output_per_1m REAL, quota_kind TEXT NOT NULL DEFAULT 'unknown' CHECK (quota_kind IN ('known','unknown','exhausted')), quota_json TEXT, status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','cooldown','disabled')), cooldown_until TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (provider_id, model_id))",
+    "CREATE TABLE IF NOT EXISTS router_models (provider_id TEXT NOT NULL, model_id TEXT NOT NULL, exact_id TEXT NOT NULL, capabilities_json TEXT NOT NULL DEFAULT '{}', cost_class TEXT NOT NULL DEFAULT 'unknown' CHECK (cost_class IN ('free','known','unknown','subscription')), eligibility_json TEXT NOT NULL DEFAULT '{}', cost_input_per_1m REAL, cost_output_per_1m REAL, quota_kind TEXT NOT NULL DEFAULT 'unknown' CHECK (quota_kind IN ('known','unknown','exhausted')), quota_json TEXT, status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','cooldown','disabled')), cooldown_until TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (provider_id, model_id))",
     "CREATE TABLE IF NOT EXISTS router_agent_prefs (agent_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS router_provider_cooldowns (provider_id TEXT NOT NULL, scope_key TEXT NOT NULL, cooldown_until TEXT NOT NULL, reason TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (provider_id, scope_key))",
+    "CREATE TABLE IF NOT EXISTS router_budget_reservations (decision_id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, max_tokens INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'reserved' CHECK (state IN ('reserved','settled','settled_unknown','released')), consumption_json TEXT, created_at TEXT NOT NULL, settled_at TEXT)",
+    "CREATE TABLE IF NOT EXISTS router_attempts (id INTEGER PRIMARY KEY AUTOINCREMENT, decision_id INTEGER, provider_id TEXT NOT NULL, model_id TEXT NOT NULL, error_kind TEXT NOT NULL, http_status INTEGER, retry_after_seconds INTEGER, side_effects INTEGER NOT NULL DEFAULT 0, consumption_json TEXT, created_at TEXT NOT NULL)",
 ]
 
 def table_exists(conn, name):
@@ -268,7 +281,9 @@ def read_registry(conn):
     if table_exists(conn, "router_providers"):
         out["providers"] = [{"providerId": r[0], "harness": r[1], "displayName": r[2], "kind": r[3], "privacy": r[4], "connectionRef": r[5], "enabled": bool(r[6]), "notes": r[7]} for r in conn.execute("SELECT provider_id,harness,display_name,kind,privacy,connection_ref,enabled,notes FROM router_providers ORDER BY provider_id")]
     if table_exists(conn, "router_models"):
-        out["models"] = [{"providerId": r[0], "modelId": r[1], "exactId": r[2], "capabilities": json.loads(r[3]), "costClass": r[4], "costInputPer1M": r[5], "costOutputPer1M": r[6], "quotaKind": r[7], "quota": json.loads(r[8]) if r[8] else None, "status": r[9], "cooldownUntil": r[10]} for r in conn.execute("SELECT provider_id,model_id,exact_id,capabilities_json,cost_class,cost_input_per_1m,cost_output_per_1m,quota_kind,quota_json,status,cooldown_until FROM router_models ORDER BY provider_id,model_id")]
+        _cols = {r[1] for r in conn.execute("PRAGMA table_info(router_models)")}
+        _elig = "eligibility_json" if "eligibility_json" in _cols else "'{}'"
+        out["models"] = [{"providerId": r[0], "modelId": r[1], "exactId": r[2], "capabilities": json.loads(r[3]), "costClass": r[4], "costInputPer1M": r[5], "costOutputPer1M": r[6], "quotaKind": r[7], "quota": json.loads(r[8]) if r[8] else None, "status": r[9], "cooldownUntil": r[10], "eligibility": json.loads(r[11]) if r[11] else {}} for r in conn.execute(f"SELECT provider_id,model_id,exact_id,capabilities_json,cost_class,cost_input_per_1m,cost_output_per_1m,quota_kind,quota_json,status,cooldown_until,{_elig} FROM router_models ORDER BY provider_id,model_id")]
     if table_exists(conn, "router_agent_prefs"):
         out["agentPrefs"] = [{"agentId": r[0], **json.loads(r[1])} for r in conn.execute("SELECT agent_id,payload_json FROM router_agent_prefs ORDER BY agent_id")]
     return out
@@ -320,10 +335,22 @@ def write_backup(state_dir, payload):
         return path
     sys.exit("ERROR: no se pudo crear un respaldo único sin sobrescribir")
 
+def ensure_registry_schema(conn):
+    """Migra router_models si el CHECK antiguo no admite 'subscription' (copia segura)."""
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='router_models'").fetchone()
+    if row and "'subscription'" not in (row[0] or ""):
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(router_models)")}
+        conn.execute("ALTER TABLE router_models RENAME TO router_models_old_famr1")
+        conn.execute("CREATE TABLE router_models (provider_id TEXT NOT NULL, model_id TEXT NOT NULL, exact_id TEXT NOT NULL, capabilities_json TEXT NOT NULL DEFAULT '{}', cost_class TEXT NOT NULL DEFAULT 'unknown' CHECK (cost_class IN ('free','known','unknown','subscription')), eligibility_json TEXT NOT NULL DEFAULT '{}', cost_input_per_1m REAL, cost_output_per_1m REAL, quota_kind TEXT NOT NULL DEFAULT 'unknown' CHECK (quota_kind IN ('known','unknown','exhausted')), quota_json TEXT, status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','cooldown','disabled')), cooldown_until TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (provider_id, model_id))")
+        have_elig = "eligibility_json" in cols
+        conn.execute(f"INSERT INTO router_models (provider_id,model_id,exact_id,capabilities_json,cost_class,eligibility_json,cost_input_per_1m,cost_output_per_1m,quota_kind,quota_json,status,cooldown_until,updated_at) SELECT provider_id,model_id,exact_id,capabilities_json,cost_class,{'eligibility_json' if have_elig else chr(39)+chr(39)},cost_input_per_1m,cost_output_per_1m,quota_kind,quota_json,status,cooldown_until,updated_at FROM router_models_old_famr1")
+        conn.execute("DROP TABLE router_models_old_famr1")
+
 def apply_payload(conn, data, now, replace_assignments=False):
     """Escritura transaccional (el llamador abre BEGIN IMMEDIATE). Favoritos y,
     si vienen en el payload, perfiles/proveedores/modelos/prefs son conjuntos
     completos; asignaciones solo se reemplazan en revert (replace_assignments)."""
+    ensure_registry_schema(conn)
     for ddl in REGISTRY_DDL: conn.execute(ddl)
     conn.execute("DELETE FROM favorite_models")
     for f in data.get("favorites", []):
@@ -346,8 +373,8 @@ def apply_payload(conn, data, now, replace_assignments=False):
     if "models" in data:
         conn.execute("DELETE FROM router_models")
         for md in data.get("models", []):
-            conn.execute("INSERT INTO router_models (provider_id,model_id,exact_id,capabilities_json,cost_class,cost_input_per_1m,cost_output_per_1m,quota_kind,quota_json,status,cooldown_until,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                         (md["providerId"], md["modelId"], md["exactId"], json.dumps(md.get("capabilities", {}), ensure_ascii=False), md.get("costClass", "unknown"), md.get("costInputPer1M"), md.get("costOutputPer1M"), md.get("quotaKind", "unknown"), json.dumps(md["quota"], ensure_ascii=False) if md.get("quota") is not None else None, md.get("status", "active"), md.get("cooldownUntil"), now))
+            conn.execute("INSERT INTO router_models (provider_id,model_id,exact_id,capabilities_json,cost_class,eligibility_json,cost_input_per_1m,cost_output_per_1m,quota_kind,quota_json,status,cooldown_until,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                         (md["providerId"], md["modelId"], md["exactId"], json.dumps(md.get("capabilities", {}), ensure_ascii=False), md.get("costClass", "unknown"), json.dumps(md.get("eligibility", {}), ensure_ascii=False), md.get("costInputPer1M"), md.get("costOutputPer1M"), md.get("quotaKind", "unknown"), json.dumps(md["quota"], ensure_ascii=False) if md.get("quota") is not None else None, md.get("status", "active"), md.get("cooldownUntil"), now))
     if "agentPrefs" in data:
         conn.execute("DELETE FROM router_agent_prefs")
         for pf in data.get("agentPrefs", []):
@@ -468,6 +495,29 @@ def cmd_validate(args):
     if errors: sys.exit("INVÁLIDO:\n- " + "\n- ".join(errors))
     print(f"OK: JSON válido (versión {VERSION}; {len(data.get('favorites', []))} favoritos; {len(data.get('assignments', []))} asignaciones).")
 
+def cmd_recover_model(args):
+    """Reactivación ADMINISTRATIVA (canal humano): un reason por MCP jamás cuenta como autorización."""
+    sd = canonical_state_dir(args.state_dir)
+    if not args.reason or len(args.reason) > 1000: sys.exit("RECHAZADO: --reason humano es obligatorio (<=1000).")
+    path = db_path(sd); require_db(path)
+    now = datetime.datetime.now().isoformat()
+    conn = sqlite3.connect(path, timeout=5)
+    try:
+        conn.execute("PRAGMA busy_timeout=5000"); conn.execute("BEGIN IMMEDIATE")
+        ensure_registry_schema(conn)
+        for ddl in REGISTRY_DDL: conn.execute(ddl)
+        cur = conn.execute("UPDATE router_models SET status='active', cooldown_until=NULL, updated_at=? WHERE provider_id=? AND model_id=?", (now, args.provider, args.model))
+        if cur.rowcount != 1:
+            conn.rollback(); sys.exit("RECHAZADO: modelo no registrado; nada reactivado.")
+        conn.execute("INSERT INTO router_attempts (provider_id,model_id,error_kind,consumption_json,created_at) VALUES (?,?,?,?,?)",
+                     (args.provider, args.model, "admin_reactivate", json.dumps({"reason": args.reason, "channel": "human-cli"}), now))
+        conn.commit()
+    except SystemExit: raise
+    except Exception:
+        conn.rollback(); raise
+    finally: conn.close()
+    print(f"OK: modelo {args.provider}/{args.model} reactivado por canal humano (razón registrada).")
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -477,6 +527,7 @@ def main():
     p = sub.add_parser("migrate-from-original"); p.add_argument("--db"); p.add_argument("--out"); p.set_defaults(fn=cmd_migrate)
     p = sub.add_parser("catalog"); p.add_argument("--state-dir", required=True); p.add_argument("--refresh", action="store_true"); p.set_defaults(fn=cmd_catalog)
     p = sub.add_parser("validate"); p.add_argument("--file", required=True); p.set_defaults(fn=cmd_validate)
+    p = sub.add_parser("recover-model"); p.add_argument("--state-dir", required=True); p.add_argument("--provider", required=True); p.add_argument("--model", required=True); p.add_argument("--reason", required=True); p.set_defaults(fn=cmd_recover_model)
     args = ap.parse_args()
     args.fn(args)
 

@@ -7,6 +7,8 @@ import {tmpdir} from "node:os";
 import {spawn,type ChildProcess} from "node:child_process";
 import {createServer as netServer} from "node:net";
 import {request as httpRequest} from "node:http";
+import {routerGuard} from "./router-guard.mjs";
+import {runClaudeNative} from "./claude-adapter.mjs";
 
 // Fase 9 — flujo especializado de auditoría de seguridad, NATIVO.
 // Reutiliza el orquestador real (security-audit-orchestrator.ts) con su
@@ -258,7 +260,21 @@ async function call(name:unknown,a:unknown){
    const invoker:SecurityAuditAgentInvoker={
     async invoke(request){
      if(request.engine==="claude"&&!CONTRACT_BINARY){
-      return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:null,handoffId:request.handoffId,status:"failed",output:"",startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:{kind:"claude_engine_not_implemented_productively",status:null}};
+      const startedAt=new Date().toISOString();
+      try{
+       const queryModule=process.env.FACTORY_NATIVE_CLAUDE_QUERY_MODULE;
+       let queryFn:Parameters<typeof runClaudeNative>[1];
+       if(queryModule){const mod=await import(queryModule) as {queryClaudeNative?:unknown};if(typeof mod.queryClaudeNative==="function")queryFn=mod.queryClaudeNative as typeof queryFn;}
+       const r=await runClaudeNative({prompt:request.prompt,modelId:request.modelId,cwd:projectPath,permissionProfile:"read-only"},queryFn);
+       const turnTokens=r.usageKnown&&r.usage?(r.usage.inputTokens+r.usage.outputTokens):0;
+       tokensUsed+=turnTokens;
+       usageLog.push({agent:request.agentId,model:request.modelId,turnTokens,total:tokensUsed});
+       if(tokensUsed>budgetTokens)throw Error("presupuesto_excedido: uso acumulado "+tokensUsed+" tokens > tope autorizado "+budgetTokens);
+       return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:r.sessionId,handoffId:request.handoffId,status:"succeeded",output:r.text,startedAt,finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:null};
+      }catch(e){
+       const kind=e instanceof Error&&e.message==="cancelled"?"cancelled":"claude_engine_not_implemented_productively";
+       return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:null,handoffId:request.handoffId,status:"failed",output:"",startedAt,finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:{kind,status:null}};
+      }
      }
      if(!server)server=await startOpenCodeServer(binary!,childEnv,invocationTimeoutMs);
      const slash=request.modelId.indexOf("/");
