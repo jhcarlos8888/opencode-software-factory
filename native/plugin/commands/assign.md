@@ -8,7 +8,7 @@ allowed-tools: mcp__plugin_factory_ledger__get_model_config
 
 1. Llama a `get_model_config` y muestra las asignaciones vigentes.
 2. Con la solicitud del usuario ($ARGUMENTS), **prepara** el JSON de importación con las asignaciones deseadas (los siete especialistas o solo los cambiados; el resto del JSON debe incluir las vigentes para evitar omisiones accidentales). Valida formato proveedor/modelo.
-3. Entrégalo con la instrucción exacta: el usuario debe ejecutar en su terminal `python3 native/models.py import --state-dir <estado> --file <archivo>` (preview: muestra diff y `configHash`) y luego `... import --apply --expect-hash <configHash>` — sin ese hash la CLI rechaza (detección de cambios concurrentes) — transaccional, con respaldo automático y reversión (`models.py revert`).
+3. Entrégalo con la instrucción exacta: el usuario debe ejecutar en su terminal `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/models.py import --state-dir <estado> --file <archivo>` (preview: muestra diff y `configHash`) y luego `... import --apply --expect-hash <configHash> --expect-proposal-hash <proposalHash>` — sin AMBOS hashes la CLI rechaza (concurrencia + propuesta alterada) — transaccional, con respaldo automático y reversión (`models.py revert`).
 4. Nunca declares el cambio como aplicado: solo `get_model_config` tras su aplicación confirma el estado real.
 
 Aclara el efecto: las rondas futuras nacen con el snapshot de las asignaciones vigentes en ese momento (identidad histórica inmutable); las rondas ya creadas conservan su asignación original.

@@ -39,7 +39,7 @@ VERSION = 1
 ACTIVE_STATE_ROOT = pathlib.Path.home() / ".local" / "state" / "opencode-software-factory"
 MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+\-]*$")
 PROVIDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]*$")
-SECRET_KEY_RE = re.compile(r"(api[_-]?key|token|secret|password|credential|passwd)", re.I)
+SECRET_KEY_RE = re.compile(r"(api[_-]?key|access[_-]?token|auth[_-]?token|^token$|secret|password|credential|passwd)", re.I)
 BACKUP_RE = re.compile(r"^model-config-backup-[A-Za-z0-9._\-]+\.json$")
 
 def _profile_template(desc):
@@ -69,22 +69,51 @@ def canonical_state_dir(raw):
 def db_path(state_dir): return os.path.join(str(state_dir), "control-center", "control-center.sqlite")
 
 def require_db(path):
-    if pathlib.Path(path).is_symlink() or not os.path.isfile(path):
+    """Canónica COMPLETA: state-dir (ya verificado) + cada componente intermedio
+    y el archivo deben existir sin symlinks y realpath == ruta construida."""
+    p = pathlib.Path(path)
+    if p.is_symlink() or not p.is_file():
         sys.exit(f"ERROR: BD no encontrada o insegura: {path} (inicializa el estado con una sesión del plugin)")
+    probe = p
+    while str(probe) != str(probe.parent):
+        if probe.is_symlink():
+            sys.exit(f"RECHAZADO: componente con enlace simbólico en la ruta SQLite: {probe}")
+        probe = probe.parent
+    if pathlib.Path(os.path.realpath(p)) != p:
+        sys.exit("RECHAZADO: la ruta SQLite no es canónica (realpath difiere); fail-closed.")
 
 def open_ro(path):
     require_db(path)
     return sqlite3.connect(f"file:{path}?mode=ro", uri=True)  # lectura WAL-segura
 
+SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]*$")
+VARIANT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]*$")
+
 def valid_model_id(m):
-    if not isinstance(m, str) or not (1 <= len(m) <= 128) or any(c.isspace() or ord(c) < 32 for c in m):
+    """Identificador multiproveedor: [proveedor/].../modelo[:variante].
+    Ej.: glm-5.3 | opencode-go/deepseek-v4.1-flash | openrouter/meta/muse-ember-1.1:free
+         groq/openai/gpt-oss-120b | nvidia/z-ai/glm-5.3-flash
+    Rechaza URLs, traversal, segmentos vacíos/., shell metachars y marcadores."""
+    if not isinstance(m, str) or not (1 <= len(m) <= 200) or any(c.isspace() or ord(c) < 32 for c in m):
         return False
-    if m.upper().startswith("CAMBIAR_") or "://" in m or m.startswith(("/", "-", ".")):
+    if m.upper().startswith("CAMBIAR_") or "://" in m or m.startswith(("/", "-", ".")) or m.endswith(("/", ":")):
+        return False
+    if any(x in m for x in ("..", "\\", "$", "`", ";", "|", "&", "<", ">", "'", '"', "(", ")", "*", "?", "#", "@", " ")):
         return False
     parts = m.split("/")
-    if len(parts) > 2 or any(not MODEL_RE.match(x) for x in parts):
+    if not (1 <= len(parts) <= 4) or any(not p for p in parts):
         return False
+    for i, p in enumerate(parts):
+        if ":" in p:
+            if i != len(parts) - 1 or p.count(":") != 1: return False
+            base, variant = p.split(":")
+            if not SEG_RE.match(base) or not VARIANT_RE.match(variant): return False
+        elif not SEG_RE.match(p):
+            return False
     return True
+
+def provider_prefix(m):
+    return m.split("/")[0] if isinstance(m, str) and "/" in m else None
 
 def scan_secret_keys(obj, errors, ctx="$"):
     if isinstance(obj, dict):
@@ -99,7 +128,7 @@ def validate_payload(data):
     errors = []
     if not isinstance(data, dict): return ["raíz no es objeto"]
     scan_secret_keys(data, errors)
-    allowed = {"version", "exportedAt", "source", "notes", "favorites", "assignments", "profiles"}
+    allowed = {"version", "exportedAt", "source", "notes", "favorites", "assignments", "profiles", "providers", "models", "agentPrefs"}
     extra = set(data) - allowed
     if extra: errors.append(f"claves raíz no permitidas: {sorted(extra)}")
     if data.get("version") != VERSION: errors.append(f"version esperada {VERSION}")
@@ -118,8 +147,9 @@ def validate_payload(data):
         key = (f["engine"], f["provider"], f["modelId"])
         if key in seen_fav: errors.append(f"favorito[{i}] duplicado: {key}")
         seen_fav.add(key)
-        if f["engine"] == "opencode" and "/" in f["modelId"] and f["modelId"].split("/")[0] != f["provider"]:
-            errors.append(f"favorito[{i}] proveedor/modelo incompatible: {f['modelId']} no pertenece a {f['provider']}")
+        # En favoritos el modelId es relativo al proveedor (puede contener '/'
+        # internos, p. ej. groq + openai/gpt-oss-120b); la propiedad exacta
+        # proveedor→exactId se exige en el registro router_models, no aquí.
     seen_asg = set()
     for i, a in enumerate(assignments):
         if not isinstance(a, dict) or set(a) - {"agentId", "engine", "modelId", "permissionMode", "permissionProfile", "enabled"}:
@@ -149,6 +179,67 @@ def validate_payload(data):
                 for agent, model in prof.get("assignments", {}).items():
                     if agent not in AGENTS or not valid_model_id(model):
                         errors.append(f"perfil[{name}] asignación inválida para {agent}: {model!r} (marcadores CAMBIAR_* no son modelos)")
+    # --- Registro FAMR: proveedores / modelos / preferencias por agente ---
+    providers = data.get("providers", []); models = data.get("models", []); prefs = data.get("agentPrefs", [])
+    if not isinstance(providers, list): errors.append("providers debe ser lista"); providers = []
+    if not isinstance(models, list): errors.append("models debe ser lista"); models = []
+    if not isinstance(prefs, list): errors.append("agentPrefs debe ser lista"); prefs = []
+    CONNREF_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._\-]*(:[A-Za-z0-9_][A-Za-z0-9._\-]{0,80})?$")
+    prov_ids = set()
+    for i, pv in enumerate(providers):
+        if not isinstance(pv, dict) or set(pv) - {"providerId", "harness", "displayName", "kind", "privacy", "connectionRef", "enabled", "notes"}:
+            errors.append(f"provider[{i}] inválido"); continue
+        ok = isinstance(pv.get("providerId"), str) and bool(PROVIDER_RE.match(pv.get("providerId") or "")) and len(pv.get("providerId") or "") <= 64 \
+            and pv.get("harness", "opencode") in ("opencode", "claude", "any") and pv.get("kind") in ("subscription", "free", "local", "other") \
+            and pv.get("privacy", "cloud") in ("local", "cloud") and isinstance(pv.get("enabled", False), bool)
+        cref = pv.get("connectionRef")
+        if cref is not None and (not isinstance(cref, str) or not CONNREF_RE.match(cref) or "sk-" in cref):
+            errors.append(f"provider[{i}] connectionRef inválido (solo referencia, jamás un secreto)"); ok = False
+        if not ok: errors.append(f"provider[{i}] inválido"); continue
+        if pv["providerId"] in prov_ids: errors.append(f"provider[{i}] duplicado")
+        prov_ids.add(pv["providerId"])
+    seen_models = set()
+    for i, md in enumerate(models):
+        if not isinstance(md, dict) or set(md) - {"providerId", "modelId", "exactId", "capabilities", "costClass", "costInputPer1M", "costOutputPer1M", "quotaKind", "quota", "status", "cooldownUntil"}:
+            errors.append(f"model[{i}] inválido"); continue
+        ok = isinstance(md.get("providerId"), str) and valid_model_id(md.get("modelId")) and valid_model_id(md.get("exactId")) \
+            and md.get("costClass") in ("free", "known", "unknown") and md.get("quotaKind", "unknown") in ("known", "unknown", "exhausted") \
+            and md.get("status", "active") in ("active", "cooldown", "disabled") \
+            and isinstance(md.get("capabilities", {}), dict)
+        if ok and provider_prefix(md["exactId"]) != md["providerId"]:
+            errors.append(f"model[{i}] exactId no pertenece al proveedor {md['providerId']}"); ok = False
+        if ok:
+            for k in ("costInputPer1M", "costOutputPer1M"):
+                v = md.get(k)
+                if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0):
+                    errors.append(f"model[{i}].{k} inválido"); ok = False
+            if md.get("costClass") == "unknown" and (md.get("costInputPer1M") is not None or md.get("costOutputPer1M") is not None):
+                errors.append(f"model[{i}] coste desconocido no admite precio declarado"); ok = False
+            if md.get("quotaKind") == "known" and not isinstance(md.get("quota"), dict):
+                errors.append(f"model[{i}] quotaKind=known exige objeto quota"); ok = False
+            if md.get("quota") is not None and not isinstance(md.get("quota"), dict):
+                errors.append(f"model[{i}].quota inválido"); ok = False
+        if not ok: errors.append(f"model[{i}] inválido"); continue
+        key = (md["providerId"], md["modelId"])
+        if key in seen_models: errors.append(f"model[{i}] duplicado")
+        seen_models.add(key)
+    seen_prefs = set()
+    for i, pf in enumerate(prefs):
+        if not isinstance(pf, dict) or set(pf) - {"agentId", "preferredEngine", "preferredModels", "minCapabilities", "budget", "privacyRequired", "providerPolicy", "allowProviderChange", "allowEngineChange"}:
+            errors.append(f"agentPref[{i}] inválido"); continue
+        ok = pf.get("agentId") in AGENTS and pf.get("preferredEngine") in ENGINES \
+            and isinstance(pf.get("preferredModels", []), list) and all(valid_model_id(x) for x in pf.get("preferredModels", [])) \
+            and isinstance(pf.get("minCapabilities", {}), dict) and isinstance(pf.get("budget", {}), dict) \
+            and pf.get("privacyRequired", "cloud") in ("local", "cloud") \
+            and pf.get("providerPolicy", "subscription+free") in ("subscription-only", "subscription+free", "free-only", "local-only", "custom") \
+            and isinstance(pf.get("allowProviderChange", True), bool) and isinstance(pf.get("allowEngineChange", False), bool)
+        if ok:
+            b = pf.get("budget", {})
+            if set(b) - {"maxTokensPerRun", "maxCostMicrounits"} or any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in b.values()):
+                errors.append(f"agentPref[{i}].budget inválido"); ok = False
+        if not ok: errors.append(f"agentPref[{i}] inválido"); continue
+        if pf["agentId"] in seen_prefs: errors.append(f"agentPref[{i}] duplicado")
+        seen_prefs.add(pf["agentId"])
     return errors
 
 def read_config(conn):
@@ -156,16 +247,52 @@ def read_config(conn):
     asg = [{"agentId": r[0], "engine": r[1], "modelId": r[2], "permissionMode": r[3], "permissionProfile": r[4], "enabled": bool(r[5])} for r in conn.execute("SELECT agent_id,engine,model_id,permission_mode,permission_profile,enabled FROM agent_assignments ORDER BY agent_id")]
     return fav, asg
 
-def config_hash(fav, asg):
-    canon = json.dumps({"favorites": fav, "assignments": asg}, sort_keys=True, ensure_ascii=False)
+REGISTRY_DDL = [
+    "CREATE TABLE IF NOT EXISTS model_profiles (name TEXT PRIMARY KEY CHECK (name IN ('economic','balanced','premium','custom')), payload_json TEXT NOT NULL, updated_at TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS router_providers (provider_id TEXT PRIMARY KEY, harness TEXT NOT NULL DEFAULT 'opencode', display_name TEXT, kind TEXT NOT NULL CHECK (kind IN ('subscription','free','local','other')), privacy TEXT NOT NULL DEFAULT 'cloud' CHECK (privacy IN ('local','cloud')), connection_ref TEXT, enabled INTEGER NOT NULL DEFAULT 0, notes TEXT, updated_at TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS router_models (provider_id TEXT NOT NULL, model_id TEXT NOT NULL, exact_id TEXT NOT NULL, capabilities_json TEXT NOT NULL DEFAULT '{}', cost_class TEXT NOT NULL DEFAULT 'unknown' CHECK (cost_class IN ('free','known','unknown')), cost_input_per_1m REAL, cost_output_per_1m REAL, quota_kind TEXT NOT NULL DEFAULT 'unknown' CHECK (quota_kind IN ('known','unknown','exhausted')), quota_json TEXT, status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','cooldown','disabled')), cooldown_until TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (provider_id, model_id))",
+    "CREATE TABLE IF NOT EXISTS router_agent_prefs (agent_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL)",
+]
+
+def table_exists(conn, name):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+def read_profiles(conn):
+    if not table_exists(conn, "model_profiles"): return None
+    rows = conn.execute("SELECT name,payload_json FROM model_profiles").fetchall()
+    if not rows: return None
+    return {n: json.loads(j) for n, j in rows}
+
+def read_registry(conn):
+    out = {"providers": [], "models": [], "agentPrefs": []}
+    if table_exists(conn, "router_providers"):
+        out["providers"] = [{"providerId": r[0], "harness": r[1], "displayName": r[2], "kind": r[3], "privacy": r[4], "connectionRef": r[5], "enabled": bool(r[6]), "notes": r[7]} for r in conn.execute("SELECT provider_id,harness,display_name,kind,privacy,connection_ref,enabled,notes FROM router_providers ORDER BY provider_id")]
+    if table_exists(conn, "router_models"):
+        out["models"] = [{"providerId": r[0], "modelId": r[1], "exactId": r[2], "capabilities": json.loads(r[3]), "costClass": r[4], "costInputPer1M": r[5], "costOutputPer1M": r[6], "quotaKind": r[7], "quota": json.loads(r[8]) if r[8] else None, "status": r[9], "cooldownUntil": r[10]} for r in conn.execute("SELECT provider_id,model_id,exact_id,capabilities_json,cost_class,cost_input_per_1m,cost_output_per_1m,quota_kind,quota_json,status,cooldown_until FROM router_models ORDER BY provider_id,model_id")]
+    if table_exists(conn, "router_agent_prefs"):
+        out["agentPrefs"] = [{"agentId": r[0], **json.loads(r[1])} for r in conn.execute("SELECT agent_id,payload_json FROM router_agent_prefs ORDER BY agent_id")]
+    return out
+
+def config_hash(fav, asg, profiles=None, registry=None):
+    canon = json.dumps({"favorites": fav, "assignments": asg, "profiles": profiles, "registry": registry}, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(canon.encode()).hexdigest()
+
+def proposal_hash(data):
+    """Hash del CONTENIDO EXACTO de la propuesta revisada (autorización ≠ solo concurrencia)."""
+    canon_obj = {"favorites": data.get("favorites", []), "assignments": data.get("assignments", []),
+                 "profiles": data.get("profiles"), "providers": data.get("providers", []),
+                 "models": data.get("models", []), "agentPrefs": data.get("agentPrefs", [])}
+    canon = json.dumps(canon_obj, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(canon.encode()).hexdigest()
 
 def export_payload(state_dir, profiles=None):
-    conn = open_ro(db_path(state_dir)); fav, asg = read_config(conn); conn.close()
+    conn = open_ro(db_path(state_dir)); fav, asg = read_config(conn)
+    stored_profiles = read_profiles(conn); registry = read_registry(conn); conn.close()
     return {"version": VERSION, "exportedAt": datetime.datetime.now().isoformat(), "source": "sqlite-native",
             "favorites": fav, "assignments": asg,
-            "profiles": profiles if profiles is not None else json.loads(json.dumps(PROFILES_TEMPLATE)),
-            "notes": "Sin credenciales. SQLite aislada permanece autoritativa; JSON exportable/importable. Precedencia: asignaciones SQLite > favoritos (preferencias) > catálogo declarado. Perfiles = plantillas vacías editables, nunca autoaplicadas."}
+            "profiles": profiles if profiles is not None else (stored_profiles if stored_profiles is not None else json.loads(json.dumps(PROFILES_TEMPLATE))),
+            "providers": registry["providers"], "models": registry["models"], "agentPrefs": registry["agentPrefs"],
+            "notes": "Sin credenciales (connectionRef es solo una referencia). SQLite aislada permanece autoritativa; JSON exportable/importable. Precedencia: asignaciones SQLite > favoritos > catálogo declarado; el Router FAMR resuelve entre el registro SOLO con autorización humana (apply con hash de estado + hash de propuesta). Perfiles persistidos si existen; nunca autoaplicados."}
 
 def emit(payload, out):
     text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
@@ -193,6 +320,40 @@ def write_backup(state_dir, payload):
         return path
     sys.exit("ERROR: no se pudo crear un respaldo único sin sobrescribir")
 
+def apply_payload(conn, data, now, replace_assignments=False):
+    """Escritura transaccional (el llamador abre BEGIN IMMEDIATE). Favoritos y,
+    si vienen en el payload, perfiles/proveedores/modelos/prefs son conjuntos
+    completos; asignaciones solo se reemplazan en revert (replace_assignments)."""
+    for ddl in REGISTRY_DDL: conn.execute(ddl)
+    conn.execute("DELETE FROM favorite_models")
+    for f in data.get("favorites", []):
+        conn.execute("INSERT INTO favorite_models (engine,provider,model_id,tier,updated_at) VALUES (?,?,?,?,?)",
+                     (f["engine"], f.get("provider", "opencode-go"), f["modelId"], f["tier"], now))
+    if replace_assignments: conn.execute("DELETE FROM agent_assignments")
+    for a in data.get("assignments", []):
+        conn.execute("INSERT OR REPLACE INTO agent_assignments (agent_id,engine,model_id,permission_mode,permission_profile,enabled,updated_at) VALUES (?,?,?,?,?,?,?)",
+                     (a["agentId"], a["engine"], a["modelId"], a.get("permissionMode", "manual"), a.get("permissionProfile", "read-only"),
+                      1 if a.get("enabled", True) else 0, now))
+    if data.get("profiles") is not None:
+        conn.execute("DELETE FROM model_profiles")
+        for name, prof in data["profiles"].items():
+            conn.execute("INSERT INTO model_profiles (name,payload_json,updated_at) VALUES (?,?,?)", (name, json.dumps(prof, ensure_ascii=False), now))
+    if "providers" in data:
+        conn.execute("DELETE FROM router_providers")
+        for pv in data.get("providers", []):
+            conn.execute("INSERT INTO router_providers (provider_id,harness,display_name,kind,privacy,connection_ref,enabled,notes,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                         (pv["providerId"], pv.get("harness", "opencode"), pv.get("displayName"), pv["kind"], pv.get("privacy", "cloud"), pv.get("connectionRef"), 1 if pv.get("enabled", False) else 0, pv.get("notes"), now))
+    if "models" in data:
+        conn.execute("DELETE FROM router_models")
+        for md in data.get("models", []):
+            conn.execute("INSERT INTO router_models (provider_id,model_id,exact_id,capabilities_json,cost_class,cost_input_per_1m,cost_output_per_1m,quota_kind,quota_json,status,cooldown_until,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                         (md["providerId"], md["modelId"], md["exactId"], json.dumps(md.get("capabilities", {}), ensure_ascii=False), md.get("costClass", "unknown"), md.get("costInputPer1M"), md.get("costOutputPer1M"), md.get("quotaKind", "unknown"), json.dumps(md["quota"], ensure_ascii=False) if md.get("quota") is not None else None, md.get("status", "active"), md.get("cooldownUntil"), now))
+    if "agentPrefs" in data:
+        conn.execute("DELETE FROM router_agent_prefs")
+        for pf in data.get("agentPrefs", []):
+            body = {k: v for k, v in pf.items() if k != "agentId"}
+            conn.execute("INSERT INTO router_agent_prefs (agent_id,payload_json,updated_at) VALUES (?,?,?)", (pf["agentId"], json.dumps(body, ensure_ascii=False), now))
+
 def cmd_export(args):
     sd = canonical_state_dir(args.state_dir)
     emit(export_payload(sd), args.out)
@@ -203,8 +364,10 @@ def cmd_import(args):
     errors = validate_payload(data)
     if errors: sys.exit("RECHAZADO (validación):\n- " + "\n- ".join(errors))
     path = db_path(sd); require_db(path)
-    conn_ro = open_ro(path); current_fav, current_asg = read_config(conn_ro); conn_ro.close()
-    cur_hash = config_hash(current_fav, current_asg)
+    conn_ro = open_ro(path); current_fav, current_asg = read_config(conn_ro)
+    cur_profiles = read_profiles(conn_ro); cur_registry = read_registry(conn_ro); conn_ro.close()
+    cur_hash = config_hash(current_fav, current_asg, cur_profiles, cur_registry)
+    prop_hash = proposal_hash(data)
     new_fav = data.get("favorites", []); new_asg = data.get("assignments", [])
     old_fav = {(f["engine"], f["provider"], f["modelId"]): f for f in current_fav}
     new_fav_m = {(f["engine"], f["provider"], f["modelId"]): f for f in new_fav}
@@ -214,6 +377,7 @@ def cmd_import(args):
     a_rems = [a for k, a in old_asg.items() if k not in new_asg_m]
     print("=== PREVIEW (diff) — estado: PREPARADA (no aplicada) ===")
     print(f"configHash={cur_hash}")
+    print(f"proposalHash={prop_hash}  (hash del contenido EXACTO revisado; aplicar exige AMBOS hashes)")
     print(f"Favoritos: +{len(adds)} -{len(rems)} (sin cambios: {len(new_fav_m)-len(adds)}). Los favoritos ausentes del JSON se ELIMINAN al aplicar.")
     for f in adds: print(f"  + {f['engine']}/{f['modelId']} [{f['tier']}]")
     for f in rems: print(f"  - {f['engine']}/{f['modelId']}")
@@ -221,12 +385,14 @@ def cmd_import(args):
     for a in a_adds: print(f"  ~ {a['agentId']} -> {a['engine']}/{a['modelId']} ({a.get('permissionProfile')}, {'habilitado' if a.get('enabled', True) else 'deshabilitado'})")
     for a in a_rems: print(f"  = {a['agentId']} (conservada)")
     if not args.apply:
-        print("PREVIEW sin --apply: no se escribió nada. Para aplicar (canal humano): import --apply --expect-hash <configHash del preview>.")
+        print("PREVIEW sin --apply: no se escribió nada. Para aplicar (canal humano): import --apply --expect-hash <configHash> --expect-proposal-hash <proposalHash>.")
         return
-    if not args.expect_hash:
-        sys.exit("RECHAZADO: --apply exige --expect-hash (hash del preview revisado por el operador); --apply por sí solo no demuestra autorización ni ausencia de cambios concurrentes.")
+    if not args.expect_hash or not args.expect_proposal_hash:
+        sys.exit("RECHAZADO: --apply exige --expect-hash (estado) Y --expect-proposal-hash (contenido exacto revisado); ninguno por sí solo es autorización.")
     if args.expect_hash != cur_hash:
         sys.exit("RECHAZADO (concurrencia): el estado cambió tras el preview (hash distinto); regenera el preview y revisa el diff. No se escribió nada.")
+    if args.expect_proposal_hash != prop_hash:
+        sys.exit("RECHAZADO (propuesta alterada): el archivo ya no coincide byte a byte (canónico) con el revisado; regenera el preview. No se escribió nada.")
     backup_path = write_backup(sd, export_payload(sd))
     now = datetime.datetime.now().isoformat()
     conn = sqlite3.connect(path, timeout=5)
@@ -234,16 +400,9 @@ def cmd_import(args):
         conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("BEGIN IMMEDIATE")
         fav_now, asg_now = read_config(conn)
-        if config_hash(fav_now, asg_now) != args.expect_hash:
+        if config_hash(fav_now, asg_now, read_profiles(conn), read_registry(conn)) != args.expect_hash:
             conn.rollback(); sys.exit("RECHAZADO (concurrencia en transacción): el estado cambió; no se escribió nada.")
-        conn.execute("DELETE FROM favorite_models")
-        for f in new_fav:
-            conn.execute("INSERT INTO favorite_models (engine,provider,model_id,tier,updated_at) VALUES (?,?,?,?,?)",
-                         (f["engine"], f.get("provider", "opencode-go"), f["modelId"], f["tier"], now))
-        for a in new_asg:
-            conn.execute("INSERT OR REPLACE INTO agent_assignments (agent_id,engine,model_id,permission_mode,permission_profile,enabled,updated_at) VALUES (?,?,?,?,?,?,?)",
-                         (a["agentId"], a["engine"], a["modelId"], a.get("permissionMode", "manual"), a.get("permissionProfile", "read-only"),
-                          1 if a.get("enabled", True) else 0, now))
+        apply_payload(conn, data, now)
         conn.commit()
     except SystemExit:
         raise
@@ -270,15 +429,7 @@ def cmd_revert(args):
     try:
         conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("BEGIN IMMEDIATE")
-        conn.execute("DELETE FROM favorite_models")
-        conn.execute("DELETE FROM agent_assignments")
-        for f in data.get("favorites", []):
-            conn.execute("INSERT INTO favorite_models (engine,provider,model_id,tier,updated_at) VALUES (?,?,?,?,?)",
-                         (f["engine"], f.get("provider", "opencode-go"), f["modelId"], f["tier"], now))
-        for a in data.get("assignments", []):
-            conn.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_mode,permission_profile,enabled,updated_at) VALUES (?,?,?,?,?,?,?)",
-                         (a["agentId"], a["engine"], a["modelId"], a.get("permissionMode", "manual"), a.get("permissionProfile", "read-only"),
-                          1 if a.get("enabled", True) else 0, now))
+        apply_payload(conn, data, now, replace_assignments=True)
         conn.commit()
     except Exception:
         conn.rollback(); raise
@@ -321,7 +472,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("export"); p.add_argument("--state-dir", required=True); p.add_argument("--out"); p.set_defaults(fn=cmd_export)
-    p = sub.add_parser("import"); p.add_argument("--state-dir", required=True); p.add_argument("--file", required=True); p.add_argument("--apply", action="store_true"); p.add_argument("--expect-hash"); p.set_defaults(fn=cmd_import)
+    p = sub.add_parser("import"); p.add_argument("--state-dir", required=True); p.add_argument("--file", required=True); p.add_argument("--apply", action="store_true"); p.add_argument("--expect-hash"); p.add_argument("--expect-proposal-hash"); p.set_defaults(fn=cmd_import)
     p = sub.add_parser("revert"); p.add_argument("--state-dir", required=True); p.add_argument("--backup", required=True); p.set_defaults(fn=cmd_revert)
     p = sub.add_parser("migrate-from-original"); p.add_argument("--db"); p.add_argument("--out"); p.set_defaults(fn=cmd_migrate)
     p = sub.add_parser("catalog"); p.add_argument("--state-dir", required=True); p.add_argument("--refresh", action="store_true"); p.set_defaults(fn=cmd_catalog)

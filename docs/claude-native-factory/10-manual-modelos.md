@@ -17,12 +17,12 @@ python3 native/models.py validate --file config.json
 # 3. Preview (estado PREPARADA): muestra diff y configHash; no escribe
 python3 native/models.py import --state-dir <STATE_DIR> --file config.json
 # 4. Aplicar (estado APLICADA) solo con el hash revisado del preview:
-python3 native/models.py import --state-dir <STATE_DIR> --file config.json --apply --expect-hash <configHash>
+python3 ${CLAUDE_PLUGIN_ROOT}/scripts/models.py import --state-dir <STATE_DIR> --file config.json --apply --expect-hash <configHash> --expect-proposal-hash <proposalHash>
 #    → transacción BEGIN IMMEDIATE; respaldo previo model-config-backup-*.json (0600, O_EXCL, sin sobrescritura) en <STATE_DIR>
 # 5. Revertir:
 python3 native/models.py revert --state-dir <STATE_DIR> --backup model-config-backup-<...>.json
 ```
-`--apply` sin `--expect-hash` correcto se rechaza: detecta cambios concurrentes entre preview y aplicación. Ninguna herramienta MCP ni argumento de modelo aplica cambios; `/factory:models|favorites|assign|profile` solo consultan (`get_model_config`) y preparan JSON.
+`--apply` exige AMBOS hashes: `--expect-hash` (estado anterior, detecta concurrencia) y `--expect-proposal-hash` (contenido exacto revisado, detecta alteración de la propuesta). Ninguno por sí solo es autorización. Ninguna herramienta MCP ni argumento de modelo aplica cambios; `/factory:models|favorites|assign|profile` solo consultan (`get_model_config`) y preparan JSON.
 
 ## Migración desde la fábrica original (solo lectura, nunca automática)
 ```bash

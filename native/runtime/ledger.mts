@@ -274,7 +274,9 @@ async function call(name:unknown,a:unknown){
   const assignments=listAssignments();
   return {favorites,assignments:assignments.map(a=>({agentId:a.agentId,engine:a.engine,modelId:a.modelId,permissionMode:a.permissionMode,permissionProfile:a.permissionProfile,enabled:a.enabled})),
    effectiveModels:assignments.map(a=>({agentId:a.agentId,engine:a.engine,modelId:a.modelId,effective:a.engine==="opencode"?"delegación OpenCode ejecutará este modelo":a.engine==="claude"?"adaptador productivo claude pendiente; los subagentes nativos heredan el modelo de la sesión":"desconocido"})),
-   administrationChannel:"Cambios de modelos/favoritos SOLO mediante la CLI humana: python3 native/models.py (export | import --apply | revert | migrate-from-original | catalog). Ninguna herramienta MCP modifica esta configuración.",
+   profiles:(()=>{try{const r=getFactoryDatabase().prepare("SELECT name,payload_json,updated_at FROM model_profiles ORDER BY name").all() as Array<{name:string;payload_json:string;updated_at:string}>;return r.length?Object.fromEntries(r.map(x=>[x.name,{...JSON.parse(x.payload_json),updatedAt:x.updated_at}])):null;}catch{return null;}})(),
+   router:(()=>{try{const db=getFactoryDatabase();const cnt=(q:string)=>{try{return Number((db.prepare(q).get() as {c:number}).c);}catch{return 0;}};return {providers:cnt("SELECT COUNT(*) c FROM router_providers"),models:cnt("SELECT COUNT(*) c FROM router_models"),agentPrefs:cnt("SELECT COUNT(*) c FROM router_agent_prefs"),note:"Registro FAMR (ver /factory:router y el servidor factory_router); la autorización sigue siendo solo CLI humana."};}catch{return null;}})(),
+   administrationChannel:"Cambios de modelos/favoritos/perfiles/registro SOLO mediante la CLI humana empaquetada: ${CLAUDE_PLUGIN_ROOT}/scripts/models.py (export | import --apply --expect-hash --expect-proposal-hash | revert | migrate-from-original | catalog). Ninguna herramienta MCP modifica esta configuración.",
    provenance:"runtime"};
  }
  if(name==="list_grants"){

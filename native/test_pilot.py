@@ -21,7 +21,7 @@ class Pilot(unittest.TestCase):
         self.assertEqual(len(inv["skills"]),13)
         for k,v in inv["sha256"].items(): self.assertEqual(hashlib.sha256((PLUGIN/k).read_bytes()).hexdigest(),v)
         self.assertEqual(len(list((PLUGIN/"agents").glob("*.md"))),7)
-        self.assertEqual(sorted(p.name for p in (PLUGIN/"commands").glob("*.md")),["assign.md","build.md","certify.md","config.md","doctor.md","favorites.md","models.md","profile.md","resume.md","reverse.md","review.md","security.md","test.md","usage.md"])
+        self.assertEqual(sorted(p.name for p in (PLUGIN/"commands").glob("*.md")),["assign.md","benchmark.md","build.md","certify.md","config.md","doctor.md","favorites.md","models.md","profile.md","providers.md","quota.md","resume.md","reverse.md","review.md","router.md","security.md","test.md","usage.md"])
         for skill in ("plan","status","workflow"): self.assertTrue((PLUGIN/"skills"/skill/"SKILL.md").is_file())
         hooks=json.loads((PLUGIN/"hooks"/"hooks.json").read_text())
         pre=hooks["hooks"]["PreToolUse"][0]
@@ -105,6 +105,14 @@ class Pilot(unittest.TestCase):
             r=rpc("ledger.mjs",[tool(1,"create_task",{"objective":"x","projectPath":other})],ROOT,env)
             self.assertTrue(r[0]["result"]["isError"]); self.assertIn("autoridad",r[0]["result"]["content"][0]["text"])
             # Aislamiento canónico: FACTORY_STATE_DIR vía symlink se rechaza (fail-closed)
+            # Positivas multiproveedor (FAMR): validate acepta los 3 identificadores reales
+            posf=os.path.join(d,"pos.json"); pathlib.Path(posf).write_text(json.dumps({"version":1,"favorites":[{"engine":"opencode","provider":"openrouter","modelId":"meta/muse-ember-1.1:free","tier":"economy"},{"engine":"opencode","provider":"groq","modelId":"openai/gpt-oss-120b","tier":"economy"},{"engine":"opencode","provider":"nvidia","modelId":"z-ai/glm-5.3-flash","tier":"balanced"}]}))
+            pvld=subprocess.run([sys.executable,str(ROOT/"models.py"),"validate","--file",posf],capture_output=True,text=True,timeout=30)
+            self.assertEqual(pvld.returncode,0,pvld.stdout+pvld.stderr)
+            # Symlink en componente INTERMEDIO de la ruta SQLite (control-center -> otro dir)
+            _alt=tempfile.mkdtemp(); os.symlink(os.path.join(d,"control-center"),os.path.join(_alt,"control-center"))
+            slk=subprocess.run([sys.executable,str(ROOT/"models.py"),"export","--state-dir",_alt],capture_output=True,text=True,timeout=30)
+            self.assertNotEqual(slk.returncode,0); self.assertIn("simbólico",slk.stderr+slk.stdout)
             link=os.path.join(tempfile.mkdtemp(),"state-link"); os.symlink(d,link)
             with self.assertRaises(subprocess.CalledProcessError):
                 rpc("ledger.mjs",[msg(1,"initialize")],ROOT,dict(os.environ,FACTORY_STATE_DIR=link))
@@ -507,20 +515,23 @@ class Pilot(unittest.TestCase):
             snapshot_model=body(runs[0])["configurationSnapshot"]["assignments"][0]["modelId"]
             self.assertEqual(snapshot_model,"opencode-go/deepseek-v4.1-flash")
             changed={"version":1,"favorites":[{"engine":"opencode","provider":"opencode-go","modelId":"glm-5.3-flash","tier":"balanced"}],
-              "assignments":[{"agentId":"architect","engine":"opencode","modelId":"opencode-go/mimo-v2.6-flash","permissionMode":"manual","permissionProfile":"read-only","enabled":True}]}
+              "assignments":[{"agentId":"architect","engine":"opencode","modelId":"opencode-go/mimo-v2.6-flash","permissionMode":"manual","permissionProfile":"read-only","enabled":True}],
+              "profiles":{"custom":{"description":"perfil del usuario","assignments":{"architect":"opencode-go/mimo-v2.6-flash"}}}}
             cfg_file=os.path.join(d,"nueva-config.json")
             pathlib.Path(cfg_file).write_text(json.dumps(changed))
             preview=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",cfg_file],capture_output=True,text=True,timeout=30)
             self.assertIn("PREVIEW sin --apply",preview.stdout)  # sin --apply no escribe
             self.assertIn("PREPARADA (no aplicada)",preview.stdout)
             import re as _re
-            mhash=_re.search(r"configHash=([0-9a-f]{64})",preview.stdout); self.assertIsNotNone(mhash)
+            mhash=_re.search(r"configHash=([0-9a-f]{64})",preview.stdout); mphash=_re.search(r"proposalHash=([0-9a-f]{64})",preview.stdout); self.assertIsNotNone(mhash); self.assertIsNotNone(mphash)
             # --apply SIN hash del preview: rechazado (--apply solo no es autorización)
             nohash=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",cfg_file,"--apply"],capture_output=True,text=True,timeout=30)
             self.assertNotEqual(nohash.returncode,0); self.assertIn("--expect-hash",nohash.stderr+nohash.stdout)
-            wrong=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",cfg_file,"--apply","--expect-hash","0"*64],capture_output=True,text=True,timeout=30)
+            wrong=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",cfg_file,"--apply","--expect-hash","0"*64,"--expect-proposal-hash",mphash.group(1)],capture_output=True,text=True,timeout=30)
+            wrongp=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",cfg_file,"--apply","--expect-hash",mhash.group(1),"--expect-proposal-hash","f"*64],capture_output=True,text=True,timeout=30)
+            self.assertNotEqual(wrongp.returncode,0); self.assertIn("propuesta alterada",wrongp.stderr+wrongp.stdout)
             self.assertNotEqual(wrong.returncode,0); self.assertIn("concurrencia",wrong.stderr+wrong.stdout)
-            apply=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",cfg_file,"--apply","--expect-hash",mhash.group(1)],capture_output=True,text=True,timeout=30)
+            apply=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",cfg_file,"--apply","--expect-hash",mhash.group(1),"--expect-proposal-hash",mphash.group(1)],capture_output=True,text=True,timeout=30)
             self.assertIn("importación transaccional aplicada",apply.stdout); self.assertIn("APLICADA",apply.stdout)
             backup=[f for f in os.listdir(d) if f.startswith("model-config-backup-")]
             self.assertEqual(len(backup),1)
@@ -528,6 +539,11 @@ class Pilot(unittest.TestCase):
             # updated_at obligatorio cumplido: favoritos legibles vía ledger (sin NOT NULL violation)
             _db=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite")); _rows=_db.execute("SELECT updated_at FROM favorite_models").fetchall(); _db.close()
             self.assertTrue(_rows and all(r[0] for r in _rows))
+            # Perfiles personalizados PERSISTIDOS (no solo plantilla exportada)
+            _exp=subprocess.run([sys.executable,str(ROOT/"models.py"),"export","--state-dir",d],capture_output=True,text=True,timeout=30)
+            self.assertEqual(json.loads(_exp.stdout)["profiles"]["custom"]["assignments"]["architect"],"opencode-go/mimo-v2.6-flash")
+            _cfg2=rpc("ledger.mjs",[tool(1,"get_model_config",{})],ROOT,env)
+            self.assertEqual(body(_cfg2[0])["profiles"]["custom"]["assignments"]["architect"],"opencode-go/mimo-v2.6-flash")
             after=rpc("ledger.mjs",[tool(1,"get_model_config",{})],ROOT,env)
             afterBody=body(after[0])
             self.assertEqual(afterBody["assignments"][0]["modelId"],"opencode-go/mimo-v2.6-flash")  # importación visible
@@ -547,7 +563,13 @@ class Pilot(unittest.TestCase):
               {"version":1,"assignments":[{"agentId":"architect","engine":"opencode","modelId":"sin-proveedor","permissionProfile":"read-only"}]},
               {"version":1,"assignments":[{"agentId":"architect","engine":"opencode","modelId":"opencode-go/x","permissionProfile":"read-only","enabled":"si"}]},
               {"version":1,"apiKey":"sk-xxx","assignments":[]},
-              {"version":1,"profiles":{"premium":{"assignments":{"architect":"CAMBIAR_MODELO_PREMIUM"}}}}]
+              {"version":1,"profiles":{"premium":{"assignments":{"architect":"CAMBIAR_MODELO_PREMIUM"}}}},
+              {"version":1,"assignments":[{"agentId":"architect","engine":"opencode","modelId":"https://evil.example/model","permissionProfile":"read-only"}]},
+              {"version":1,"assignments":[{"agentId":"architect","engine":"opencode","modelId":"openrouter/../escape","permissionProfile":"read-only"}]},
+              {"version":1,"assignments":[{"agentId":"architect","engine":"opencode","modelId":"openrouter/meta/muse-ember-1.1:free:extra","permissionProfile":"read-only"}]},
+              {"version":1,"assignments":[{"agentId":"architect","engine":"opencode","modelId":"groq/openai/gpt oss","permissionProfile":"read-only"}]},
+              {"version":1,"providers":[{"providerId":"openrouter","kind":"free","connectionRef":"sk-live-secret"}]},
+              {"version":1,"models":[{"providerId":"groq","modelId":"openai/gpt-oss-120b","exactId":"openrouter/openai/gpt-oss-120b","costClass":"free"}]}]
             for idx,case in enumerate(neg_cases):
                 nf=os.path.join(d,f"neg{idx}.json"); pathlib.Path(nf).write_text(json.dumps(case))
                 nv=subprocess.run([sys.executable,str(ROOT/"models.py"),"validate","--file",nf],capture_output=True,text=True,timeout=30)
@@ -555,6 +577,14 @@ class Pilot(unittest.TestCase):
             active=os.path.expanduser("~/.local/state/opencode-software-factory")
             act=subprocess.run([sys.executable,str(ROOT/"models.py"),"export","--state-dir",active],capture_output=True,text=True,timeout=30)
             self.assertNotEqual(act.returncode,0); self.assertIn("solapa",act.stderr+act.stdout)
+            # Positivas multiproveedor (FAMR): validate acepta los 3 identificadores reales
+            posf=os.path.join(d,"pos.json"); pathlib.Path(posf).write_text(json.dumps({"version":1,"favorites":[{"engine":"opencode","provider":"openrouter","modelId":"meta/muse-ember-1.1:free","tier":"economy"},{"engine":"opencode","provider":"groq","modelId":"openai/gpt-oss-120b","tier":"economy"},{"engine":"opencode","provider":"nvidia","modelId":"z-ai/glm-5.3-flash","tier":"balanced"}]}))
+            pvld=subprocess.run([sys.executable,str(ROOT/"models.py"),"validate","--file",posf],capture_output=True,text=True,timeout=30)
+            self.assertEqual(pvld.returncode,0,pvld.stdout+pvld.stderr)
+            # Symlink en componente INTERMEDIO de la ruta SQLite (control-center -> otro dir)
+            _alt=tempfile.mkdtemp(); os.symlink(os.path.join(d,"control-center"),os.path.join(_alt,"control-center"))
+            slk=subprocess.run([sys.executable,str(ROOT/"models.py"),"export","--state-dir",_alt],capture_output=True,text=True,timeout=30)
+            self.assertNotEqual(slk.returncode,0); self.assertIn("simbólico",slk.stderr+slk.stdout)
             link=os.path.join(tempfile.mkdtemp(),"state-link"); os.symlink(d,link)
             lnk=subprocess.run([sys.executable,str(ROOT/"models.py"),"export","--state-dir",link],capture_output=True,text=True,timeout=30)
             self.assertNotEqual(lnk.returncode,0); self.assertIn("enlaces simbólicos",lnk.stderr+lnk.stdout); os.unlink(link)
@@ -563,8 +593,8 @@ class Pilot(unittest.TestCase):
             h2=_re.search(r"configHash=([0-9a-f]{64})",pre2.stdout).group(1)
             empty_fav=os.path.join(d,"sin-favs.json"); pathlib.Path(empty_fav).write_text(json.dumps({"version":1,"favorites":[],"assignments":changed["assignments"]}))
             pre3=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",empty_fav],capture_output=True,text=True,timeout=30)
-            h3=_re.search(r"configHash=([0-9a-f]{64})",pre3.stdout).group(1)
-            app2=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",empty_fav,"--apply","--expect-hash",h3],capture_output=True,text=True,timeout=30)
+            h3=_re.search(r"configHash=([0-9a-f]{64})",pre3.stdout).group(1); ph3=_re.search(r"proposalHash=([0-9a-f]{64})",pre3.stdout).group(1)
+            app2=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",empty_fav,"--apply","--expect-hash",h3,"--expect-proposal-hash",ph3],capture_output=True,text=True,timeout=30)
             self.assertEqual(app2.returncode,0,app2.stderr)
             after_del=rpc("ledger.mjs",[tool(1,"get_model_config",{})],ROOT,env)
             self.assertEqual(body(after_del[0])["favorites"],[])  # favorito ausente eliminado en la misma transacción
@@ -600,8 +630,8 @@ class Pilot(unittest.TestCase):
             rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Migración"})],ROOT,env)  # inicializa BD nativa
             import re as _re
             pv=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",mig],capture_output=True,text=True,timeout=30)
-            hh=_re.search(r"configHash=([0-9a-f]{64})",pv.stdout).group(1)
-            ap=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",mig,"--apply","--expect-hash",hh],capture_output=True,text=True,timeout=30)
+            hh=_re.search(r"configHash=([0-9a-f]{64})",pv.stdout).group(1); ph=_re.search(r"proposalHash=([0-9a-f]{64})",pv.stdout).group(1)
+            ap=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",mig,"--apply","--expect-hash",hh,"--expect-proposal-hash",ph],capture_output=True,text=True,timeout=30)
             self.assertEqual(ap.returncode,0,ap.stdout+ap.stderr)
             cfg=rpc("ledger.mjs",[tool(1,"get_model_config",{})],ROOT,env); cfgB=body(cfg[0])
             self.assertEqual({f["modelId"] for f in cfgB["favorites"]},{"glm-5.3","deepseek-v4.1-flash"})
@@ -619,6 +649,87 @@ class Pilot(unittest.TestCase):
             self.assertIn("fake-model-1",cat2.stdout); self.assertNotIn("fake-model-2",cat2.stdout)  # caché sin refresh
             cat3=subprocess.run([sys.executable,str(ROOT/"models.py"),"catalog","--state-dir",d,"--refresh"],capture_output=True,text=True,timeout=30,env=envcat)
             self.assertIn("fake-model-2",cat3.stdout)  # refresh explícito
+    def test_famr_router(self):
+        import re as _re
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,FACTORY_STATE_DIR=d)
+            rpc("ledger.mjs",[tool(1,"create_task",{"objective":"FAMR"})],ROOT,env)  # BD nativa
+            # Descubrimiento DECLARADO con fixture (sin inferencia): ids multiproveedor reales
+            fixture="opencode-go/deepseek-v4.1-flash\nopencode-go/glm-5.3-flash\nopenrouter/meta/muse-ember-1.1:free\ngroq/openai/gpt-oss-120b\nnvidia/z-ai/glm-5.3-flash\nlmstudio/qwen-local\n\nbasura-sin-provider\n"
+            disc=rpc("router.mjs",[tool(1,"discover_catalog",{"output":fixture})],ROOT,env)
+            dsc=body(disc[0]); self.assertEqual(dsc["models"],6); self.assertGreaterEqual(dsc["providers"],5); self.assertEqual(dsc["skipped"],1)
+            st=rpc("router.mjs",[tool(1,"router_status",{})],ROOT,env); stb=body(st[0])
+            self.assertEqual(stb["authorizedProviders"],0)  # descubierto ≠ autorizado
+            self.assertEqual(stb["blocked"]["claudeAdapter"],"claude_engine_not_implemented_productively")
+            self.assertIn("gatewayAnthropicLocal",stb["blocked"])
+            # Autorización humana: registro+prefs vía models.py (preview + AMBOS hashes)
+            payload={"version":1,"favorites":[],"assignments":[],
+             "providers":[
+              {"providerId":"opencode-go","harness":"opencode","kind":"subscription","privacy":"cloud","connectionRef":"env:FAKE_GO","enabled":True},
+              {"providerId":"groq","harness":"opencode","kind":"free","privacy":"cloud","connectionRef":"env:FAKE_GROQ","enabled":True},
+              {"providerId":"openrouter","harness":"opencode","kind":"free","privacy":"cloud","connectionRef":"env:FAKE_OR","enabled":True},
+              {"providerId":"lmstudio","harness":"opencode","kind":"local","privacy":"local","connectionRef":"local:lmstudio","enabled":True}],
+             "models":[
+              {"providerId":"opencode-go","modelId":"deepseek-v4.1-flash","exactId":"opencode-go/deepseek-v4.1-flash","costClass":"known","costInputPer1M":0.1,"costOutputPer1M":0.2,"quotaKind":"unknown","capabilities":{"tools":True}},
+              {"providerId":"groq","modelId":"openai/gpt-oss-120b","exactId":"groq/openai/gpt-oss-120b","costClass":"free","quotaKind":"unknown","capabilities":{}},
+              {"providerId":"openrouter","modelId":"meta/muse-ember-1.1:free","exactId":"openrouter/meta/muse-ember-1.1:free","costClass":"free","quotaKind":"unknown","capabilities":{"tools":True}},
+              {"providerId":"lmstudio","modelId":"qwen-local","exactId":"lmstudio/qwen-local","costClass":"free","quotaKind":"unknown","capabilities":{}}],
+             "agentPrefs":[{"agentId":"architect","preferredEngine":"opencode","preferredModels":["groq/openai/gpt-oss-120b","openrouter/meta/muse-ember-1.1:free"],"providerPolicy":"subscription+free","privacyRequired":"cloud","allowProviderChange":True,"allowEngineChange":False,"budget":{"maxTokensPerRun":5000}}]}
+            pf=os.path.join(d,"famr.json"); pathlib.Path(pf).write_text(json.dumps(payload))
+            pv=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",pf],capture_output=True,text=True,timeout=30)
+            ch=_re.search(r"configHash=([0-9a-f]{64})",pv.stdout).group(1); ph=_re.search(r"proposalHash=([0-9a-f]{64})",pv.stdout).group(1)
+            ap=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",pf,"--apply","--expect-hash",ch,"--expect-proposal-hash",ph],capture_output=True,text=True,timeout=30)
+            self.assertEqual(ap.returncode,0,ap.stdout+ap.stderr)
+            T="2026-12-12T00:00:00.000Z"
+            def sel(agent,harness="opencode",at=T,**kw):
+                return body(rpc("router.mjs",[tool(1,"route_select",{"threadId":"t1","agentId":agent,"harness":harness,"at":at,**kw})],ROOT,env)[0])
+            s1=sel("architect",budgetTokens=1000)
+            self.assertEqual(s1["status"],"selected"); self.assertEqual(s1["selected"]["exactId"],"groq/openai/gpt-oss-120b")  # preferido > cadena
+            first_decision=s1["decisionId"]
+            # 429 + Retry-After → cooldown determinista; siguiente selección salta al 2º preferido
+            att=body(rpc("router.mjs",[tool(1,"route_record_attempt",{"providerId":"groq","modelId":"openai/gpt-oss-120b","errorKind":"http_429","httpStatus":429,"retryAfterSeconds":300,"at":T})],ROOT,env)[0])
+            self.assertEqual(att["action"],"cooldown"); self.assertFalse(att["consumptionKnown"])
+            s2=sel("architect",at="2026-12-12T00:01:00.000Z",budgetTokens=1000)
+            self.assertEqual(s2["selected"]["exactId"],"openrouter/meta/muse-ember-1.1:free")
+            # Agotamiento → cooldown largo; la cadena pone suscripción antes que local
+            rpc("router.mjs",[tool(1,"route_record_attempt",{"providerId":"openrouter","modelId":"meta/muse-ember-1.1:free","errorKind":"quota_exhausted","at":T})],ROOT,env)
+            s3=sel("architect",at="2026-12-12T00:02:00.000Z",budgetTokens=1000)
+            self.assertEqual(s3["selected"]["exactId"],"opencode-go/deepseek-v4.1-flash")
+            # Cambio de precio → coste desconocido + cooldown; con presupuesto cae a local
+            rpc("router.mjs",[tool(1,"route_record_attempt",{"providerId":"opencode-go","modelId":"deepseek-v4.1-flash","errorKind":"price_changed","at":T})],ROOT,env)
+            s4=sel("architect",at="2026-12-12T00:03:00.000Z",budgetTokens=1000)
+            self.assertEqual(s4["selected"]["exactId"],"lmstudio/qwen-local")
+            # 401 → disabled (circuit breaker); sin candidatos ⇒ blocked (fail-closed)
+            rpc("router.mjs",[tool(1,"route_record_attempt",{"providerId":"lmstudio","modelId":"qwen-local","errorKind":"http_401","httpStatus":401,"at":T})],ROOT,env)
+            s5=sel("architect",at="2026-12-12T00:04:00.000Z",budgetTokens=1000)
+            self.assertEqual(s5["status"],"blocked")
+            # Sin pref (build) + harness claude: fallback de motor NO autorizado ⇒ blocked
+            s6=sel("build",harness="claude",at="2026-12-12T01:00:00.000Z",budgetTokens=1000)
+            self.assertEqual(s6["status"],"blocked"); self.assertTrue(any("fallback" in r for r in s6["blockReasons"]))
+            # Privacidad local: solo lmstudio (disabled) ⇒ blocked por privacidad/estado
+            s7=sel("architect",at="2026-12-12T02:00:00.000Z",budgetTokens=1000,privacyRequired="local")
+            self.assertEqual(s7["status"],"blocked")
+            # Capacidades mínimas: tools=true solo en openrouter/deepseek; deepseek coste desconocido ⇒ con presupuesto no; openrouter (cooldown vencido) sí
+            s8=sel("architect",at="2026-12-12T02:00:00.000Z",budgetTokens=1000,requiredCapabilities={"tools":True})
+            self.assertEqual(s8["status"],"selected"); self.assertEqual(s8["selected"]["exactId"],"openrouter/meta/muse-ember-1.1:free")
+            # Presupuesto del pref excedido ⇒ blocked aunque haya candidato
+            s9=sel("architect",at="2026-12-12T02:00:00.000Z",budgetTokens=99999)
+            self.assertEqual(s9["status"],"blocked"); self.assertTrue(any("budget-exceeded" in r for r in s9["blockReasons"]))
+            # Recuperación: reactivar disabled sin razón ⇒ error; con razón humana ⇒ ok
+            badrec=rpc("router.mjs",[tool(1,"route_recover",{"providerId":"lmstudio","modelId":"qwen-local","manualReenable":True,"at":T})],ROOT,env)
+            self.assertTrue(badrec[0]["result"]["isError"])
+            rec=body(rpc("router.mjs",[tool(1,"route_recover",{"providerId":"lmstudio","modelId":"qwen-local","manualReenable":True,"reason":"clave rotada por el operador","at":T})],ROOT,env)[0])
+            self.assertEqual(rec["modelsReenabled"],1)
+            # Snapshot histórico inmutable: la primera decisión sigue apuntando a groq
+            decs=body(rpc("router.mjs",[tool(1,"router_decisions",{"threadId":"t1","limit":50})],ROOT,env)[0])["decisions"]
+            self.assertGreaterEqual(len(decs),9)
+            first=[x for x in decs if x["id"]==first_decision][0]
+            self.assertEqual(first["selected_provider"],"groq")
+            # CLI empaquetada en el plugin (sin depender del checkout)
+            packaged=PLUGIN/"scripts"/"models.py"
+            self.assertTrue(packaged.is_file())
+            vld=subprocess.run([sys.executable,str(packaged),"validate","--file",pf],capture_output=True,text=True,timeout=30)
+            self.assertEqual(vld.returncode,0,vld.stdout+vld.stderr)
     def test_audit_simulation(self):
         with tempfile.TemporaryDirectory() as d:
             env=dict(os.environ,FACTORY_STATE_DIR=d)

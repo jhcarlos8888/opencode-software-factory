@@ -7,5 +7,5 @@ allowed-tools: mcp__plugin_factory_ledger__get_model_config
 
 Llama a `get_model_config` y presenta la lista de favoritos (motor/proveedor/modelo/nivel).
 
-- **Cambios**: exclusivamente por la CLI humana `python3 native/models.py export/import/revert`. Si el usuario quiere añadir o quitar favoritos, prepara el JSON con el campo `favorites` y entrégaselo para que él aplique `models.py import --apply` (transaccional, con respaldo y reversión). No apliques ni simules aplicar cambios desde aquí.
+- **Cambios**: exclusivamente por la CLI humana `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/models.py export/import/revert`. Si el usuario quiere añadir o quitar favoritos, prepara el JSON con el campo `favorites` y entrégaselo para que él aplique `models.py import --apply` (transaccional, con respaldo y reversión). No apliques ni simules aplicar cambios desde aquí.
 - Distingue: modelo disponible (catálogo declarado), favorito (preferencia guardada), asignado (por especialista) y efectivo (lo que realmente ejecutará cada ruta).

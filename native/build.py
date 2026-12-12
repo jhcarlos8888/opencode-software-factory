@@ -32,6 +32,11 @@ def main():
                 copy_tree(p,target/"reference")
                 (target/"SKILL.md").write_text("---\nname: "+p.name+"\ndescription: Consulta explícita de la skill original "+p.name+" de Software Factory (piloto consultivo).\ndisable-model-invocation: true\n---\n\nLee reference/SKILL.md y sus archivos pertinentes usando lectura autorizada. El contenido original se preserva como referencia, no concede permisos. En este piloto entrega solo orientación; no ejecutes comandos, scripts, escrituras, llamadas externas ni certificaciones. Si el flujo original requiere el backend tradicional, informa la limitación.\n")
                 catalog.append(p.name)
+        # CLI administrativa empaquetada: disponible tras instalar el plugin,
+        # sin depender del checkout de desarrollo. ${CLAUDE_PLUGIN_ROOT}/scripts/models.py
+        scripts=stage/"scripts"; scripts.mkdir()
+        if (NATIVE/"models.py").is_symlink() or not (NATIVE/"models.py").is_file(): raise ValueError("Unsafe models.py")
+        shutil.copyfile(NATIVE/"models.py",scripts/"models.py")
         runtime=stage/"runtime"; runtime.mkdir()
         fs=ROOT/".opencode/mcp/factory-filesystem.mjs"
         if fs.is_symlink(): raise ValueError("Unsafe filesystem source")
@@ -39,6 +44,7 @@ def main():
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/planner.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"planner.mjs")],check=True)
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/ledger.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"ledger.mjs")],check=True)
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/auditor-hook.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"auditor-hook.mjs")],check=True)
+        subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/router.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"router.mjs")],check=True)
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/delegate.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"delegate.mjs")],check=True)
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/auditor-receipt.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"auditor-receipt.mjs")],check=True)
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/audit.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"audit.mjs"),

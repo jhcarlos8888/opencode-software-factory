@@ -1,6 +1,6 @@
 # Matriz final de capacidades — Claude Native Factory
 
-Fecha: 2026-12-12 (actualización Ember, sin inferencia real). Base: `5b9f50d` + checkpoint 2; test_pilot 24/24, validate --strict ×2 PASS, `npm run verify` exit 0.
+Fecha: 2026-12-12 (FAMR fase 1). Base: checkpoint FAMR tras `e01c7f5`; test_pilot 25/25, validate --strict ×2 PASS, `npm run verify` exit 0.
 
 Niveles (excluyentes y honestos — una capacidad se reporta en su nivel MÁXIMO alcanzado):
 
@@ -33,6 +33,7 @@ Niveles (excluyentes y honestos — una capacidad se reporta en su nivel MÁXIMO
 | Delegación OpenCode: cliente real contra proceso controlado (sesión auténtica, validación de turno, uso) — con prevención de ejecuciones duplicadas (solo queued/failed reintentables) | **VS** | `test_delegate_execution_mock` (mock `opencode serve`; duplicado rechazado) |
 | Cancelación inter-proceso efectiva (interrupt + DELETE + SIGTERM) | **VS** | `test_effective_cancellation` (mock lento cancelado a los ~3 s desde otra sesión) |
 | Perfiles multiproveedor (`profiles.json` editable por el usuario, bloqueo por perfil) | **VL** | `test_profiles_functional` (perfil anthropic bloquea delegación con flags activos) |
+| **FAMR fase 1**: registro persistente proveedores/modelos/prefs, router determinista MCP (`factory_router`) con circuit-breakers/cooldowns y decisiones-snapshot, descubrimiento declarado, perfiles personalizados persistidos, IDs multiproveedor, doble hash de autorización, CLI empaquetada; comandos `/factory:providers|quota|router|benchmark`; gateway Anthropic solo diseño |
 | Gestión centralizada de modelos: CLI humana `native/models.py` (export/import con preview+`--expect-hash`/revert/migrate-from-original/catalog/validate; state-dir canónico, backups 0600 O_EXCL, validación estricta, borrado transaccional de favoritos) + `get_model_config` solo-lectura + comandos `/factory:models|favorites|assign|profile` | **VL** | `test_model_config_management` + `test_catalog_and_migration` (24/24); manual `10-manual-modelos.md`; inventario `09-continuidad-ember.md` |
 | Auditoría de seguridad: orquestador real completo en simulación (6 fases, validadores oficiales, presupuestos con reservas) — perfiles quick/standard/deep con presupuestos por perfil (perfil desconocido: fail-closed) | **VS** | `test_audit_simulation` + `test_audit_profiles_and_cancel` |
 | Identidad de simulación persistida (`executionMode` en consulta; sim-* nunca se reetiqueta) | **VL** | `audit_get_run` con nota explícita; aserción de nota |
