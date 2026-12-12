@@ -259,3 +259,37 @@ Coste desconocido excluido SIEMPRE; clases subscription/free/known/unknown con `
   Suite nativa 43/43; plugin y marketplace estrictos PASS.
 - La estimación preventiva no sustituye cuotas reales ni límites del
   proveedor. La aceptación externa y el despliegue siguen pendientes.
+
+## Aceptación del plugin completo y candidatos Groq
+
+### Evidencia del contrato integrado (2026-12-12, código 4951652)
+
+- Claude Code 2.1.346 cargó el plugin empaquetado con --plugin-dir en un
+  proyecto sintético y HOME aislado. Los seis MCP conectaron y completaron
+  una operación cada uno: filesystem/read_file, planner/plan_task,
+  ledger/ledger_status, delegate/delegate_status, audit/audit_status y
+  router/router_status.
+- Siete solicitudes streaming mediante el gateway con upstream sintético
+  local, siete liquidaciones de presupuesto, seis recibos PostToolUse y
+  respuesta final exacta. No hubo inferencia externa en esta prueba.
+- No equivale a ejecutar una delegación, auditoría o remediación real;
+  esas capacidades y la contingencia externa siguen pendientes.
+
+### Groq: conjunto inicial de candidatos
+
+El operador informa que solamente estos tres modelos le responden en su
+entorno. Esto es evidencia reportada, no una verificación independiente
+de disponibilidad universal, cuota, herramientas ni condiciones de uso:
+
+| ID exacto FAMR | Uso candidato |
+| --- | --- |
+| groq/openai/gpt-oss-120b | razonamiento, arquitectura y revisión |
+| groq/openai/gpt-oss-20b | QA sencillo y contingencia |
+| groq/qwen/qwen3.8-27b | implementación |
+
+La consulta directa del catálogo desde el entorno de aceptación devolvió
+HTTP 403 anteriormente. No se activa ningún modelo por esta evidencia
+reportada, ni se extrapola una cuota gratuita. Mantener los demás modelos
+Groq fuera de la selección automática hasta verificar acceso, precio,
+condiciones y capacidades. El ranking por especialista requiere benchmark
+comparable; no se alteran preferencias activas.
