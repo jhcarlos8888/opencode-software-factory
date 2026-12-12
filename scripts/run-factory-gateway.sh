@@ -1,40 +1,84 @@
 #!/usr/bin/env bash
-# Launcher del gateway FAMR (Fase VI, operador). Sin secretos en el repo:
-# las claves se cargan desde ~/.config/software-factory/secrets/providers.env
-# (aprovisionado por scripts/provision-provider-secrets.py, permisos 600).
+# Launcher del gateway FAMR (Misión III §2/§4, operador). SIN source/eval:
+# el archivo de secretos se PARSEA como datos con un cargador estricto.
+# - Propietario = euid, permisos 600, sin symlinks (archivo ni directorio).
+# - Lista cerrada de variables; líneas malformadas o duplicadas rechazan todo.
+# - Solo se inyectan credenciales de proveedores HABILITADOS según
+#   FACTORY_GATEWAY_PROVIDERS (def. openrouter). FACTORY_PROVIDER_KEY_APMIX
+#   jamás se inyecta (proveedor no identificado).
+# - Los valores nunca se imprimen; FACTORY_GATEWAY_DRY_RUN=1 lista SOLO nombres.
 # Uso: FACTORY_GATEWAY_TOKEN=<token> scripts/run-factory-gateway.sh [STATE_DIR]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
-STATE_DIR="${1:-${FACTORY_GATEWAY_STATE_DIR:-$HOME/.local/state/factory-gateway}}"
+STATE_DIR="${1:-${FACTORY_NATIVE_STATE_DIR:-${FACTORY_GATEWAY_STATE_DIR:-$HOME/.local/state/factory-gateway}}}"
 SECRETS_FILE="${FACTORY_SECRETS_FILE:-$HOME/.config/software-factory/secrets/providers.env}"
+PROVIDERS_CSV="${FACTORY_GATEWAY_PROVIDERS:-openrouter}"
 
-if [[ -z "${FACTORY_GATEWAY_TOKEN:-}" ]]; then
-  echo "RECHAZADO: define FACTORY_GATEWAY_TOKEN en el entorno del operador (no lo escribas en archivos del repo)." >&2
-  exit 2
-fi
-if [[ ! -f "$STATE_DIR/control-center/control-center.sqlite" ]]; then
-  echo "RECHAZADO: estado FAMR no inicializado en $STATE_DIR (inicializa con una sesión del plugin y registra modelos con native/models.py)." >&2
-  exit 2
-fi
+reject() { echo "RECHAZADO: $1" >&2; exit 2; }
+
+[[ -n "${FACTORY_GATEWAY_TOKEN:-}" ]] || reject "define FACTORY_GATEWAY_TOKEN en el entorno del operador (no lo escribas en archivos del repo)."
+[[ -f "$STATE_DIR/control-center/control-center.sqlite" ]] || reject "estado nativo no inicializado en $STATE_DIR (inicializa con el launcher factory-claude o una sesión del plugin)."
+
+# --- Cargador estricto de secretos (datos, jamás código) ---
+declare -A _KEY_FOR_PROVIDER=(
+  [openrouter]=OPENROUTER_API_KEY
+  [groq]=GROQ_API_KEY
+  [nvidia]=NVIDIA_API_KEY
+  [opencode-go]=OPENCODE_GO_API_KEY
+)
+declare -A _ALLOWED_NAMES=(
+  [OPENROUTER_API_KEY]=1 [GROQ_API_KEY]=1 [NVIDIA_API_KEY]=1
+  [OPENCODE_GO_API_KEY]=1 [FACTORY_PROVIDER_KEY_APMIX]=1
+)
+declare -A _INJECT=()
+IFS=',' read -ra _PROVS <<< "$PROVIDERS_CSV"
+for _p in "${_PROVS[@]}"; do
+  _p="${_p//[[:space:]]/}"
+  [[ -n "${_KEY_FOR_PROVIDER[$_p]:-}" ]] || reject "proveedor no reconocido en FACTORY_GATEWAY_PROVIDERS: ${_p} (sin mapeo de credencial cerrado)."
+  _INJECT["${_KEY_FOR_PROVIDER[$_p]}"]=1
+done
+
+LOADED_NAMES=()
 if [[ -f "$SECRETS_FILE" ]]; then
-  mode="$(stat -c '%a' "$SECRETS_FILE")"
-  if [[ "$mode" != "600" ]]; then
-    echo "RECHAZADO: $SECRETS_FILE debe tener permisos 600 (tiene $mode); reaprovisiona con scripts/provision-provider-secrets.py" >&2
-    exit 2
-  fi
-  set -a
-  # shellcheck disable=SC1090
-  . "$SECRETS_FILE"
-  set +a
+  [[ ! -L "$SECRETS_FILE" ]] || reject "el archivo de secretos es un enlace simbólico; fail-closed."
+  _sdir="$(dirname "$SECRETS_FILE")"
+  [[ ! -L "$_sdir" ]] || reject "el directorio de secretos es un enlace simbólico; fail-closed."
+  _owner="$(stat -c '%u' "$SECRETS_FILE")"
+  [[ "$_owner" == "$(id -u)" ]] || reject "propietario del archivo de secretos distinto del euid."
+  _mode="$(stat -c '%a' "$SECRETS_FILE")"
+  [[ "$_mode" == "600" ]] || reject "permisos del archivo de secretos deben ser 600 (tiene $_mode); reaprovisiona con scripts/provision-provider-secrets.py."
+  declare -A _SEEN=()
+  while IFS= read -r _line || [[ -n "$_line" ]]; do
+    [[ -z "$_line" || "$_line" == \#* ]] && continue
+    if [[ ! "$_line" =~ ^([A-Z][A-Z0-9_]{2,63})=([A-Za-z0-9][A-Za-z0-9._~+/@:=-]*)$ ]]; then
+      reject "línea de secretos malformada (formato NOMBRE=valor con charset de clave); nada se inyectó."
+    fi
+    _name="${BASH_REMATCH[1]}"; _value="${BASH_REMATCH[2]}"
+    [[ ${#_value} -le 512 ]] || reject "valor demasiado largo para ${_name}."
+    [[ -n "${_ALLOWED_NAMES[$_name]:-}" ]] || reject "variable no autorizada en el archivo de secretos: ${_name} (lista cerrada)."
+    [[ -z "${_SEEN[$_name]:-}" ]] || reject "variable duplicada en el archivo de secretos: ${_name}."
+    _SEEN["$_name"]=1
+    if [[ -n "${_INJECT[$_name]:-}" ]]; then
+      export "${_name}=${_value}"
+      LOADED_NAMES+=("$_name")
+    fi
+    unset _value
+  done < "$SECRETS_FILE"
 else
   echo "AVISO: sin archivo de secretos en $SECRETS_FILE; el gateway fallará cerrado al upstream." >&2
 fi
 
+if [[ "${FACTORY_GATEWAY_DRY_RUN:-}" == "1" ]]; then
+  echo "DRY-RUN OK: variables inyectadas (solo nombres): ${LOADED_NAMES[*]:-(ninguna)}"
+  exit 0
+fi
+
+export FACTORY_NATIVE_STATE_DIR="$STATE_DIR"
 export FACTORY_GATEWAY_STATE_DIR="$STATE_DIR"
 export FACTORY_GATEWAY_REQUIRE_REGISTRY="${FACTORY_GATEWAY_REQUIRE_REGISTRY:-1}"
-export FACTORY_GATEWAY_PROVIDERS="${FACTORY_GATEWAY_PROVIDERS:-openrouter}"
+export FACTORY_GATEWAY_PROVIDERS="$PROVIDERS_CSV"
 export FACTORY_GATEWAY_UPSTREAM_OPENROUTER="${FACTORY_GATEWAY_UPSTREAM_OPENROUTER:-https://openrouter.ai/api/v1}"
 export FACTORY_GATEWAY_PROTOCOL_OPENROUTER="${FACTORY_GATEWAY_PROTOCOL_OPENROUTER:-anthropic}"
 export FACTORY_GATEWAY_KEYENV_OPENROUTER="${FACTORY_GATEWAY_KEYENV_OPENROUTER:-OPENROUTER_API_KEY}"

@@ -1042,6 +1042,46 @@ class Pilot(unittest.TestCase):
                 st=c.execute("SELECT status FROM execution_agents WHERE agent_id='reviewer'").fetchone()[0]
             self.assertEqual(st,"queued")  # jamás invocado en los bloqueos
 
+    def test_missionIII_gateway_launcher_strict_secrets(self):
+        # Misión III §2: el launcher PARSEA secretos como datos (sin source/eval):
+        # lista cerrada, charset estricto, sin duplicados, solo inyecta proveedores
+        # habilitados y jamás APMIX. Dry-run lista solo nombres.
+        with tempfile.TemporaryDirectory() as d:
+            state=pathlib.Path(d,"state"); state.mkdir()
+            project=pathlib.Path(d,"project"); project.mkdir()
+            env=dict(os.environ,FACTORY_NATIVE_STATE_DIR=str(state)); env.pop("FACTORY_STATE_DIR",None)
+            rpc("ledger.mjs",[tool(1,"create_task",{"objective":"init launcher test"})],project,env)
+            self.assertTrue((state/"control-center/control-center.sqlite").exists())
+            script=str(ROOT.parent/"scripts/run-factory-gateway.sh")
+            def run_launcher(content,mode=0o600,extra_env=None,secret_name="providers.env"):
+                sec=pathlib.Path(d,secret_name); sec.write_text(content); os.chmod(sec,mode)
+                e=dict(os.environ,FACTORY_GATEWAY_TOKEN="tok-test",FACTORY_GATEWAY_DRY_RUN="1",FACTORY_SECRETS_FILE=str(sec))
+                sys.path.insert(0,str(ROOT));
+                if extra_env: e.update(extra_env)
+                return subprocess.run(["bash",script,str(state)],capture_output=True,text=True,timeout=30,env=e,cwd=str(ROOT))
+            FAKE="FAKEVALUE-for-launcher-test-001"
+            r=run_launcher(f"OPENROUTER_API_KEY={FAKE}\nFACTORY_PROVIDER_KEY_APMIX=FAKEVALUE-apmix-test\n")
+            self.assertEqual(r.returncode,0,r.stderr)
+            self.assertIn("OPENROUTER_API_KEY",r.stdout)
+            self.assertNotIn("APMIX",r.stdout); self.assertNotIn(FAKE,r.stdout+r.stderr)
+            for bad in ["PATH=/usr/bin\n", f"OPENROUTER_API_KEY={FAKE}\nOPENROUTER_API_KEY={FAKE}x\n",
+                        "OPENROUTER_API_KEY=abc$(id)\n", "OPENROUTER_API_KEY=abc;rm -rf\n", "export OPENROUTER_API_KEY=x\n"]:
+                rr=run_launcher(bad)
+                self.assertEqual(rr.returncode,2,bad[:30]+rr.stdout+rr.stderr)
+                self.assertNotIn(FAKE,rr.stdout+rr.stderr)
+            rr=run_launcher(f"OPENROUTER_API_KEY={FAKE}\n",mode=0o644)
+            self.assertEqual(rr.returncode,2,rr.stdout+rr.stderr)
+            # Proveedor no habilitado: su clave NO se inyecta (dry-run sin el nombre)
+            rr=run_launcher(f"GROQ_API_KEY={FAKE}\n",extra_env={"FACTORY_GATEWAY_PROVIDERS":"openrouter"})
+            self.assertEqual(rr.returncode,0,rr.stderr); self.assertNotIn("GROQ_API_KEY",rr.stdout)
+            rr=run_launcher(f"GROQ_API_KEY={FAKE}\n",extra_env={"FACTORY_GATEWAY_PROVIDERS":"openrouter,groq"})
+            self.assertEqual(rr.returncode,0,rr.stderr); self.assertIn("GROQ_API_KEY",rr.stdout)
+            # Symlink al archivo de secretos: rechazado
+            target=pathlib.Path(d,"real.env"); target.write_text(f"OPENROUTER_API_KEY={FAKE}\n"); os.chmod(target,0o600)
+            link=pathlib.Path(d,"link.env"); link.symlink_to(target)
+            e=dict(os.environ,FACTORY_GATEWAY_TOKEN="tok-test",FACTORY_GATEWAY_DRY_RUN="1",FACTORY_SECRETS_FILE=str(link))
+            rr=subprocess.run(["bash",script,str(state)],capture_output=True,text=True,timeout=30,env=e,cwd=str(ROOT))
+            self.assertEqual(rr.returncode,2,rr.stdout+rr.stderr)
     def test_missionIII_unified_native_state(self):
         # Misión III §1: ledger, delegate y gateway comparten UNA base vía
         # FACTORY_NATIVE_STATE_DIR (sin FACTORY_STATE_DIR ni GATEWAY_STATE_DIR):
