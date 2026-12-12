@@ -106,6 +106,68 @@ export function routerReserve(dbPath:string,decisionId:number,threadId:string,ag
   db.exec("COMMIT");return true;
  }catch{try{db.exec("ROLLBACK");}catch{}return false;}finally{db.close();}
 }
+/** Orden de contingencia por defecto (§2): OpenCode Go → OpenCode Free →
+ *  otros proveedores gratuitos autorizados → local → suscripción resto → otros. */
+export function providerGroupOrder(providerId:string,kind:string):number{
+ if(providerId==="opencode-go")return 0;
+ if(providerId==="opencode")return 1;
+ if(kind==="free")return 2;
+ if(kind==="local")return 3;
+ if(kind==="subscription")return 4;
+ return 5;
+}
+/**
+ * Candidatos autorizables para un especialista: semilla (snapshot/asignación)
+ * + preferredModels persistidos + modelos registrados del harness, ordenados
+ * según providerGroupOrder (o semilla primero en modo "seed-first" [audit]).
+ * La elegibilidad fina la decide routerGuard por candidato: esta lista solo
+ * ordena; jamás autoriza por sí misma. Sin registro ⇒ solo la semilla.
+ */
+export function listFamrCandidates(dbPath:string,agentId:string,engine:string,seedExactId:string,mode:"group"|"seed-first"="group"):string[]{
+ let pool=[seedExactId];
+ try{
+  const db=openDb(dbPath);
+  try{
+   const prefRow=db.prepare("SELECT payload_json FROM router_agent_prefs WHERE agent_id=?").get(agentId) as {payload_json:string}|undefined;
+   let preferred:string[]=[];
+   if(prefRow){const pref=JSON.parse(prefRow.payload_json) as {preferredModels?:unknown};if(Array.isArray(pref.preferredModels))preferred=pref.preferredModels.filter(x=>typeof x==="string") as string[];}
+   const providers=new Map<string,ProviderRow>((db.prepare("SELECT provider_id,harness,kind,privacy,connection_ref,enabled FROM router_providers").all() as ProviderRow[]).map(p=>[p.provider_id,p]));
+   const kinds=new Map<string,string>([...providers.values()].map(p=>[p.provider_id,p.kind]));
+   const rows=db.prepare("SELECT exact_id,provider_id FROM router_models").all() as Array<{exact_id:string;provider_id:string}>;
+   const registered=rows.filter(r=>{const pv=providers.get(r.provider_id);return pv&&(pv.harness===engine||pv.harness==="any");}).map(r=>r.exact_id);
+   const all=[seedExactId,...preferred,...registered];
+   pool=[...new Set(all)];
+   const groupOf=(exact:string)=>providerGroupOrder(exact.split("/")[0],kinds.get(exact.split("/")[0])??"other");
+   pool.sort((a,b)=>{
+    if(mode==="seed-first"){const sa=a===seedExactId?0:1,sb=b===seedExactId?0:1;if(sa!==sb)return sa-sb;}
+    const ga=groupOf(a),gb=groupOf(b);if(ga!==gb)return ga-gb;
+    const pa=preferred.indexOf(a),pb=preferred.indexOf(b);
+    const ia=pa===-1?999:pa,ib=pb===-1?999:pb;if(ia!==ib)return ia-ib;
+    return a.localeCompare(b);
+   });
+  }finally{db.close();}
+ }catch{/* sin registro legible: solo semilla; routerGuard decidirá fail-closed/legacy */}
+ return pool;
+}
+/** Cooldown de proveedor persistido (p. ej. 429 del ejecutor): la cuota es compartida. */
+export function setProviderCooldown(dbPath:string,providerId:string,seconds:number,reason:string):void{
+ let db:DatabaseSync;try{db=openDb(dbPath);}catch{return;}
+ try{
+  db.exec(GUARD_DDL);
+  const until=new Date(Date.now()+Math.max(1,Math.floor(seconds))*1000).toISOString();
+  db.prepare("INSERT INTO router_provider_cooldowns (provider_id,scope_key,cooldown_until,reason,updated_at) VALUES (?,'provider',?,?,?) ON CONFLICT(provider_id,scope_key) DO UPDATE SET cooldown_until=excluded.cooldown_until,reason=excluded.reason,updated_at=excluded.updated_at").run(providerId,until,String(reason).slice(0,120),new Date().toISOString());
+ }catch{}finally{db.close();}
+}
+/**
+ * Libera una reserva SIN liquidar (DELETE solo si sigue 'reserved'). Uso
+ * exclusivamente para fallos probados localmente ANTES del prompt (sin
+ * efectos de inferencia posibles): la reserva jamás llegó a representar
+ * consumo potencial. Jamás usar tras enviar un prompt (ahí settled_unknown).
+ */
+export function routerRelease(dbPath:string,decisionId:number):void{
+ let db:DatabaseSync;try{db=openDb(dbPath);}catch{return;}
+ try{db.exec(GUARD_DDL);db.prepare("DELETE FROM router_budget_reservations WHERE decision_id=? AND state='reserved'").run(decisionId);}catch{}finally{db.close();}
+}
 export function routerSettle(dbPath:string,decisionId:number,consumption:{inputTokens?:number;outputTokens?:number}|null):void{
  let db:DatabaseSync;try{db=openDb(dbPath);}catch{return;}
  try{

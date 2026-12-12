@@ -106,3 +106,57 @@ Coste desconocido excluido SIEMPRE; clases subscription/free/known/unknown con `
   timeout sin duplicar), `test_audit_claude_unknown_usage_and_identity`.
   Suite: 36/36, validate --strict ×2 PASS, `npm run verify` exit 0.
   Sigue sin ejercerse inferencia real; certificación productiva BLOQUEADA.
+
+## §G (cierre de bloqueos de seguridad e integración)
+
+- **§1 Identidad del gateway vinculada a BD**: con registro presente,
+  `x-factory-agent`/`x-factory-run-id` dejan de ser autoridad. Se exige
+  agente con pref persistida + run existente y activo en `execution_runs` +
+  agente en el roster (`execution_agents`) de ese run; sin vínculo ⇒ 403 sin
+  tocar ningún upstream. El presupuesto se acumula por el `thread_id`
+  resuelto **del run** (no por la cabecera): cambiar el run dentro del mismo
+  thread no reinicia el presupuesto. Repro de revisión cerrado: autorizado
+  con presupuesto 0 ⇒ 429 sin llamadas; agente inventado ⇒ 403 sin llamadas.
+  El coordinador principal es el agente `cloud-arbiter` (pref + roster
+  sembrados por el operador); el modo solo-entorno sin BD no cambia.
+- **§2 Contingencia efectiva**: delegate, auditoría (principal y
+  remediación) y gateway comparten la misma autorización por candidato:
+  guardia del núcleo único + reserva ANTES de invocar, en orden de grupo
+  Go → OpenCode → gratuitos autorizados → local → suscripción → otros
+  (semilla primero en auditoría). En delegate, un fallo **probado antes del
+  prompt** libera la reserva (jamás representó consumo) y ejecuta el
+  siguiente candidato autorizado, con cooldown persistido ante 429/cuota;
+  tras el prompt jamás se repite en otro modelo. El modelo efectivo se
+  registra en instrucción/evidencia; el snapshot histórico no se modifica.
+  En el gateway la contingencia sigue siendo por intentos independientes
+  pre-respuesta (`router_attempts`), con la reserva única de la decisión.
+- **§3 Privacidad/fechas**: `parseValidDate` valida calendario real
+  (2026-11-31 es inválido); la cuota verificada tiene ventana propia de
+  30 días (`QUOTA_MAX_AGE_MS`, `quotaExpiresAt` opcional); para datos
+  confidenciales `trainsOnData` debe ser `false` **explícito** (ausente ⇒
+  inelegible). Consumo desconocido jamás se liquida como 0: en delegate se
+  normaliza a `null` conservador (`usageKnown` en el resultado).
+- **§4 Sandbox bwrap progresivo**: `FACTORY_SANDBOX_BWRAP=1` + grant humano
+  vigente (archivo escrito SOLO por la CLI humana `models.py
+  sandbox-grant/sandbox-revoke/sandbox-grants-view`; ninguna herramienta
+  MCP/LLM puede concederlo) envuelve los servidores OpenCode de
+  delegate/auditoría: proyecto ro por defecto, solo binds de sistema/proyecto/
+  estado aislado, `--die-with-parent`, sin `--unshare-net` en modo servidor
+  (loopback con contraseña efímera) y recibos append-only con hash
+  encadenado (`sandbox-receipts.jsonl`). Sin bwrap o sin grant ⇒ bloqueado.
+  `list_grants` del ledger expone también los grants de sandbox (solo
+  lectura). El canal humano→hook de grants persistentes históricos sigue
+  sin callback (documentado en 08); el sandbox sí está integrado por grants.
+- **§5 Robustez**: el servidor de pruebas del gateway ya no imprime
+  `BrokenPipeError` cuando el cliente cancela/recibe timeout (servidor
+  silencioso en tests) y el gateway registra `res.on('error')`. `max_tokens`
+  sigue siendo una estimación por petición: el control real es la reserva
+  acumulada liquidada con el consumo observado (o conservador si es
+  desconocido).
+- **Regresiones nuevas**: `test_gateway_identity_binding_thread_budget`,
+  `test_delegate_contingency_preprompt`,
+  `test_famr_privacy_and_date_boundaries`, `test_sandbox_bwrap_grants`
+  (bwrap real: lectura sí, escritura denegada, secreto fuera de binds
+  invisible, revocación bloquea). Suite: 40/40, validate --strict ×2 PASS,
+  `npm run verify` PASS. Sin inferencia real contra proveedores; la
+  certificación productiva sigue BLOQUEADA para ChatGPT/usuario.

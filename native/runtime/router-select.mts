@@ -4,12 +4,33 @@
 export const POLICY_KINDS:Record<string,string[]>={"subscription-only":["subscription"],"subscription+free":["subscription","free","local"],"free-only":["free"],"local-only":["local"],"paid-only":["paid"],"custom":["subscription","free","local","other","paid"]};
 /** Vigencia máxima de una verificación de precio/cuota (90 días). */
 export const VERIFICATION_MAX_AGE_MS=90*24*3600*1000;
-const ISO_DATE_RE=/^\d{4}-\d{2}-\d{2}([Tt ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/;
-/** Fecha estrictamente válida (ISO) o null. Una fecha presente pero inválida NO es evidencia. */
+/** La cuota verificada hace 89 días NO prueba disponibilidad actual: ventana propia de 30 días (§3). */
+export const QUOTA_MAX_AGE_MS=30*24*3600*1000;
+export function quotaFreshness(value:unknown,atMs:number):"fresh"|"invalid"|"future"|"stale"{
+ const ms=parseValidDate(value);
+ if(ms===null)return "invalid";
+ if(ms>atMs)return "future";
+ if(atMs-ms>QUOTA_MAX_AGE_MS)return "stale";
+ return "fresh";
+}
+const ISO_DATE_RE=/^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/;
+/** Fecha estrictamente válida (ISO y de CALENDARIO) o null. Una fecha
+ *  presente pero imposible (p. ej. 2026-11-31) NO es evidencia (§3). */
 export function parseValidDate(value:unknown):number|null{
- if(typeof value!=="string"||!ISO_DATE_RE.test(value.trim()))return null;
+ if(typeof value!=="string")return null;
+ const m=ISO_DATE_RE.exec(value.trim());
+ if(!m)return null;
  const ms=Date.parse(value.trim());
- return Number.isFinite(ms)?ms:null;
+ if(!Number.isFinite(ms))return null;
+ const d=new Date(ms);
+ // Verificar componentes UTC cuando no hay offset; con offset, verificar
+ // que la fecha de calendario exista vía Date.UTC de los componentes locales.
+ const y=Number(m[1]),mo=Number(m[2]),da=Number(m[3]);
+ const hh=m[4]===undefined?0:Number(m[4]),mi=m[5]===undefined?0:Number(m[5]),ss=m[6]===undefined?0:Number(m[6]);
+ if(mo<1||mo>12||da<1||da>31||hh>23||mi>59||ss>60)return null;
+ const probe=new Date(Date.UTC(y,mo-1,da,hh,mi,ss));
+ if(probe.getUTCFullYear()!==y||probe.getUTCMonth()!==mo-1||probe.getUTCDate()!==da||probe.getUTCHours()!==hh||probe.getUTCMinutes()!==mi)return null;
+ return ms;
 }
 export type Freshness="fresh"|"invalid"|"future"|"stale";
 export function timestampFreshness(value:unknown,atMs:number):Freshness{
@@ -122,8 +143,13 @@ export function evaluateEligibility(m:ModelRow,ctx:EligibilityContext):Eligibili
  // su cuota de plataforma y el paid se paga por uso verificado.)
  if(m.cost_class==="subscription"){
   if(m.quota_kind!=="known")return {ok:false,reason:"subscription-quota-unverified"};
-  const qf=timestampFreshness(elig.quotaVerifiedAt,atMs);
-  if(qf!=="fresh")return {ok:false,reason:"subscription-quota-unverified"};
+  const qf=quotaFreshness(elig.quotaVerifiedAt,atMs);
+  if(qf!=="fresh")return {ok:false,reason:qf==="stale"?"subscription-quota-stale":"subscription-quota-unverified"};
+  if(elig.quotaExpiresAt!==undefined){
+   const qe=parseValidDate(elig.quotaExpiresAt);
+   if(qe===null)return {ok:false,reason:"subscription-quota-unverified"};
+   if(qe<=atMs)return {ok:false,reason:"subscription-quota-stale"};
+  }
   if(elig.additionalBillingBlocked!==true)return {ok:false,reason:"subscription-overage-not-blocked"};
  }
  // A5/A6: uso/privacidad explícitos según clasificación de los datos.
@@ -133,6 +159,9 @@ export function evaluateEligibility(m:ModelRow,ctx:EligibilityContext):Eligibili
   if(elig.productionDataAllowed!==true)return {ok:false,reason:"production-data-not-authorized"};
  }
  if(cls==="confidential"){
+  // §3: para datos confidenciales trainsOnData debe ser false EXPLÍCITO;
+  // ausente/no-booleano no es evidencia de privacidad.
+  if(elig.trainsOnData===undefined||typeof elig.trainsOnData!=="boolean")return {ok:false,reason:"trains-on-data-unknown"};
   if(elig.trainsOnData===true)return {ok:false,reason:"trains-on-data"};
   if(elig.privacyReviewed!==true||elig.termsReviewed!==true)return {ok:false,reason:"terms-not-reviewed"};
  }

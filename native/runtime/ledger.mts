@@ -29,6 +29,7 @@ const {createWorkThread,getWorkThreadSnapshot,listWorkThreadHistory,addWorkMessa
 const {redactSecrets}=await import("../../control-center/src/api/redaction.js");
 const {createHandoffId,prepareHandoffOutput,createHandoffDescriptor}=await import("../../control-center/src/api/orchestration.js");
 const {historicalPermissionInventory}=await import("../../control-center/src/api/auditor-registry.js");
+const {readSandboxGrants}=await import("./sandbox.mjs");
 
 const SPECIALISTS=new Set(["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]);
 const RUN_FINISH=new Set(["succeeded","failed"]);
@@ -282,7 +283,8 @@ async function call(name:unknown,a:unknown){
  if(name==="list_grants"){
   if(Object.keys(args).length)throw Error("Unexpected arguments");
   const inventory=historicalPermissionInventory(getFactoryDatabase());
-  return {grants:inventory,provenance:"runtime",note:"Inventario histórico de decisiones de permiso (solo lectura). Los cambios de grants permanecen como operación humana: ninguna herramienta nativa acepta autorización desde argumentos del modelo."};
+  const sandbox=readSandboxGrants(explicitReal);
+  return {grants:inventory,sandboxGrants:sandbox.grants,sandboxGrantsError:sandbox.error,provenance:"runtime",note:"Inventario histórico de decisiones de permiso + grants de sandbox bwrap §4 (solo lectura). Los cambios de grants permanecen como operación humana (CLI models.py): ninguna herramienta nativa acepta autorización desde argumentos del modelo."};
  }
  throw Error("Unknown or disabled tool");
 }

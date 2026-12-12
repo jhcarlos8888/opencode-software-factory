@@ -200,6 +200,30 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
  // nombrado por el token del operador); las cabeceras solo pueden ENDURECER
  // privacidad/clasificación, jamás relajarlas.
  const pref=loadGatewayPref(agent);
+ // §1 IDENTIDAD VINCULADA A BD: con registro presente, las cabeceras NO son
+ // autoridad. Se exige: agente con pref persistida + run existente y ACTIVO
+ // en execution_runs + agente presente en el roster (execution_agents) de
+ // ese run. El presupuesto se acumula por el thread_id RESUELTO DEL RUN
+ // (jamás por la cabecera manipulable): cambiar x-factory-run-id dentro del
+ // mismo thread no reinicia el presupuesto. Sin vínculo ⇒ 403 sin upstream.
+ let resolvedThreadId=runId;
+ if(db){
+  const agentHeader=req.headers["x-factory-agent"];
+  const runHeader=req.headers["x-factory-run-id"];
+  if(typeof agentHeader!=="string"||!agentHeader||typeof runHeader!=="string"||!runHeader){anthropicError(res,403,"permission_error","Identidad de gateway incompleta: se exigen x-factory-agent y x-factory-run-id vinculados a un run registrado.");return;}
+  if(!pref){anthropicError(res,403,"permission_error","Agente no autorizado en el gateway (sin política persistida): "+agent);return;}
+  try{
+   const runRow=db.prepare("SELECT thread_id,status FROM execution_runs WHERE id=?").get(runHeader) as {thread_id:string|null;status:string}|undefined;
+   if(!runRow){anthropicError(res,403,"permission_error","Run de gateway no autorizado (no existe en execution_runs): "+runHeader);return;}
+   if(!["active","queued","running","waiting"].includes(runRow.status)){anthropicError(res,403,"permission_error","Run de gateway no activo (status="+runRow.status+"): "+runHeader);return;}
+   const roster=db.prepare("SELECT agent_id FROM execution_agents WHERE run_id=?").all(runHeader) as Array<{agent_id:string}>;
+   if(!roster.some(r=>r.agent_id===agent)){anthropicError(res,403,"permission_error","El agente "+agent+" no está en el roster del run "+runHeader+" (roster vacío o ajeno); identidad no verificable.");return;}
+   resolvedThreadId=typeof runRow.thread_id==="string"&&runRow.thread_id?runRow.thread_id:runHeader;
+  }catch(e){
+   if(e instanceof Error&&(e as {sentinel?:boolean}).sentinel)throw e;
+   anthropicError(res,403,"permission_error","Identidad de gateway no verificable contra el registro (tablas de ejecución ausentes o ilegibles); fail-closed.");return;
+  }
+ }
  const headerPrivacy=String(req.headers["x-factory-privacy"]??"cloud");
  if(headerPrivacy!=="local"&&headerPrivacy!=="cloud"){anthropicError(res,400,"invalid_request_error","x-factory-privacy inválido.");return;}
  const privacyEff:"local"|"cloud"=(pref?.privacyRequired==="local"||headerPrivacy==="local")?"local":"cloud";
@@ -215,12 +239,12 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
  if(db){
   try{
    const info=db.prepare("INSERT INTO router_decisions (thread_id,agent_id,harness,policy,selected_provider,selected_model,engine_fallback,snapshot_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)")
-    .run(runId,agent,"claude",pref?.policy??"subscription+free",null,null,0,JSON.stringify({requested,chain,provenance:"gateway",policy:pref?.policy??"subscription+free",dataClassification:dataCls,privacyRequired:privacyEff,hasPref:pref!==null,at:new Date().toISOString()}),new Date().toISOString());
+    .run(resolvedThreadId,agent,"claude",pref?.policy??"subscription+free",null,null,0,JSON.stringify({requested,chain,identity:{agent,runId,threadId:resolvedThreadId,boundToRegistry:db!==null},provenance:"gateway",policy:pref?.policy??"subscription+free",dataClassification:dataCls,privacyRequired:privacyEff,hasPref:pref!==null,at:new Date().toISOString()}),new Date().toISOString());
    decisionId=Number(info.lastInsertRowid);
    // C: reserva ÚNICA transaccional (router-guard), ANTES de invocar; el
    // límite es el del pref persistido (0 = cero) o el tope por petición.
    const reserveLimit=pref?.budgetMax??MAX_TOKENS_REQ;
-   if(!dbPathGlobal||!routerReserve(dbPathGlobal,decisionId,runId,agent,maxTokens,reserveLimit)){
+   if(!dbPathGlobal||!routerReserve(dbPathGlobal,decisionId,resolvedThreadId,agent,maxTokens,reserveLimit)){
     recordAttempt(decisionId,requested.split("/")[0],requested.slice(requested.indexOf("/")+1),"budget-reserve-rejected",429);
     anthropicError(res,429,"rate_limit_error","Presupuesto del especialista excedido o inválido: reserva rechazada antes de invocar al proveedor.",{"retry-after":"60"});return;
    }
@@ -232,6 +256,7 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
  let clientClosed=false;
  let currentAc:AbortController|null=null;
  res.on("close",()=>{if(!res.writableEnded){clientClosed=true;currentAc?.abort();}});
+ res.on("error",()=>{clientClosed=true;currentAc?.abort();});
  const settle=(usage:{inputTokens:number;outputTokens:number}|null)=>{
   if(dbPathGlobal&&decisionId!==null)routerSettle(dbPathGlobal,decisionId,usage); // null ⇒ settled_unknown (conservador, jamás 0)
  };

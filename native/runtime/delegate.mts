@@ -5,7 +5,8 @@ import {accessSync,constants,mkdirSync,readFileSync,realpathSync} from "node:fs"
 import {spawn,type ChildProcess} from "node:child_process";
 import {createServer as netServer} from "node:net";
 import {request as httpRequest} from "node:http";
-import {routerGuard,routerReserve,routerSettle} from "./router-guard.mjs";
+import {routerGuard,routerReserve,routerSettle,routerRelease,listFamrCandidates,setProviderCooldown} from "./router-guard.mjs";
+import {sandboxEnabledFromEnv,activeSandboxGrant,buildSandboxCommand,appendSandboxReceipt,findBwrap,type SandboxGrant} from "./sandbox.mjs";
 
 // Fase 5 — OpenCode como motor auxiliar (slice 1: preparación validada).
 // Contrato: la delegación se PREPARA con validación determinista completa
@@ -141,21 +142,16 @@ async function call(name:unknown,a:unknown){
   // la ronda desde las asignaciones autoritativas de entonces); los cambios
   // posteriores de preferencias no alteran la identidad histórica. El motor
   // claude productivo queda pendiente del adaptador (C1) y se rechaza aquí.
-  const modelId=rosterAgent.modelId;
+  const snapshotModelId=rosterAgent.modelId;
+  let modelId=snapshotModelId;
   if(rosterAgent.engine==="claude"){
    const reason="Bloqueada: el especialista está asignado al motor claude en esta ronda; el adaptador productivo claude (C1) no está disponible todavía.";
    addExecutionEvent(runId,"delegate","delegation-blocked",reason);
    return {runId,agentId,blocked:true,reason,authorizesExecution:false};
   }
-  // B (FAMR fase 2): guardia del router persistido antes de ejecutar.
+  // B (FAMR): la selección efectiva por candidatos se resuelve más abajo
+  // (§2: el snapshot manda como semilla, no como camisa de fuerza).
   const famrDbPath=join(explicitReal,"control-center","control-center.sqlite");
-  const guard=routerGuard({dbPath:famrDbPath,threadId:runId,agentId,engine:"opencode",exactModelId:modelId,provenance:"delegate-runtime"});
-  if(!guard.allowed){
-   const reason="Bloqueada (FAMR): "+guard.reason+".";
-   addExecutionEvent(runId,"delegate","delegation-blocked",reason);
-   return {runId,agentId,blocked:true,reason,authorizesExecution:false};
-  }
-  const guardDecisionId=guard.decisionId;
   const profile=readProfiles();
   const auxEngine=auxEngineOf(profile);
   if(auxEngine!=="opencode-go"){
@@ -224,11 +220,7 @@ async function call(name:unknown,a:unknown){
     addExecutionEvent(runId,"delegate","delegation-budget-preventive",reason);
     return {runId,agentId,blocked:true,reason,authorizesExecution:false};
    }
-   if(guardDecisionId!=null&&!routerReserve(famrDbPath,guardDecisionId,runId,agentId,realBudgetTokens,guard.prefMaxTokensPerRun??realBudgetTokens)){
-    const reason="Bloqueada (FAMR A3): reserva presupuestaria rechazada (límite acumulado del especialista/thread o reserva duplicada); no se inicia la inferencia.";
-    addExecutionEvent(runId,"delegate","delegation-blocked",reason);
-    return {runId,agentId,mode:"blocked",blocked:true,reason,authorizesExecution:false};
-   }
+   // La reserva por candidato se hace en el bucle de selección (§2).
    engineChildEnv=await prepareFactoryOpenCodeEnvironment(explicitReal);
   }else{
    // Ruta de simulación (pruebas controladas): nunca ejecuta el motor real.
@@ -243,6 +235,49 @@ async function call(name:unknown,a:unknown){
    }
    engineBinary=controlledBinary;engineMode="controlled";engineChildEnv={};
   }
+  // §2 CONTINGENCIA EFECTIVA: candidatos autorizables en orden
+  // Go→Free→gratis autorizados→local (§2); por cada uno: guardia del núcleo
+  // único y (ruta real) reserva ANTES de invocar. El snapshot de la ronda se
+  // conserva como semilla histórica; cada intento queda como decisión/evidencia
+  // independiente y las asignaciones originales jamás se modifican.
+  const candidates=listFamrCandidates(famrDbPath,agentId,"opencode",snapshotModelId);
+  let guardDecisionId:number|null=null;
+  let chosenIdx=-1;
+  {
+   const rejectReasons:string[]=[];
+   for(let ci=0;ci<candidates.length;ci++){
+    const cand=candidates[ci]!;
+    const g=routerGuard({dbPath:famrDbPath,threadId:runId,agentId,engine:"opencode",exactModelId:cand,provenance:"delegate-runtime"});
+    if(!g.allowed){rejectReasons.push(cand+": "+g.reason);addExecutionEvent(runId,"delegate","delegation-famr-rejected","Candidato rechazado por la guardia FAMR: "+cand+" — "+g.reason);continue;}
+    if(realEnabled&&g.decisionId!=null&&!routerReserve(famrDbPath,g.decisionId,runId,agentId,realBudgetTokens,g.prefMaxTokensPerRun??realBudgetTokens)){
+     rejectReasons.push(cand+": reserva presupuestaria rechazada");addExecutionEvent(runId,"delegate","delegation-famr-rejected","Reserva rechazada para el candidato "+cand+" (límite acumulado del especialista/thread); se prueba el siguiente.");continue;
+    }
+    chosenIdx=ci;modelId=cand;guardDecisionId=g.decisionId;
+    if(cand!==snapshotModelId)addExecutionEvent(runId,"delegate","delegation-famr-contingency","Contingencia FAMR: se ejecuta con "+cand+" en lugar del modelo del snapshot ("+snapshotModelId+") por inelegibilidad/reserva del anterior; el snapshot histórico no se modifica.");
+    break;
+   }
+   if(chosenIdx<0){
+    const reason="Bloqueada (FAMR): ningún candidato autorizado ejecutable ("+rejectReasons.join(" | ").slice(0,900)+").";
+    addExecutionEvent(runId,"delegate","delegation-blocked",reason);
+    return {runId,agentId,blocked:true,reason,authorizesExecution:false};
+   }
+  }
+  // §4 sandbox: con bwrap activado se exige grant humano vigente para el cwd.
+  let sandboxGrant:SandboxGrant|null=null;
+  if(sandboxEnabledFromEnv()){
+   if(!findBwrap()){
+    const reason="Bloqueada (sandbox): FACTORY_SANDBOX_BWRAP=1 pero bwrap no está disponible; fail-closed.";
+    addExecutionEvent(runId,"delegate","delegation-blocked",reason);
+    return {runId,agentId,blocked:true,reason,authorizesExecution:false};
+   }
+   const gc=activeSandboxGrant(explicitReal,process.cwd());
+   if(!gc.grant){
+    const reason="Bloqueada (sandbox §4): "+gc.reason+".";
+    addExecutionEvent(runId,"delegate","delegation-blocked",reason);
+    return {runId,agentId,blocked:true,reason,authorizesExecution:false};
+   }
+   sandboxGrant=gc.grant;
+  }
   if(!("instructions" in args))throw Error("instructions es obligatorio para ejecutar una delegación.");
   // Prevención de ejecuciones duplicadas (tras los bloqueos de autorización):
   // solo se delega sobre agentes aún no ejecutados o fallidos reintentables;
@@ -255,9 +290,19 @@ async function call(name:unknown,a:unknown){
   const startedAt=new Date().toISOString();
   let child:ChildProcess|null=null;
   let port=0,sessionId="",finalText="",authHeader="";
+  let promptSent=false;
+  for(let candAttempt=chosenIdx;;candAttempt++){
+   promptSent=false;
   try{
    port=await freePort();
-   child=spawn(engineBinary!,["serve","--hostname","127.0.0.1","--port",String(port),"--print-logs"],{cwd:process.cwd(),env:engineChildEnv?{...process.env,...engineChildEnv}:process.env,stdio:["ignore","pipe","pipe"]});
+   const serveArgs=["serve","--hostname","127.0.0.1","--port",String(port),"--print-logs"];
+   let spawnFile=engineBinary!;let spawnArgs=serveArgs;
+   if(sandboxGrant){
+    const spec=buildSandboxCommand({binary:engineBinary!,args:serveArgs,projectPath:process.cwd(),stateDir:explicitReal,grant:sandboxGrant});
+    spawnFile=spec.file;spawnArgs=spec.args;
+    appendSandboxReceipt(explicitReal,{kind:"delegate-opencode-server",agentId,model:modelId,projectPath:process.cwd(),access:sandboxGrant.access,unshareNet:false,binary:engineBinary,grantId:sandboxGrant.id});
+   }
+   child=spawn(spawnFile,spawnArgs,{cwd:process.cwd(),env:engineChildEnv?{...process.env,...engineChildEnv}:process.env,stdio:["ignore","pipe","pipe"]});
    const password=await new Promise<string>((resolvePassword,rejectPassword)=>{
     const child_=child!;let buffer="";
     const timer=setTimeout(()=>rejectPassword(Error("Tiempo de espera agotado para la contraseña del servidor OpenCode controlado.")),10000);
@@ -285,6 +330,7 @@ async function call(name:unknown,a:unknown){
    sessionId=String(sessionData.id??"");
    if(!sessionId)throw Error("OpenCode creó una sesión sin identificador; no se persiste una ejecución sin identidad.");
    await req("POST","/api/session/"+encodeURIComponent(sessionId)+"/prompt",{text:instructions+"\n\nEntrega obligatoria: comienza tu respuesta con tu HANDOFF-ID o declara su ausencia."});
+   promptSent=true; // desde aquí hay efectos de inferencia: jamás reintentar en otro modelo
    // Cancelación EFECTIVA inter-proceso: el ledger es la fuente de verdad;
    // si otra sesión marca la ronda como cancelada, se interrumpe la sesión
    // real del motor y se termina el proceso — no basta con el estado en SQLite.
@@ -321,15 +367,17 @@ async function call(name:unknown,a:unknown){
    validateOpenCodeTurnResult(finalText,messages,{rejectedPermission:false});
    const after=await req("GET","/api/session/"+encodeURIComponent(sessionId),undefined,5000).catch(()=>null);
    const usage=after&&typeof after==="object"&&(after as {data?:{usage?:unknown}}).data?(after as {data:{usage?:unknown}}).data.usage??null:null;
+   const usageKnownBoth=Boolean(usage&&typeof usage==="object"&&typeof (usage as {input?:unknown}).input==="number"&&typeof (usage as {output?:unknown}).output==="number");
+   const normalizedUsage=usageKnownBoth&&usage?{inputTokens:Number((usage as {input:number}).input),outputTokens:Number((usage as {output:number}).output)}:null;
    // Rutas real y contract-test: presupuesto efectivo verificado contra el
    // uso observado del turno (el cableado productivo se ejercita igual en contrato).
    if(engineMode!=="controlled"){
-    const inputTokens=Number((usage as {input?:unknown}|null)?.input??0)||0;
-    const outputTokens=Number((usage as {output?:unknown}|null)?.output??0)||0;
-    if(inputTokens+outputTokens>realBudgetTokens){
+    const inputTokens=normalizedUsage?normalizedUsage.inputTokens:0;
+    const outputTokens=normalizedUsage?normalizedUsage.outputTokens:0;
+    if(normalizedUsage&&inputTokens+outputTokens>realBudgetTokens){
      updateExecutionAgent(executionId,{status:"failed",error:"presupuesto_excedido",finishedAt:new Date().toISOString()});
      addExecutionEvent(runId,"delegate","delegation-budget-exceeded","Presupuesto efectivo excedido: uso "+(inputTokens+outputTokens)+" tokens > tope autorizado "+realBudgetTokens+".");
-     if(guardDecisionId!=null)routerSettle(famrDbPath,guardDecisionId,usage);
+     if(guardDecisionId!=null)routerSettle(famrDbPath,guardDecisionId,normalizedUsage);
      return {runId,agentId,engine:"opencode",modelId,sessionId,budgetExceeded:true,usage,provenance:"runtime",note:"El turno se completó pero excedió el tope autorizado; el agente queda failed y el exceso queda registrado."};
     }
    }
@@ -337,11 +385,39 @@ async function call(name:unknown,a:unknown){
    addExecutionEvent(runId,"delegate","delegation-executed","Ejecución "+(engineMode==="real"?"real (productiva)":engineMode==="contract-test"?"contract-test (binario de contrato)":"controlada")+" completada (provenance runtime): engine=opencode agent="+agentId+" model="+modelId+" session="+sessionId);
    // Telemetría estructurada: evento dedicado cuyo mensaje ES JSON puro
    // (sin regex sobre texto libre para extraer métricas).
-   addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"opencode",agent:agentId,model:modelId,sessionId,mode:engineMode==="real"?"real":engineMode==="contract-test"?"contract-test":"observed-controlled",...(engineMode!=="controlled"?{budgetTokens:realBudgetTokens}:{}),usage:usage??null,...(usage===null?{unknown:true}:{})}));
+   addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"opencode",agent:agentId,model:modelId,sessionId,mode:engineMode==="real"?"real":engineMode==="contract-test"?"contract-test":"observed-controlled",...(engineMode!=="controlled"?{budgetTokens:realBudgetTokens}:{}),usage:usage??null,usageKnown:usageKnownBoth,...(usage===null||!usageKnownBoth?{unknown:true}:{})}));
    addExecutionEvent(runId,"delegate","handoff-observed",redactSecrets(finalText.slice(0,12000)));
-   if(guardDecisionId!=null)routerSettle(famrDbPath,guardDecisionId,usage);
-   return {runId,agentId,engine:"opencode",modelId,sessionId,mode:engineMode,usage,budgetTokens:engineMode!=="controlled"?realBudgetTokens:undefined,provenance:"observed",resultText:finalText.slice(0,4000),note:"Salida observada por el runtime vía HTTP del proceso "+(engineMode==="real"?"real (productivo)":"controlado")+"; identidad auténtica de sesión persistida; no es certificación humana."};
+   if(guardDecisionId!=null)routerSettle(famrDbPath,guardDecisionId,normalizedUsage);
+   return {runId,agentId,engine:"opencode",modelId,sessionId,mode:engineMode,usage,usageKnown:usageKnownBoth,budgetTokens:engineMode!=="controlled"?realBudgetTokens:undefined,provenance:"observed",resultText:finalText.slice(0,4000),note:"Salida observada por el runtime vía HTTP del proceso "+(engineMode==="real"?"real (productivo)":"controlado")+"; identidad auténtica de sesión persistida; no es certificación humana."};
   }catch(error){
+   // §2: fallo ANTES de enviar el prompt ⇒ no hubo efectos de inferencia;
+   // se liquida la reserva (conservando el máximo) y se ejecuta el siguiente
+   // candidato autorizado.Tras el prompt jamás se repite en otro modelo.
+   if(!promptSent&&candAttempt<candidates.length-1){
+    // Fallo probado ANTES del prompt: se LIBERA la reserva (jamás representó
+    // consumo); tras un prompt sí correspondería settled_unknown conservador.
+    if(guardDecisionId!=null)routerRelease(famrDbPath,guardDecisionId);
+    const errText=String(error);
+    if(/429|quota|rate.?limit/i.test(errText)&&modelId.includes("/")){
+     setProviderCooldown(famrDbPath,modelId.split("/")[0]!,300,"delegate-429");
+     addExecutionEvent(runId,"delegate","provider-cooldown","Cooldown de proveedor (300s) por fallo 429/cuota del ejecutor: "+modelId.split("/")[0]);
+    }
+    addExecutionEvent(runId,"delegate","delegation-famr-retry","Fallo pre-prompt con "+modelId+" (sin efectos de inferencia); contingencia al siguiente candidato autorizado. Error: "+redactSecrets(errText.slice(0,300)));
+    let nextModel:string|null=null;let nextIdx=-1;let nextDecision:number|null=null;
+    for(let ci=candAttempt+1;ci<candidates.length;ci++){
+     const cand=candidates[ci]!;
+     const g=routerGuard({dbPath:famrDbPath,threadId:runId,agentId,engine:"opencode",exactModelId:cand,provenance:"delegate-runtime"});
+     if(!g.allowed){addExecutionEvent(runId,"delegate","delegation-famr-rejected","Candidato rechazado por la guardia FAMR: "+cand+" — "+g.reason);continue;}
+     if(realEnabled&&g.decisionId!=null&&!routerReserve(famrDbPath,g.decisionId,runId,agentId,realBudgetTokens,g.prefMaxTokensPerRun??realBudgetTokens)){addExecutionEvent(runId,"delegate","delegation-famr-rejected","Reserva rechazada para el candidato "+cand+"; se prueba el siguiente.");continue;}
+     nextModel=cand;nextIdx=ci;nextDecision=g.decisionId;break;
+    }
+    if(nextModel){
+     addExecutionEvent(runId,"delegate","delegation-famr-contingency","Contingencia FAMR: "+modelId+" → "+nextModel+" (snapshot histórico intacto: "+snapshotModelId+").");
+     modelId=nextModel;guardDecisionId=nextDecision;candAttempt=nextIdx-1;sessionId="";finalText="";
+     updateExecutionAgent(executionId,{status:"queued"});
+     continue;
+    }
+   }
    try{if(sessionId&&port&&authHeader)await fetch("http://127.0.0.1:"+port+"/api/session/"+encodeURIComponent(sessionId)+"/interrupt",{method:"POST",headers:{Authorization:authHeader},signal:AbortSignal.timeout(3000)});}catch{}
    updateExecutionAgent(executionId,{status:"failed",error:redactSecrets(String(error).slice(0,500)),finishedAt:new Date().toISOString()});
    addExecutionEvent(runId,"delegate","delegation-failed","Fallo de ejecución "+(engineMode==="real"?"real":"controlada")+" (provenance runtime): "+redactSecrets(String(error).slice(0,1000)));
@@ -349,6 +425,7 @@ async function call(name:unknown,a:unknown){
   }finally{
    child?.kill("SIGTERM");
   }
+  } // fin del bucle de contingencia pre-prompt (§2)
  }
  throw Error("Unknown or disabled tool");
 }

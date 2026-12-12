@@ -79,7 +79,10 @@ node native/dist/factory/runtime/gateway.mjs
 ```
 
 Verificaciones tras el arranque (con cuota real autorizada por el usuario):
-`x-factory-agent` = especialista con pref persistida; comprobar en
+`x-factory-agent` = especialista con pref persistida **y** `x-factory-run-id`
+= run existente y activo cuyo roster incluya a ese agente (con registro
+presente el gateway responde 403 sin invocar si el vínculo no existe; el
+presupuesto se acumula por el thread del run); comprobar en
 `<estado>/control-center/control-center.sqlite` que cada intento dejó fila en
 `router_attempts` (incl. el exitoso, con `identityKnown`/`usageKnown`), que la
 decisión NO fue sobrescrita por el fallback y que la reserva quedó

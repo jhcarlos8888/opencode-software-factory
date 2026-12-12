@@ -216,13 +216,13 @@ def validate_payload(data):
             if md.get("costClass") == "unknown" and (md.get("costInputPer1M") is not None or md.get("costOutputPer1M") is not None):
                 errors.append(f"model[{i}] coste desconocido no admite precio declarado"); ok = False
             elig = md.get("eligibility", {})
-            _elig_keys = {"toolsVerified", "privacyReviewed", "termsReviewed", "priceVerifiedAt", "priceExpiresAt", "quotaVerifiedAt", "additionalBillingBlocked", "productionDataAllowed", "trainsOnData", "evaluationOnly"}
+            _elig_keys = {"toolsVerified", "privacyReviewed", "termsReviewed", "priceVerifiedAt", "priceExpiresAt", "quotaVerifiedAt", "quotaExpiresAt", "additionalBillingBlocked", "productionDataAllowed", "trainsOnData", "evaluationOnly"}
             def _valid_date(v):
                 if not isinstance(v, str): return False
                 try:
                     datetime.datetime.fromisoformat(v.replace("Z", "+00:00")); return bool(re.match(r"^\d{4}-\d{2}-\d{2}", v))
                 except ValueError: return False
-            if not isinstance(elig, dict) or set(elig) - _elig_keys or any(k in elig and not isinstance(elig[k], bool) for k in ("toolsVerified", "privacyReviewed", "termsReviewed", "additionalBillingBlocked", "productionDataAllowed", "trainsOnData", "evaluationOnly")) or any(k in elig and not _valid_date(elig[k]) for k in ("priceVerifiedAt", "priceExpiresAt", "quotaVerifiedAt")):
+            if not isinstance(elig, dict) or set(elig) - _elig_keys or any(k in elig and not isinstance(elig[k], bool) for k in ("toolsVerified", "privacyReviewed", "termsReviewed", "additionalBillingBlocked", "productionDataAllowed", "trainsOnData", "evaluationOnly")) or any(k in elig and not _valid_date(elig[k]) for k in ("priceVerifiedAt", "priceExpiresAt", "quotaVerifiedAt", "quotaExpiresAt")):
                 errors.append(f"model[{i}].eligibility inválido"); ok = False
             cc = md.get("costClass")
             if cc == "subscription" and (not elig.get("quotaVerifiedAt") or elig.get("additionalBillingBlocked") is not True):
@@ -583,6 +583,53 @@ def cmd_decisions_view(args):
     finally: conn.close()
     print(json.dumps({"decisions": decs, "attempts": atts}, indent=2, ensure_ascii=False))
 
+def _sandbox_grants_path(sd):
+    return pathlib.Path(sd) / "sandbox-grants.json"
+
+def _read_sandbox_grants(sd):
+    pth = _sandbox_grants_path(sd)
+    if not pth.is_file(): return {"version": 1, "grants": []}
+    data = json.loads(pth.read_text())
+    if data.get("version") != 1 or not isinstance(data.get("grants"), list): sys.exit("ERROR: sandbox-grants.json malformado; fail-closed.")
+    return data
+
+def _write_sandbox_grants(sd, data):
+    pth = _sandbox_grants_path(sd)
+    tmp = pth.with_suffix(".json.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try: os.write(fd, json.dumps(data, indent=2).encode())
+    finally: os.close(fd)
+    os.replace(tmp, pth)
+
+def cmd_sandbox_grant(args):
+    """Canal HUMANO de autorización del sandbox (§4): solo esta CLI (terminal
+    del operador) concede grants; ninguna herramienta MCP/LLM puede hacerlo."""
+    sd = str(canonical_state_dir(args.state_dir))
+    project = str(pathlib.Path(args.project).resolve())
+    if pathlib.Path(project).is_symlink(): sys.exit("RECHAZADO: proyecto con ruta no canónica (symlink).")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    expires = now + datetime.timedelta(hours=args.ttl_hours)
+    data = _read_sandbox_grants(sd)
+    gid = "grant-" + hashlib.sha256(f"{project}|{now.isoformat()}|{len(data['grants'])}".encode()).hexdigest()[:12]
+    data["grants"].append({"id": gid, "projectPath": project, "access": args.access, "network": args.network, "createdAt": now.isoformat(), "expiresAt": expires.isoformat(), "revoked": False})
+    _write_sandbox_grants(sd, data)
+    print(f"OK: grant {gid} concedido para {project} (acceso={args.access}, red={args.network}, expira {expires.isoformat()}). Solo CLI humana; revocable con sandbox-revoke.")
+
+def cmd_sandbox_revoke(args):
+    sd = str(canonical_state_dir(args.state_dir))
+    data = _read_sandbox_grants(sd)
+    found = False
+    for g in data["grants"]:
+        if g["id"] == args.grant_id and not g["revoked"]:
+            g["revoked"] = True; g["revokedAt"] = datetime.datetime.now(datetime.timezone.utc).isoformat(); found = True
+    if not found: sys.exit("RECHAZADO: grant inexistente o ya revocado.")
+    _write_sandbox_grants(sd, data)
+    print(f"OK: grant {args.grant_id} REVOCADO (los procesos ya lanzados no se alteran; los nuevos se bloquean).")
+
+def cmd_sandbox_grants_view(args):
+    sd = str(canonical_state_dir(args.state_dir))
+    print(json.dumps(_read_sandbox_grants(sd), indent=2, ensure_ascii=False))
+
 def cmd_recover_model(args):
     """Reactivación ADMINISTRATIVA (canal humano): un reason por MCP jamás cuenta como autorización."""
     sd = canonical_state_dir(args.state_dir)
@@ -620,6 +667,9 @@ def main():
     p = sub.add_parser("provider-revoke"); p.add_argument("--state-dir", required=True); p.add_argument("--provider", required=True); p.set_defaults(fn=cmd_provider_revoke)
     p = sub.add_parser("quota-view"); p.add_argument("--state-dir", required=True); p.set_defaults(fn=cmd_quota_view)
     p = sub.add_parser("decisions-view"); p.add_argument("--state-dir", required=True); p.add_argument("--limit", type=int, default=20); p.set_defaults(fn=cmd_decisions_view)
+    p = sub.add_parser("sandbox-grant"); p.add_argument("--state-dir", required=True); p.add_argument("--project", required=True); p.add_argument("--access", choices=["ro","rw"], default="ro"); p.add_argument("--network", choices=["loopback-only","none"], default="loopback-only"); p.add_argument("--ttl-hours", type=int, default=24); p.set_defaults(fn=cmd_sandbox_grant)
+    p = sub.add_parser("sandbox-revoke"); p.add_argument("--state-dir", required=True); p.add_argument("--grant-id", required=True); p.set_defaults(fn=cmd_sandbox_revoke)
+    p = sub.add_parser("sandbox-grants-view"); p.add_argument("--state-dir", required=True); p.set_defaults(fn=cmd_sandbox_grants_view)
     p = sub.add_parser("recover-model"); p.add_argument("--state-dir", required=True); p.add_argument("--provider", required=True); p.add_argument("--model", required=True); p.add_argument("--reason", required=True); p.set_defaults(fn=cmd_recover_model)
     args = ap.parse_args()
     args.fn(args)

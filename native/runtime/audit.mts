@@ -7,7 +7,8 @@ import {tmpdir} from "node:os";
 import {spawn,type ChildProcess} from "node:child_process";
 import {createServer as netServer} from "node:net";
 import {request as httpRequest} from "node:http";
-import {routerGuard,routerReserve,routerSettle} from "./router-guard.mjs";
+import {routerGuard,routerReserve,routerSettle,listFamrCandidates,type GuardResult} from "./router-guard.mjs";
+import {sandboxEnabledFromEnv,activeSandboxGrant,buildSandboxCommand,appendSandboxReceipt} from "./sandbox.mjs";
 import {runClaudeNative} from "./claude-adapter.mjs";
 
 // Fase 9 — flujo especializado de auditoría de seguridad, NATIVO.
@@ -146,7 +147,16 @@ function freePort():Promise<number>{return new Promise((resolvePort,rejectPort)=
 interface ServerHandle{port:number;auth:string;child:ChildProcess;req:(method:string,path:string,body?:unknown,ms?:number)=>Promise<unknown>;kill:()=>void}
 async function startOpenCodeServer(binary:string,childEnv:Record<string,string>,timeoutMs:number):Promise<ServerHandle>{
  const port=await freePort();
- const child=spawn(binary,["serve","--hostname","127.0.0.1","--port",String(port),"--print-logs"],{cwd:process.cwd(),env:{...process.env,...childEnv},stdio:["ignore","pipe","pipe"]});
+ let spawnFile=binary;let spawnArgs=["serve","--hostname","127.0.0.1","--port",String(port),"--print-logs"];
+ if(sandboxEnabledFromEnv()){
+  // §4: servidor OpenCode bajo bwrap con grant humano vigente (fail-closed).
+  const gc=activeSandboxGrant(explicitReal,process.cwd());
+  if(!gc.grant)throw Error("Sandbox §4 fail-closed: "+gc.reason);
+  const spec=buildSandboxCommand({binary,args:spawnArgs,projectPath:process.cwd(),stateDir:explicitReal,grant:gc.grant});
+  spawnFile=spec.file;spawnArgs=spec.args;
+  appendSandboxReceipt(explicitReal,{kind:"audit-opencode-server",projectPath:process.cwd(),access:gc.grant.access,unshareNet:false,binary,grantId:gc.grant.id});
+ }
+ const child=spawn(spawnFile,spawnArgs,{cwd:process.cwd(),env:{...process.env,...childEnv},stdio:["ignore","pipe","pipe"]});
  const password=await new Promise<string>((resolvePassword,rejectPassword)=>{
   let buffer="";
   const timer=setTimeout(()=>rejectPassword(Error("Tiempo de espera agotado para la contraseña del servidor OpenCode.")),10000);
@@ -266,34 +276,42 @@ async function call(name:unknown,a:unknown){
      // B: resolver política → elegibilidad (núcleo único) → reserva, ANTES de
      // invocar a cualquier proveedor (OpenCode o Claude SDK). Sin guard ⇒ no
      // hay invocación: el turno nace fallido con kind famr_blocked.
-     const guard=routerGuard({dbPath:famrDbPath,threadId:runId,agentId:request.agentId,engine:request.engine,exactModelId:request.modelId,provenance:contractBinary?"audit-contract-test":"audit-runtime"});
-     if(!guard.allowed){
+     // §2 CONTINGENCIA EFECTIVA: candidatos semilla→grupo (§2); por cada uno
+     // guardia del núcleo único + reserva ANTES de invocar. El modelo
+     // efectivo ejecuta esta invocación; el snapshot histórico no se toca.
+     const famrCandidates=listFamrCandidates(famrDbPath,request.agentId,request.engine,request.modelId,"seed-first");
+     const reserveAmount=Math.max(1,Math.floor(budgetTokens/Math.max(1,budget.maxInvocations)));
+     let effectiveModelId=request.modelId;
+     let decidedGuard:GuardResult|null=null;
+     for(const cand of famrCandidates){
+      const g=routerGuard({dbPath:famrDbPath,threadId:runId,agentId:request.agentId,engine:request.engine,exactModelId:cand,provenance:contractBinary?"audit-contract-test":"audit-runtime"});
+      if(!g.allowed)continue;
+      if(g.decisionId!=null&&!routerReserve(famrDbPath,g.decisionId,runId,request.agentId,reserveAmount,g.prefMaxTokensPerRun??budgetTokens))continue;
+      effectiveModelId=cand;decidedGuard=g;break;
+     }
+     if(!decidedGuard){
       return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:null,handoffId:request.handoffId,status:"failed",output:"",startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:{kind:"famr_blocked",status:null}};
      }
-     const reserveAmount=Math.max(1,Math.floor(budgetTokens/Math.max(1,budget.maxInvocations)));
      let famrSettled=false;
-     const famrSettle=(u:{inputTokens:number;outputTokens:number}|null)=>{if(guard.decisionId!=null&&!famrSettled){famrSettled=true;routerSettle(famrDbPath,guard.decisionId,u);}};
-     if(guard.decisionId!=null&&!routerReserve(famrDbPath,guard.decisionId,runId,request.agentId,reserveAmount,guard.prefMaxTokensPerRun??budgetTokens)){
-      return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:null,handoffId:request.handoffId,status:"failed",output:"",startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:{kind:"famr_budget_reserve_rejected",status:null}};
-     }
+     const famrSettle=(u:{inputTokens:number;outputTokens:number}|null)=>{if(decidedGuard.decisionId!=null&&!famrSettled){famrSettled=true;routerSettle(famrDbPath,decidedGuard.decisionId,u);}};
      if(request.engine==="claude"&&(!CONTRACT_BINARY||process.env.FACTORY_NATIVE_CLAUDE_QUERY_MODULE)){
       const startedAt=new Date().toISOString();
       try{
        const queryModule=process.env.FACTORY_NATIVE_CLAUDE_QUERY_MODULE;
        let queryFn:Parameters<typeof runClaudeNative>[1];
        if(queryModule){const mod=await import(queryModule) as {queryClaudeNative?:unknown};if(typeof mod.queryClaudeNative==="function")queryFn=mod.queryClaudeNative as typeof queryFn;}
-       const r=await runClaudeNative({prompt:request.prompt,modelId:request.modelId,cwd:projectPath,permissionProfile:"read-only"},queryFn);
+       const r=await runClaudeNative({prompt:request.prompt+"\n[MODELO EFECTIVO AUTORIZADO FAMR: "+effectiveModelId+(effectiveModelId!==request.modelId?" — contingencia §2; snapshot histórico intacto":"")+"]",modelId:effectiveModelId,cwd:projectPath,permissionProfile:"read-only"},queryFn);
        if(r.observedModelId===null)throw Error("identity_unknown: el adaptador no observó la identidad del modelo; identidad ausente no es verificación");
-       if(r.observedModelId!==request.modelId)throw Error("identity_mismatch: observado="+r.observedModelId+" solicitado="+request.modelId);
+       if(r.observedModelId!==effectiveModelId)throw Error("identity_mismatch: observado="+r.observedModelId+" solicitado(efectivo)="+effectiveModelId);
        // C: sin usage conocido NO se contabiliza 0: la reserva se liquida
        // settled_unknown y se conserva su máximo en el acumulado conservador.
        if(r.usageKnown&&r.usage){
         famrSettle({inputTokens:Number(r.usage.inputTokens),outputTokens:Number(r.usage.outputTokens)});
         const tt=Number(r.usage.inputTokens)+Number(r.usage.outputTokens);tokensUsed+=tt;
-        usageLog.push({agent:request.agentId,model:request.modelId,turnTokens:tt,total:tokensUsed+unknownReservedTokens});
+        usageLog.push({agent:request.agentId,model:effectiveModelId,turnTokens:tt,total:tokensUsed+unknownReservedTokens});
        }else{
         famrSettle(null);unknownUsageTurns++;unknownReservedTokens+=reserveAmount;
-        usageLog.push({agent:request.agentId,model:request.modelId,turnTokens:null,total:tokensUsed+unknownReservedTokens});
+        usageLog.push({agent:request.agentId,model:effectiveModelId,turnTokens:null,total:tokensUsed+unknownReservedTokens});
        }
        if(tokensUsed+unknownReservedTokens>budgetTokens)throw Error("presupuesto_excedido: uso acumulado conservador "+(tokensUsed+unknownReservedTokens)+" tokens > tope autorizado "+budgetTokens);
        return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:r.sessionId,handoffId:request.handoffId,status:"succeeded",output:r.text,startedAt,finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:null};
@@ -305,13 +323,13 @@ async function call(name:unknown,a:unknown){
      }
      try{
      if(!server)server=await startOpenCodeServer(binary!,childEnv,invocationTimeoutMs);
-     const slash=request.modelId.indexOf("/");
-     if(slash<=0||slash===request.modelId.length-1)throw Error("Modelo sin formato proveedor/modelo: "+request.modelId);
-     const session=await server.req("POST","/api/session",{title:"Factory audit real · "+request.agentId,agent:request.agentId,model:{providerID:request.modelId.slice(0,slash),id:request.modelId.slice(slash+1)},location:{directory:projectPath},permissions:buildOpenCodePermissionRules("read-only",true,true)});
+     const slash=effectiveModelId.indexOf("/");
+     if(slash<=0||slash===effectiveModelId.length-1)throw Error("Modelo sin formato proveedor/modelo: "+effectiveModelId);
+     const session=await server.req("POST","/api/session",{title:"Factory audit real · "+request.agentId,agent:request.agentId,model:{providerID:effectiveModelId.slice(0,slash),id:effectiveModelId.slice(slash+1)},location:{directory:projectPath},permissions:buildOpenCodePermissionRules("read-only",true,true)});
      const sessionData=session&&typeof session==="object"&&(session as {data?:unknown}).data&&typeof (session as {data?:unknown}).data==="object"?(session as {data:Record<string,unknown>}).data:(session??{}) as Record<string,unknown>;
      const sessionId=String(sessionData.id??"");
      if(!sessionId)throw Error("OpenCode creó una sesión sin identificador.");
-     await server.req("POST","/api/session/"+encodeURIComponent(sessionId)+"/prompt",{text:request.prompt});
+     await server.req("POST","/api/session/"+encodeURIComponent(sessionId)+"/prompt",{text:request.prompt+"\n[MODELO EFECTIVO AUTORIZADO FAMR: "+effectiveModelId+(effectiveModelId!==request.modelId?" — contingencia §2; snapshot histórico intacto":"")+"]"});
      await waitForServerIdle(server,sessionId,invocationTimeoutMs);
      const messages=await server.req("GET","/api/session/"+encodeURIComponent(sessionId)+"/message");
      const text=extractCanonicalOpenCodeAssistantText(messages)??"";
@@ -322,7 +340,7 @@ async function call(name:unknown,a:unknown){
      let turnTokens:number|null=null;
      if(usageKnown&&usage){famrSettle({inputTokens:Number(usage.input),outputTokens:Number(usage.output)});turnTokens=Number(usage.input)+Number(usage.output);tokensUsed+=turnTokens;}
      else{famrSettle(null);unknownUsageTurns++;unknownReservedTokens+=reserveAmount;}
-     usageLog.push({agent:request.agentId,model:request.modelId,turnTokens,total:tokensUsed+unknownReservedTokens});
+     usageLog.push({agent:request.agentId,model:effectiveModelId,turnTokens,total:tokensUsed+unknownReservedTokens});
      if(tokensUsed+unknownReservedTokens>budgetTokens)throw Error("presupuesto_excedido: uso acumulado conservador "+(tokensUsed+unknownReservedTokens)+" tokens > tope autorizado "+budgetTokens);
      return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId,handoffId:request.handoffId,status:"succeeded",output:text,startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:null};
      }catch(e){famrSettle(null);throw e;}
@@ -433,15 +451,20 @@ async function call(name:unknown,a:unknown){
     invoke:async request=>{
      // B: remediación/revalidación con la misma guardia+reserva que la
      // auditoría principal; modelo inelegible ⇒ jamás se toca el proveedor.
-     const remGuard=routerGuard({dbPath:famrDbPath,threadId:focusedExecutionRunId,agentId:request.verifier.agentId,engine:request.verifier.engine,exactModelId:request.verifier.modelId,provenance:"audit-remediation-runtime"});
-     let remDecisionId:number|null=null;
-     if(remGuard.allowed&&remGuard.decisionId!=null){
+     // §2: contingencia en remediación (semilla = verificador asignado).
+     const remCandidates=listFamrCandidates(famrDbPath,request.verifier.agentId,request.verifier.engine,request.verifier.modelId,"seed-first");
+     let remEffectiveModelId=request.verifier.modelId;
+     let remAllowed=false;let remDecisionId:number|null=null;
+     {
       const remReserve=Math.max(1,Math.floor(budgetTokens/8));
-      if(!routerReserve(famrDbPath,remGuard.decisionId,focusedExecutionRunId,request.verifier.agentId,remReserve,remGuard.prefMaxTokensPerRun??budgetTokens)){
-       remGuard.allowed=false;remGuard.reason="FAMR: reserva presupuestaria rechazada en remediación";
-      }else remDecisionId=remGuard.decisionId;
+      for(const cand of remCandidates){
+       const g=routerGuard({dbPath:famrDbPath,threadId:focusedExecutionRunId,agentId:request.verifier.agentId,engine:request.verifier.engine,exactModelId:cand,provenance:"audit-remediation-runtime"});
+       if(!g.allowed)continue;
+       if(g.decisionId!=null&&!routerReserve(famrDbPath,g.decisionId,focusedExecutionRunId,request.verifier.agentId,remReserve,g.prefMaxTokensPerRun??budgetTokens))continue;
+       remEffectiveModelId=cand;remAllowed=true;remDecisionId=g.decisionId;break;
+      }
      }
-     if(!remGuard.allowed){
+     if(!remAllowed){
       appendExecutionAgent({id:request.instanceId,runId:focusedExecutionRunId,agentId:request.verifier.agentId,engine:request.verifier.engine,modelId:request.verifier.modelId,permissionProfile:"read-only",status:"queued"});
       chargeFocusedVerificationAttempt(db,focusedExecutionRunId,request);
       updateExecutionAgent(request.instanceId,{status:"failed"});
@@ -461,11 +484,11 @@ async function call(name:unknown,a:unknown){
      appendExecutionAgent({id:request.instanceId,runId:focusedExecutionRunId,agentId:request.verifier.agentId,engine:request.verifier.engine,modelId:request.verifier.modelId,permissionProfile:"read-only",status:"queued"});
      chargeFocusedVerificationAttempt(db,focusedExecutionRunId,request);
      if(!server)server=await startOpenCodeServer(binary!,childEnv,invocationTimeoutMs);
-     const slash=request.verifier.modelId.indexOf("/");
-     const session=await server.req("POST","/api/session",{title:"Revalidación real · "+request.verifier.agentId,agent:request.verifier.agentId,model:{providerID:request.verifier.modelId.slice(0,slash),id:request.verifier.modelId.slice(slash+1)},location:{directory:projectPath},permissions:buildOpenCodePermissionRules("read-only",true,true)});
+     const slash=remEffectiveModelId.indexOf("/");
+     const session=await server.req("POST","/api/session",{title:"Revalidación real · "+request.verifier.agentId,agent:request.verifier.agentId,model:{providerID:remEffectiveModelId.slice(0,slash),id:remEffectiveModelId.slice(slash+1)},location:{directory:projectPath},permissions:buildOpenCodePermissionRules("read-only",true,true)});
      const sessionId=String(((session&&typeof session==="object"&&(session as {data?:unknown}).data)?(session as {data:Record<string,unknown>}).data:(session??{}) as Record<string,unknown>).id??"");
      if(!sessionId)throw Error("OpenCode creó una sesión sin identificador.");
-     await server.req("POST","/api/session/"+encodeURIComponent(sessionId)+"/prompt",{text:request.prompt});
+     await server.req("POST","/api/session/"+encodeURIComponent(sessionId)+"/prompt",{text:request.prompt+"\n[MODELO EFECTIVO AUTORIZADO FAMR: "+remEffectiveModelId+(remEffectiveModelId!==request.verifier.modelId?" — contingencia §2; asignación histórica intacta":"")+"]"});
      await waitForServerIdle(server,sessionId,invocationTimeoutMs);
      const messages=await server.req("GET","/api/session/"+encodeURIComponent(sessionId)+"/message");
      const text=extractCanonicalOpenCodeAssistantText(messages)??"";
