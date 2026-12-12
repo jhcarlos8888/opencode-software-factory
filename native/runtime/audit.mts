@@ -259,20 +259,21 @@ async function call(name:unknown,a:unknown){
   try{
    const invoker:SecurityAuditAgentInvoker={
     async invoke(request){
-     if(request.engine==="claude"&&!CONTRACT_BINARY){
+     if(request.engine==="claude"&&(!CONTRACT_BINARY||process.env.FACTORY_NATIVE_CLAUDE_QUERY_MODULE)){
       const startedAt=new Date().toISOString();
       try{
        const queryModule=process.env.FACTORY_NATIVE_CLAUDE_QUERY_MODULE;
        let queryFn:Parameters<typeof runClaudeNative>[1];
        if(queryModule){const mod=await import(queryModule) as {queryClaudeNative?:unknown};if(typeof mod.queryClaudeNative==="function")queryFn=mod.queryClaudeNative as typeof queryFn;}
        const r=await runClaudeNative({prompt:request.prompt,modelId:request.modelId,cwd:projectPath,permissionProfile:"read-only"},queryFn);
-       const turnTokens=r.usageKnown&&r.usage?(r.usage.inputTokens+r.usage.outputTokens):0;
+       if(r.observedModelId!==null&&r.observedModelId!==request.modelId)throw Error("identity_mismatch: observado="+r.observedModelId+" solicitado="+request.modelId);
+       const turnTokens=r.usageKnown&&r.usage?(Number(r.usage.inputTokens)+Number(r.usage.outputTokens)):0;
        tokensUsed+=turnTokens;
        usageLog.push({agent:request.agentId,model:request.modelId,turnTokens,total:tokensUsed});
        if(tokensUsed>budgetTokens)throw Error("presupuesto_excedido: uso acumulado "+tokensUsed+" tokens > tope autorizado "+budgetTokens);
        return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:r.sessionId,handoffId:request.handoffId,status:"succeeded",output:r.text,startedAt,finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:null};
       }catch(e){
-       const kind=e instanceof Error&&e.message==="cancelled"?"cancelled":"claude_engine_not_implemented_productively";
+       const kind=e instanceof Error&&e.message==="cancelled"?"cancelled":(e instanceof Error&&e.message.startsWith("identity_mismatch")?"claude_identity_mismatch":"claude_engine_not_implemented_productively");
        return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:null,handoffId:request.handoffId,status:"failed",output:"",startedAt,finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:{kind,status:null}};
       }
      }

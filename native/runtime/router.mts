@@ -5,6 +5,7 @@ import {mkdirSync,realpathSync,existsSync,lstatSync} from "node:fs";
 import {DatabaseSync} from "node:sqlite";
 import {execFile} from "node:child_process";
 import {promisify} from "node:util";
+import {CHAIN,POLICY_KINDS,evaluateEligibility,mergeCaps,rankModels,parseJsonObj} from "./router-select.mjs";
 
 // FAMR fase 2 — correcciones A1–A10 (ChatGPT):
 // · Coste desconocido SIEMPRE excluido (sin presupuesto o con él). Clases:
@@ -74,8 +75,6 @@ CREATE INDEX IF NOT EXISTS idx_router_models_status ON router_models(status, coo
 migrateModelsCheck();
 
 const SPECIALISTS=new Set(["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]);
-const CHAIN=["subscription","free","local","other"];
-const POLICY_KINDS:Record<string,string[]>={"subscription-only":["subscription"],"subscription+free":["subscription","free","local"],"free-only":["free"],"local-only":["local"],"custom":["subscription","free","local","other"]};
 const ERROR_KINDS=new Set(["http_429","http_401","http_403","http_404","http_5xx","timeout","cancelled","quota_exhausted","free_promo_expired","price_changed","other","admin_reactivate"]);
 const COOLDOWN_DEFAULT:Record<string,number>={http_429:300,http_5xx:60,timeout:60,quota_exhausted:3600,price_changed:3600};
 const nowOf=(at?:string)=>at??new Date().toISOString();
@@ -87,27 +86,6 @@ interface ModelRow{provider_id:string;model_id:string;exact_id:string;capabiliti
 function getPref(agentId:string):Record<string,unknown>|null{
  const row=db.prepare("SELECT payload_json FROM router_agent_prefs WHERE agent_id=?").get(agentId) as {payload_json:string}|undefined;
  return row?JSON.parse(row.payload_json) as Record<string,unknown>:null;
-}
-/** Combinación más restrictiva: números=max, booleanos=true gana, strings en conflicto ⇒ null (insatisfacible). */
-function mergeCaps(pref:Record<string,unknown>,arg:Record<string,unknown>):Record<string,unknown>|null{
- const out:Record<string,unknown>={...pref};
- for(const [k,v] of Object.entries(arg)){
-  const cur=out[k];
-  if(cur===undefined){out[k]=v;continue;}
-  if(typeof cur==="number"&&typeof v==="number")out[k]=Math.max(cur,v);
-  else if(typeof cur==="boolean"&&typeof v==="boolean")out[k]=cur||v;
-  else if(cur!==v)return null;
- }
- return out;
-}
-function capsOk(modelCaps:Record<string,unknown>,required:Record<string,unknown>):boolean{
- for(const [k,v] of Object.entries(required)){
-  const have=modelCaps[k];
-  if(typeof v==="number"){if(typeof have!=="number"||have<v)return false;}
-  else if(typeof v==="string"){if(have!==v)return false;}
-  else if(v===true){if(!have)return false;}
- }
- return true;
 }
 /** A7: telemetría solo si existe fila de ejecución REAL del runtime con esa sesión y modelo. */
 function verifyExecutorLinkage(decisionId:unknown,executorSessionId:unknown):{decision:Record<string,unknown>;snapshot:Record<string,unknown>}{
@@ -170,29 +148,13 @@ function selectRoute(args:Record<string,unknown>){
  };
  const cmp=(a:ModelRow,b:ModelRow)=>{const ra=rankOf(a),rb=rankOf(b);for(let i=0;i<ra.length;i++){if(ra[i]<rb[i])return -1;if(ra[i]>rb[i])return 1;}return 0;};
  const evaluate=(wantHarness:string)=>{
+  const ctxBase={providers,providerCooldowns,at,privacyRequired,requiredCapabilities:mergeCaps(prefCaps,argCaps),policy,anchorProvider};
   const cands:ModelRow[]=[];
   for(const m of models){
-   const p=providers.get(m.provider_id);
-   if(!p){bump("provider-missing");continue;}
-   if(p.harness!==wantHarness&&p.harness!=="any"){bump("harness-incompatible");continue;}
-   if(!p.enabled||!p.connection_ref){bump("provider-not-authorized");continue;}
-   if(anchorProvider&&m.provider_id!==anchorProvider){bump("provider-change-not-allowed");continue;}
-   if(providerCooldowns.has(m.provider_id)){bump("provider-cooldown");continue;}
-   if(!allowedKinds.has(p.kind)){bump("policy-excluded-kind");continue;}
-   if(privacyRequired==="local"&&p.privacy!=="local"){bump("privacy-incompatible");continue;}
-   if(m.status==="disabled"){bump("model-disabled");continue;}
-   if(m.cooldown_until&&new Date(m.cooldown_until).getTime()>new Date(at).getTime()){bump("cooldown");continue;}
-   if(m.quota_kind==="exhausted"){bump("quota-exhausted");continue;}
-   if(m.cost_class==="unknown"){bump("cost-unknown-always-excluded");continue;} // A1
-   let elig:Record<string,unknown>={};try{elig=JSON.parse(m.eligibility_json||"{}");}catch{elig={};}
-   if((m.cost_class==="free"||m.cost_class==="subscription")&&typeof elig.priceVerifiedAt!=="string"){bump("eligibility-unverified-price");continue;}
-   if(requiredCaps===null){bump("capability-conflict");continue;}
-   let caps:Record<string,unknown>={};try{caps=JSON.parse(m.capabilities_json);}catch{bump("capabilities-unreadable");continue;}
-   if(requiredCaps.tools===true&&elig.toolsVerified!==true){bump("tools-not-verified");continue;}
-   if(!capsOk(caps,requiredCaps)){bump("capabilities-mismatch");continue;}
-   cands.push(m);
+   const r=evaluateEligibility(m,{...ctxBase,harness:wantHarness});
+   if(!r.ok)bump(r.reason);else cands.push(m);
   }
-  return cands.sort(cmp);
+  return rankModels(cands,providers,preferred,ranking);
  };
  db.exec("BEGIN IMMEDIATE");
  try{
@@ -204,10 +166,14 @@ function selectRoute(args:Record<string,unknown>){
   }
   const budgetBlocked=typeof prefBudget.maxTokensPerRun==="number"&&budgetTokens!==undefined&&budgetTokens>prefBudget.maxTokensPerRun;
   // A4: suma de reservas vivas de la misma thread+agente (preventivo transaccional).
-  let activeReserved=0;
+  let activeReserved=0; // A3: reservas vivas + liquidado conocido + máx. de liquidado desconocido (conservador)
   if(budgetTokens!==undefined){
-   const row=db.prepare("SELECT COALESCE(SUM(max_tokens),0) s FROM router_budget_reservations WHERE thread_id=? AND agent_id=? AND state='reserved'").get(threadId,agentId) as {s:number};
-   activeReserved=Number(row.s);
+   const rows=db.prepare("SELECT max_tokens,state,consumption_json FROM router_budget_reservations WHERE thread_id=? AND agent_id=? AND state IN ('reserved','settled','settled_unknown')").all(threadId,agentId) as Array<{max_tokens:number;state:string;consumption_json:string|null}>;
+   for(const r of rows){
+    if(r.state==="reserved")activeReserved+=Number(r.max_tokens);
+    else if(r.state==="settled_unknown")activeReserved+=Number(r.max_tokens);
+    else{try{const c=JSON.parse(r.consumption_json||"{}") as {inputTokens?:unknown;outputTokens?:unknown;input?:unknown;output?:unknown};activeReserved+=Number(c.inputTokens??c.input??0)+Number(c.outputTokens??c.output??0);}catch{activeReserved+=Number(r.max_tokens);}}
+   }
   }
   const reserveBlocked=typeof prefBudget.maxTokensPerRun==="number"&&budgetTokens!==undefined&&(activeReserved+budgetTokens)>prefBudget.maxTokensPerRun;
   const selected=candidates[0]??null;

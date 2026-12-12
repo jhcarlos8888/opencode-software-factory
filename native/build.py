@@ -37,6 +37,8 @@ def main():
         scripts=stage/"scripts"; scripts.mkdir()
         if (NATIVE/"models.py").is_symlink() or not (NATIVE/"models.py").is_file(): raise ValueError("Unsafe models.py")
         shutil.copyfile(NATIVE/"models.py",scripts/"models.py")
+        sdk_entry=ROOT/"control-center/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs"
+        if sdk_entry.is_symlink() or not sdk_entry.is_file(): raise ValueError("Pinned Claude Agent SDK dependency missing (run npm ci in control-center first)")
         runtime=stage/"runtime"; runtime.mkdir()
         fs=ROOT/".opencode/mcp/factory-filesystem.mjs"
         if fs.is_symlink(): raise ValueError("Unsafe filesystem source")
@@ -45,11 +47,11 @@ def main():
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/ledger.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"ledger.mjs")],check=True)
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/auditor-hook.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"auditor-hook.mjs")],check=True)
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/router.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"router.mjs")],check=True)
-        subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/claude-adapter.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"claude-adapter.mjs")],check=True)
+        subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/claude-adapter.mts"),"--bundle","--platform=node","--format=esm","--target=node24",f"--alias:@anthropic-ai/claude-agent-sdk={sdk_entry}","--outfile="+str(runtime/"claude-adapter.mjs")],check=True)
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/gateway.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"gateway.mjs")],check=True)
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/delegate.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"delegate.mjs")],check=True)
         subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/auditor-receipt.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"auditor-receipt.mjs")],check=True)
-        subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/audit.mts"),"--bundle","--platform=node","--format=esm","--target=node24","--outfile="+str(runtime/"audit.mjs"),
+        subprocess.run([str(a.esbuild.resolve()),str(NATIVE/"runtime/audit.mts"),"--bundle","--platform=node","--format=esm","--target=node24",f"--alias:@anthropic-ai/claude-agent-sdk={sdk_entry}","--outfile="+str(runtime/"audit.mjs"),
             # El orquestador resuelve los validadores oficiales relativos a import.meta.url
             # (tres niveles hacia .opencode/skills/security-audit). El bundle vive en
             # runtime/audit.mjs, así que se desplaza la base dos niveles ficticios hacia

@@ -495,6 +495,86 @@ def cmd_validate(args):
     if errors: sys.exit("INVÁLIDO:\n- " + "\n- ".join(errors))
     print(f"OK: JSON válido (versión {VERSION}; {len(data.get('favorites', []))} favoritos; {len(data.get('assignments', []))} asignaciones).")
 
+def _registry_conn(path):
+    require_db(path); conn = sqlite3.connect(path, timeout=5)
+    conn.execute("PRAGMA busy_timeout=5000"); ensure_registry_schema(conn)
+    for ddl in REGISTRY_DDL: conn.execute(ddl)
+    conn.commit(); return conn
+
+def cmd_discover(args):
+    """Descubrimiento DECLARADO (humano): `opencode models` o --file de fixture."""
+    sd = canonical_state_dir(args.state_dir)
+    if args.file:
+        output = pathlib.Path(args.file).read_text()
+    else:
+        r = subprocess.run(["opencode", "models"], capture_output=True, text=True, timeout=30)
+        if r.returncode != 0: sys.exit(f"ERROR: opencode models falló ({r.returncode})")
+        output = r.stdout
+    seg = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]*$")
+    now = datetime.datetime.now().isoformat(); added_p = added_m = 0
+    conn = _registry_conn(db_path(sd))
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        for line in output.splitlines():
+            line = line.strip()
+            if not line: continue
+            parts = line.split("/")
+            if not (2 <= len(parts) <= 4) or any(not seg.match(x.split(":")[0]) for x in parts): continue
+            if conn.execute("INSERT OR IGNORE INTO router_providers (provider_id,harness,kind,privacy,connection_ref,enabled,updated_at) VALUES (?,'opencode','other','cloud',NULL,0,?)", (parts[0], now)).rowcount: added_p += 1
+            if conn.execute("INSERT OR IGNORE INTO router_models (provider_id,model_id,exact_id,updated_at) VALUES (?,?,?,?)", (parts[0], "/".join(parts[1:]), line, now)).rowcount: added_m += 1
+        conn.commit()
+    except Exception:
+        conn.rollback(); raise
+    finally: conn.close()
+    print(f"OK: descubrimiento declarado: +{added_p} proveedores, +{added_m} modelos (deshabilitados, coste/cuota desconocidos; sin autorizar).")
+
+def cmd_provider_connect(args):
+    """Registra conexión AUTORIZADA (humano). --connection-ref es solo una REFERENCIA
+    (p. ej. env:OPENROUTER_API_KEY); el secreto jamás entra por esta CLI."""
+    sd = canonical_state_dir(args.state_dir)
+    errors = validate_payload({"version": 1, "providers": [{"providerId": args.provider, "harness": args.harness, "kind": args.kind, "privacy": args.privacy, "connectionRef": args.connection_ref, "enabled": not args.disable}]})
+    if errors: sys.exit("RECHAZADO:\n- " + "\n- ".join(errors))
+    now = datetime.datetime.now().isoformat(); conn = _registry_conn(db_path(sd))
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("INSERT INTO router_providers (provider_id,harness,display_name,kind,privacy,connection_ref,enabled,updated_at) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(provider_id) DO UPDATE SET harness=excluded.harness,kind=excluded.kind,privacy=excluded.privacy,connection_ref=excluded.connection_ref,enabled=excluded.enabled,updated_at=excluded.updated_at",
+                     (args.provider, args.harness, args.display_name, args.kind, args.privacy, args.connection_ref, 0 if args.disable else 1, now))
+        conn.commit()
+    except Exception:
+        conn.rollback(); raise
+    finally: conn.close()
+    print(f"OK: proveedor {args.provider} {'deshabilitado' if args.disable else 'autorizado'} con referencia {args.connection_ref} (sin secretos).")
+
+def cmd_provider_revoke(args):
+    sd = canonical_state_dir(args.state_dir); now = datetime.datetime.now().isoformat()
+    conn = _registry_conn(db_path(sd))
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute("UPDATE router_providers SET enabled=0, connection_ref=NULL, updated_at=? WHERE provider_id=?", (now, args.provider))
+        if cur.rowcount != 1: conn.rollback(); sys.exit("RECHAZADO: proveedor no registrado.")
+        conn.commit()
+    except SystemExit: raise
+    except Exception:
+        conn.rollback(); raise
+    finally: conn.close()
+    print(f"OK: conexión de {args.provider} REVOCADA (enabled=0, referencia eliminada).")
+
+def cmd_quota_view(args):
+    sd = canonical_state_dir(args.state_dir); conn = open_ro(db_path(sd))
+    try:
+        reg = read_registry(conn)
+        cds = conn.execute("SELECT provider_id,scope_key,cooldown_until,reason FROM router_provider_cooldowns ORDER BY provider_id").fetchall() if table_exists(conn, "router_provider_cooldowns") else []
+    finally: conn.close()
+    print(json.dumps({"providers": reg["providers"], "models": reg["models"], "providerCooldowns": cds, "note": "Catálogo/registro ≠ disponibilidad real; cuota unknown jamás se asume disponible."}, indent=2, ensure_ascii=False))
+
+def cmd_decisions_view(args):
+    sd = canonical_state_dir(args.state_dir); conn = open_ro(db_path(sd))
+    try:
+        decs = [dict(zip(["id","threadId","agentId","harness","policy","provider","model","engineFallback","createdAt"], r)) for r in conn.execute("SELECT id,thread_id,agent_id,harness,policy,selected_provider,selected_model,engine_fallback,created_at FROM router_decisions ORDER BY id DESC LIMIT ?", (args.limit,))] if table_exists(conn, "router_decisions") else []
+        atts = [dict(zip(["id","decisionId","provider","model","errorKind","httpStatus","retryAfter","createdAt"], r)) for r in conn.execute("SELECT id,decision_id,provider_id,model_id,error_kind,http_status,retry_after_seconds,created_at FROM router_attempts ORDER BY id DESC LIMIT ?", (args.limit,))] if table_exists(conn, "router_attempts") else []
+    finally: conn.close()
+    print(json.dumps({"decisions": decs, "attempts": atts}, indent=2, ensure_ascii=False))
+
 def cmd_recover_model(args):
     """Reactivación ADMINISTRATIVA (canal humano): un reason por MCP jamás cuenta como autorización."""
     sd = canonical_state_dir(args.state_dir)
@@ -527,6 +607,11 @@ def main():
     p = sub.add_parser("migrate-from-original"); p.add_argument("--db"); p.add_argument("--out"); p.set_defaults(fn=cmd_migrate)
     p = sub.add_parser("catalog"); p.add_argument("--state-dir", required=True); p.add_argument("--refresh", action="store_true"); p.set_defaults(fn=cmd_catalog)
     p = sub.add_parser("validate"); p.add_argument("--file", required=True); p.set_defaults(fn=cmd_validate)
+    p = sub.add_parser("discover"); p.add_argument("--state-dir", required=True); p.add_argument("--file"); p.set_defaults(fn=cmd_discover)
+    p = sub.add_parser("provider-connect"); p.add_argument("--state-dir", required=True); p.add_argument("--provider", required=True); p.add_argument("--kind", required=True, choices=["subscription","free","local","other"]); p.add_argument("--privacy", default="cloud", choices=["local","cloud"]); p.add_argument("--harness", default="opencode", choices=["opencode","claude","any"]); p.add_argument("--connection-ref", required=True); p.add_argument("--display-name"); p.add_argument("--disable", action="store_true"); p.set_defaults(fn=cmd_provider_connect)
+    p = sub.add_parser("provider-revoke"); p.add_argument("--state-dir", required=True); p.add_argument("--provider", required=True); p.set_defaults(fn=cmd_provider_revoke)
+    p = sub.add_parser("quota-view"); p.add_argument("--state-dir", required=True); p.set_defaults(fn=cmd_quota_view)
+    p = sub.add_parser("decisions-view"); p.add_argument("--state-dir", required=True); p.add_argument("--limit", type=int, default=20); p.set_defaults(fn=cmd_decisions_view)
     p = sub.add_parser("recover-model"); p.add_argument("--state-dir", required=True); p.add_argument("--provider", required=True); p.add_argument("--model", required=True); p.add_argument("--reason", required=True); p.set_defaults(fn=cmd_recover_model)
     args = ap.parse_args()
     args.fn(args)

@@ -1,47 +1,68 @@
 import {DatabaseSync} from "node:sqlite";
+import {evaluateEligibility,mergeCaps,parseJsonObj,type ModelRow,type ProviderRow} from "./router-select.mjs";
 
-// B — Guardia FAMR compartida: delegate/audit consultan las preferencias
-// persistidas del router antes de ejecutar. Sin registro FAMR (tablas o
-// pref del agente) la guardia es no-op (compatibilidad histórica); con
-// pref, la asignación del snapshot debe respetarla SIEMPRE (fail-closed):
-// motor preferido, política de proveedor, privacidad, ancla si
-// allowProviderChange=false. Registra decisión (snapshot) cuando hay pref.
-// La reserva/liquidación transaccional la hace el proceso ejecutor vía
-// routerReserve/routerSettle (telemetría propia, no del modelo).
-const POLICY_KINDS:Record<string,string[]>={"subscription-only":["subscription"],"subscription+free":["subscription","free","local"],"free-only":["free"],"local-only":["local"],"custom":["subscription","free","local","other"]};
+// Guardia FAMR compartida (fase 3, A1/A2/A3) — FAIL-CLOSED:
+// · Error de apertura/lectura/corrupción/esquema ⇒ BLOQUEADO (jamás
+//   allowed:true por accidente).
+// · Sin registro FAMR (tablas router_* ausentes) ⇒ solo pasa si el
+//   operador autorizó expresamente FACTORY_ROUTER_ALLOW_LEGACY=1 en el
+//   entorno del proceso ejecutor; si no, bloqueado.
+// · Con registro: evalúa el modelo EXACTO con el MISMO núcleo que el
+//   selector (router-select.mts): proveedor autorizado, modelo registrado,
+//   coste no desconocido y verificado, cuota/estado/cooldowns,
+//   compatibilidad de harness, capacidades, privacidad, política y ancla.
+//   Un candidato que el selector bloquearía jamás se ejecuta aquí.
 export interface GuardInput{dbPath:string;threadId:string;agentId:string;engine:string;exactModelId:string;record?:boolean;provenance?:string}
-export interface GuardResult{allowed:boolean;reason?:string;decisionId?:number|null;hasPref:boolean}
+export interface GuardResult{allowed:boolean;reason?:string;decisionId?:number|null;hasPref:boolean;legacy?:boolean;prefMaxTokensPerRun?:number|null}
+const GUARD_DDL=`CREATE TABLE IF NOT EXISTS router_decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, harness TEXT NOT NULL, policy TEXT NOT NULL, selected_provider TEXT, selected_model TEXT, engine_fallback INTEGER NOT NULL DEFAULT 0, snapshot_json TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS router_budget_reservations (decision_id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, max_tokens INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'reserved' CHECK (state IN ('reserved','settled','settled_unknown','released')), consumption_json TEXT, created_at TEXT NOT NULL, settled_at TEXT);`;
 function openDb(path:string):DatabaseSync{
  const db=new DatabaseSync(path);
  db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
- db.exec(`CREATE TABLE IF NOT EXISTS router_decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, harness TEXT NOT NULL, policy TEXT NOT NULL, selected_provider TEXT, selected_model TEXT, engine_fallback INTEGER NOT NULL DEFAULT 0, snapshot_json TEXT NOT NULL, created_at TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS router_budget_reservations (decision_id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, max_tokens INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'reserved' CHECK (state IN ('reserved','settled','settled_unknown','released')), consumption_json TEXT, created_at TEXT NOT NULL, settled_at TEXT);`);
  return db;
 }
 function hasTable(db:DatabaseSync,name:string):boolean{return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);}
+function legacyAllowed():boolean{return process.env.FACTORY_ROUTER_ALLOW_LEGACY==="1";}
 export function routerGuard(input:GuardInput):GuardResult{
  let db:DatabaseSync;
- try{db=openDb(input.dbPath);}catch{return {allowed:true,hasPref:false};}
+ try{db=openDb(input.dbPath);}catch(e){return {allowed:false,reason:`FAMR: BD del router inaccesible (${String(e).slice(0,120)}); fail-closed`,hasPref:false};}
  try{
-  if(!hasTable(db,"router_agent_prefs")||!hasTable(db,"router_providers"))return {allowed:true,hasPref:false};
+  const integrity=db.prepare("PRAGMA quick_check").get() as Record<string,unknown>|undefined;
+  if(String(Object.values(integrity??{})[0]??"")!=="ok")return {allowed:false,reason:"FAMR: quick_check de la BD del router no es ok; fail-closed",hasPref:false};
+  const registryPresent=hasTable(db,"router_providers")&&hasTable(db,"router_models")&&hasTable(db,"router_agent_prefs");
+  if(!registryPresent){
+   if(legacyAllowed())return {allowed:true,hasPref:false,legacy:true};
+   return {allowed:false,reason:"FAMR: registro FAMR ausente y modo legacy no autorizado expresamente (FACTORY_ROUTER_ALLOW_LEGACY=1 lo concede el operador); fail-closed",hasPref:false};
+  }
+  // Esquema mínimo legible (columnas esperadas): si falta, fail-closed.
+  const modelCols=new Set((db.prepare("PRAGMA table_info(router_models)").all() as Array<{name:string}>).map(c=>c.name));
+  for(const col of ["provider_id","model_id","exact_id","cost_class","quota_kind","status","cooldown_until"])if(!modelCols.has(col))return {allowed:false,reason:`FAMR: esquema router_models inesperado (falta ${col}); fail-closed`,hasPref:false};
+  db.exec(GUARD_DDL);
   const prefRow=db.prepare("SELECT payload_json FROM router_agent_prefs WHERE agent_id=?").get(input.agentId) as {payload_json:string}|undefined;
-  if(!prefRow)return {allowed:true,hasPref:false};
-  const pref=JSON.parse(prefRow.payload_json) as Record<string,unknown>;
+  const pref=prefRow?parseJsonObj(prefRow.payload_json):{};
+  const hasPref=!!prefRow;
+  const providers=new Map<string,ProviderRow>((db.prepare("SELECT provider_id,harness,kind,privacy,connection_ref,enabled FROM router_providers").all() as ProviderRow[]).map(p=>[p.provider_id,p]));
   const providerId=input.exactModelId.split("/")[0];
   const modelId=input.exactModelId.includes("/")?input.exactModelId.slice(providerId.length+1):input.exactModelId;
-  let reason:string|undefined;
-  if(typeof pref.preferredEngine==="string"&&pref.preferredEngine!==input.engine)reason=`router: preferredEngine persistido (${pref.preferredEngine}) ≠ motor del snapshot (${input.engine})`;
-  const prov=db.prepare("SELECT kind,privacy,enabled,connection_ref,harness FROM router_providers WHERE provider_id=?").get(providerId) as {kind:string;privacy:string;enabled:number;connection_ref:string|null;harness:string}|undefined;
+  const model=db.prepare("SELECT provider_id,model_id,exact_id,capabilities_json,eligibility_json,cost_class,quota_kind,status,cooldown_until FROM router_models WHERE provider_id=? AND model_id=?").get(providerId,modelId) as ModelRow|undefined;
   const policy=typeof pref.providerPolicy==="string"?pref.providerPolicy:"subscription+free";
-  if(!prov)reason=reason??`router: proveedor ${providerId} no registrado/autorizado en FAMR`;
+  const prefBudget=(pref.budget&&typeof pref.budget==="object"?pref.budget:{}) as Record<string,unknown>;
+  const providerCooldowns=new Set(((db.prepare("SELECT provider_id FROM router_provider_cooldowns WHERE cooldown_until>?").all(new Date().toISOString()) as Array<{provider_id:string}>)).map(r=>r.provider_id));
+  // Ancla si allowProviderChange=false (misma regla que el selector).
+  let anchorProvider:string|null=null;
+  const preferred=Array.isArray(pref.preferredModels)?pref.preferredModels.filter(x=>typeof x==="string") as string[]:[];
+  if(hasPref&&pref.allowProviderChange===false){
+   anchorProvider=preferred.length?preferred[0].split("/")[0]:[...providers.values()].filter(p=>p.enabled&&p.connection_ref&&(p.harness===input.engine||p.harness==="any")).sort((a,b)=>a.provider_id.localeCompare(b.provider_id))[0]?.provider_id??null;
+  }
+  const eligibleHarness=typeof pref.preferredEngine==="string"?pref.preferredEngine:input.engine;
+  let reason:string|undefined;
+  if(!model)reason=`FAMR: modelo exacto ${input.exactModelId} no registrado en el registro FAMR`;
   else{
-   if(!prov.enabled||!prov.connection_ref)reason=reason??`router: proveedor ${providerId} no autorizado (enabled/connection_ref)`;
-   if(!(POLICY_KINDS[policy]??[]).includes(prov.kind))reason=reason??`router: proveedor ${providerId} (kind=${prov.kind}) fuera de la política persistida ${policy}`;
-   if(pref.privacyRequired==="local"&&prov.privacy!=="local")reason=reason??`router: privacidad local exigida, proveedor ${providerId} es ${prov.privacy}`;
-   if(pref.allowProviderChange===false){
-    const preferred=Array.isArray(pref.preferredModels)?pref.preferredModels.filter(x=>typeof x==="string") as string[]:[];
-    if(preferred.length&&preferred[0].split("/")[0]!==providerId)reason=reason??`router: allowProviderChange=false y el proveedor ancla es ${preferred[0].split("/")[0]}`;
-   }
+   const requiredCaps=hasPref?mergeCaps((pref.minCapabilities&&typeof pref.minCapabilities==="object"?pref.minCapabilities:{}) as Record<string,unknown>,{}):{};
+   const privacyRequired=hasPref&&pref.privacyRequired==="local"?"local":"cloud";
+   const r=evaluateEligibility(model,{providers,providerCooldowns,at:new Date().toISOString(),harness:eligibleHarness,privacyRequired:privacyRequired as "local"|"cloud",requiredCapabilities:requiredCaps,policy,anchorProvider});
+   if(!r.ok)reason=`FAMR: ${r.reason} (${input.exactModelId})`;
+   if(!reason&&eligibleHarness!==input.engine)reason=`FAMR: preferredEngine persistido (${eligibleHarness}) ≠ motor solicitado (${input.engine})`;
   }
   let decisionId:number|null=null;
   if(input.record!==false){
@@ -50,15 +71,29 @@ export function routerGuard(input:GuardInput):GuardResult{
     .run(input.threadId,input.agentId,input.engine,policy,reason?null:providerId,reason?null:modelId,0,JSON.stringify(snapshot),snapshot.at);
    decisionId=Number(info.lastInsertRowid);
   }
-  return reason?{allowed:false,reason,decisionId,hasPref:true}:{allowed:true,decisionId,hasPref:true};
+  return reason?{allowed:false,reason,decisionId,hasPref,prefMaxTokensPerRun:typeof prefBudget.maxTokensPerRun==="number"?prefBudget.maxTokensPerRun:null}:{allowed:true,decisionId,hasPref,prefMaxTokensPerRun:typeof prefBudget.maxTokensPerRun==="number"?prefBudget.maxTokensPerRun:null};
+ }catch(e){
+  return {allowed:false,reason:`FAMR: estado del router ilegible (${String(e).slice(0,120)}); fail-closed`,hasPref:false};
  }finally{db.close();}
 }
-export function routerReserve(dbPath:string,decisionId:number,threadId:string,agentId:string,maxTokens:number):boolean{
+/** A3: reserva acumulativa atómica. Devuelve false si excede el límite o la decisión ya tenía reserva. */
+export function routerReserve(dbPath:string,decisionId:number,threadId:string,agentId:string,maxTokens:number,limitTokens?:number|null):boolean{
  let db:DatabaseSync;try{db=openDb(dbPath);}catch{return false;}
  try{
+  db.exec(GUARD_DDL);
   db.exec("BEGIN IMMEDIATE");
   const existing=db.prepare("SELECT decision_id FROM router_budget_reservations WHERE decision_id=?").get(decisionId);
   if(existing){db.exec("ROLLBACK");return false;}
+  const limit=typeof limitTokens==="number"&&limitTokens>0?limitTokens:null;
+  if(limit!==null){
+   const rows=db.prepare("SELECT max_tokens,state,consumption_json FROM router_budget_reservations WHERE thread_id=? AND agent_id=? AND state IN ('reserved','settled','settled_unknown')").all(threadId,agentId) as Array<{max_tokens:number;state:string;consumption_json:string|null}>;
+   let used=0;
+   for(const r of rows){
+    if(r.state==="settled"){try{const c=JSON.parse(r.consumption_json||"{}") as {inputTokens?:unknown;outputTokens?:unknown;input?:unknown;output?:unknown};used+=Number(c.inputTokens??c.input??0)+Number(c.outputTokens??c.output??0);}catch{used+=Number(r.max_tokens);}}
+    else used+=Number(r.max_tokens); // reserved y settled_unknown conservan su máximo (conservador)
+   }
+   if(used+maxTokens>limit){db.exec("ROLLBACK");return false;}
+  }
   db.prepare("INSERT INTO router_budget_reservations (decision_id,thread_id,agent_id,max_tokens,state,created_at) VALUES (?,?,?,?,'reserved',?)").run(decisionId,threadId,agentId,Math.floor(maxTokens),new Date().toISOString());
   db.exec("COMMIT");return true;
  }catch{try{db.exec("ROLLBACK");}catch{}return false;}finally{db.close();}
@@ -66,6 +101,7 @@ export function routerReserve(dbPath:string,decisionId:number,threadId:string,ag
 export function routerSettle(dbPath:string,decisionId:number,consumption:{inputTokens?:number;outputTokens?:number}|null):void{
  let db:DatabaseSync;try{db=openDb(dbPath);}catch{return;}
  try{
+  db.exec(GUARD_DDL);
   db.prepare("UPDATE router_budget_reservations SET state=?, consumption_json=?, settled_at=? WHERE decision_id=? AND state='reserved'")
    .run(consumption?"settled":"settled_unknown",consumption?JSON.stringify(consumption):null,new Date().toISOString(),decisionId);
  }finally{db.close();}

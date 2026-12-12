@@ -224,7 +224,11 @@ async function call(name:unknown,a:unknown){
     addExecutionEvent(runId,"delegate","delegation-budget-preventive",reason);
     return {runId,agentId,blocked:true,reason,authorizesExecution:false};
    }
-   if(guardDecisionId!=null)routerReserve(famrDbPath,guardDecisionId,runId,agentId,realBudgetTokens);
+   if(guardDecisionId!=null&&!routerReserve(famrDbPath,guardDecisionId,runId,agentId,realBudgetTokens,guard.prefMaxTokensPerRun??realBudgetTokens)){
+    const reason="Bloqueada (FAMR A3): reserva presupuestaria rechazada (límite acumulado del especialista/thread o reserva duplicada); no se inicia la inferencia.";
+    addExecutionEvent(runId,"delegate","delegation-blocked",reason);
+    return {runId,agentId,mode:"blocked",blocked:true,reason,authorizesExecution:false};
+   }
    engineChildEnv=await prepareFactoryOpenCodeEnvironment(explicitReal);
   }else{
    // Ruta de simulación (pruebas controladas): nunca ejecuta el motor real.
