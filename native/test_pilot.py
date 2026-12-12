@@ -2815,4 +2815,14 @@ console.log(JSON.stringify(out));
         if r.returncode==0: self.assertTrue(json.loads(r.stdout)["mcpEntry"].endswith("@playwright/mcp/cli.js"))
         else: self.assertIn("no encontrado localmente",r.stderr)
 
+    def test_lmstudio_probe_server_off(self):
+        # Misión V §3: con el servidor apagado el sondeo falla cerrado (rc=2) con acción humana; jamás arranca ni reintenta.
+        script=str(ROOT.parent/"scripts"/"lmstudio-probe.py")
+        r=subprocess.run(["python3",script,"--base-url","http://127.0.0.1:9/v1","--timeout","5"],capture_output=True,text=True,timeout=60)
+        self.assertEqual(r.returncode,2,r.stdout+r.stderr)
+        rep=json.loads(r.stdout)
+        self.assertEqual(rep["verdict"],"servidor-inalcanzable")
+        self.assertIn("Start Server",rep["humanAction"])
+        self.assertEqual(rep["unknown"],[])
+
 if __name__=="__main__": unittest.main()

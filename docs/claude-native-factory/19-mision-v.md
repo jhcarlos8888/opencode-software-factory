@@ -72,3 +72,24 @@ asignación — la importación fue de solo registro, 0 cambios):
 
 Regla permanente: **asignación ≠ habilitación ≠ ejecución observada**. Ninguna
 documentación debe presentar una asignación declarada como ruta ejecutable.
+
+## §3 Segunda ruta de inferencia: LM Studio (bloqueada por hardware/operador)
+
+Estado verificado en esta misión: el servidor local sigue **apagado**
+(`curl` a `127.0.0.1:1234/v1/models` → conexión rechazada, rc=7). Por tanto:
+
+- La segunda ruta queda **preparada y deshabilitada** en el registro FAMR
+  (proveedor `lmstudio`, modelo
+  `lmstudio/qwen3-coder-30b-a3b-instruct-q4km-autoround`, GGUF presente).
+- **No** se declara ninguna capacidad de inferencia local como verificada:
+  sin servidor activo no hay identidad, streaming, herramientas ni telemetría
+  observables, y no se inventa ninguna.
+- Queda en el repositorio el sondeo real `scripts/lmstudio-probe.py`
+  (solo lectura, una sola emisión por solicitud, sin reintentos ante resultado
+  desconocido) que, cuando el operador arranque el servidor, verifica
+  identidad del modelo servido, streaming, llamada a herramientas, modo JSON,
+  presencia/ausencia honesta de `usage` y el prerrequisito de habilitación
+  FAMR. La delegación FAMR, la contingencia y la cancelación solo podrán
+  certificarse tras sondeo real + habilitación humana explícita.
+- Acción humana pendiente (única): abrir LM Studio, cargar el modelo y pulsar
+  «Start Server» en el puerto 1234; después ejecutar el sondeo.
