@@ -46,7 +46,7 @@ class Pilot(unittest.TestCase):
         self.assertEqual(marketplace["plugins"][0]["source"],"./factory")  # estructura oficial de marketplace
         self.assertIn("Uninstall / rollback",(PLUGIN/"README.md").read_text())
     def test_planner(self):
-        result=rpc("planner.mjs",[msg(1,"initialize"),msg(2,"tools/list"),tool(3,"plan_task",{"instructions":"Explícame este método"}),tool(4,"plan_task",{"instructions":"Corrige un botón","fullTeam":True}),tool(5,"plan_task",{"instructions":"x","fullTeam":"true"}),tool(6,"execute",{}),tool(7,"pilot_status",{}),tool(8,"detect_audit_intent",{"text":"full security audit del proyecto"}),tool(9,"detect_audit_intent",{"text":"fix the vulnerabilities found"}),tool(10,"detect_audit_intent",{"text":"revisa la seguridad del login"}),tool(11,"detect_audit_intent",{"text":"full security audit and fix the findings"}),tool(12,"detect_audit_intent",{"text":""}),tool(21,"plan_task",{"instructions":"Corrige un botón del formulario y verifica con las pruebas","mode":"quick"}),tool(22,"plan_task",{"instructions":"Explícame este método","mode":"deep"}),tool(23,"plan_task",{"instructions":"x","mode":"turbo"})],ROOT)
+        result=rpc("planner.mjs",[msg(1,"initialize"),msg(2,"tools/list"),tool(3,"plan_task",{"instructions":"Explícame este método"}),tool(4,"plan_task",{"instructions":"Corrige un botón","fullTeam":True}),tool(5,"plan_task",{"instructions":"x","fullTeam":"true"}),tool(6,"execute",{}),tool(7,"pilot_status",{}),tool(8,"detect_audit_intent",{"text":"full security audit del proyecto"}),tool(9,"detect_audit_intent",{"text":"fix the vulnerabilities found"}),tool(10,"detect_audit_intent",{"text":"revisa la seguridad del login"}),tool(11,"detect_audit_intent",{"text":"full security audit and fix the findings"}),tool(12,"detect_audit_intent",{"text":""}),tool(21,"plan_task",{"instructions":"Corrige un botón del formulario y verifica con las pruebas","mode":"quick"}),tool(22,"plan_task",{"instructions":"Explícame este método","mode":"deep"}),tool(23,"plan_task",{"instructions":"x","mode":"turbo"}),tool(24,"plan_task",{"instructions":"Auditoría integral de seguridad de todos los módulos con equipo completo","fullTeam":True,"mode":"quick"}),tool(25,"plan_task",{"instructions":"Realiza una auditoría integral de seguridad de todos los módulos","mode":"quick"}),tool(26,"plan_task",{"instructions":"Convoca a los siete agentes para participar simultáneamente en la revisión","mode":"quick"})],ROOT)
         self.assertEqual({t["name"] for t in result[1]["result"]["tools"]},{"plan_task","pilot_status","detect_audit_intent"})
         self.assertEqual(body(result[2])["roster"]["agents"],["architect"])
         self.assertEqual(len(body(result[3])["roster"]["agents"]),7)
@@ -63,6 +63,12 @@ class Pilot(unittest.TestCase):
         self.assertEqual(body(result[12])["mode"],"quick"); self.assertEqual(len(body(result[12])["roster"]["agents"]),1)
         self.assertEqual(body(result[13])["mode"],"deep"); self.assertEqual(len(body(result[13])["roster"]["agents"]),7)
         self.assertTrue(result[14]["result"]["isError"])
+        # Misión V §1.1: la precedencia crítica anula Quick (regresión ChatGPT)
+        self.assertEqual(body(result[15])["mode"],"deep"); self.assertEqual(body(result[15])["requestedMode"],"quick")
+        self.assertTrue(body(result[15])["criticalPrecedence"]); self.assertEqual(len(body(result[15])["roster"]["agents"]),7)
+        self.assertTrue(body(result[16])["criticalPrecedence"]); self.assertGreater(len(body(result[16])["roster"]["agents"]),1)
+        self.assertEqual(body(result[17])["mode"],"deep"); self.assertEqual(len(body(result[17])["roster"]["agents"]),7)
+        self.assertFalse(body(result[12])["criticalPrecedence"])  # Quick ordinario sigue disponible
     def test_filesystem(self):
         with tempfile.TemporaryDirectory() as d:
             p=pathlib.Path(d); (p/"example.txt").write_text("example"); (p/".env").write_text("dummy-test-value")
@@ -2370,6 +2376,19 @@ console.log(JSON.stringify(out));
             self.assertEqual(rc,0); decision=json.loads(out)["hookSpecificOutput"]
             self.assertEqual(decision["permissionDecision"],"ask")
             self.assertEqual(decision["hookEventName"],"PreToolUse")
+        # Misión V §1.2: contención canónica — ancestro simbólico fuera del proyecto (sin ejecutar nada externo)
+        with tempfile.TemporaryDirectory() as linkroot:
+            outside=pathlib.Path(linkroot,"fuera"); outside.mkdir()
+            proj=pathlib.Path(linkroot,"proj"); proj.mkdir()
+            (proj/"enlace").symlink_to(outside,target_is_directory=True)
+            rc,err,_=t("mcp__plugin_factory_playwright__browser_take_screenshot",{"filename":"enlace/shot.png"},cwd=str(proj))
+            self.assertEqual(rc,2); self.assertIn("canónico",err)
+            rc,err,_=t("mcp__plugin_factory_playwright__browser_take_screenshot",{"filename":"dentro/shot.png"},cwd=str(proj))
+            self.assertEqual(rc,0)  # destino inexistente bajo el proyecto: ask (no deny) por la clase de la herramienta
+            rc,err,_=t("mcp__plugin_factory_playwright__browser_file_upload",{"paths":["enlace/f.txt"]},cwd=str(proj))
+            self.assertEqual(rc,2)
+            rc,err,_=t("mcp__rea__analyze_javascript_application",{"context":{"input_path":"/etc/passwd"}},cwd=str(proj))
+            self.assertEqual(rc,2)  # ruta REA anidada fuera del proyecto
         # Allow: exit 0 sin salida estructurada
         for rc,_,out in [t("Read",{}),
                      t("Task",{"description":"delegación"}),
@@ -2716,11 +2735,23 @@ console.log(JSON.stringify(out));
                 self.assertFalse(err); ev=json.loads(txt); self.assertTrue(ev["evidenceId"].startswith("sha256:")); self.assertGreaterEqual(ev["output"]["total"],1)
                 err,txt=call(4,"rea_analyze_javascript",{"input_path":"app"})
                 self.assertFalse(err); ev=json.loads(txt); self.assertEqual(ev["exitCode"],0,txt[:2000]); self.assertEqual(ev["inputPath"],"app")
+                self.assertNotIn(str(root),txt)  # Misión V §1.3: la evidencia no filtra la ruta absoluta de la raíz
+                err,txt=call(7,"rea_analyze_javascript",{"input_path":"app/app.js"})
+                self.assertTrue(err); self.assertNotEqual(json.loads(txt).get("exitCode"),0)  # salida !=0 => isError explícito
+                (root/"app"/"enlace-fuera").symlink_to("/tmp",target_is_directory=True)
+                err,txt=call(8,"rea_analyze_javascript",{"input_path":"app"})
+                self.assertTrue(err); self.assertIn("symlink",txt)
+                (root/"app"/"enlace-fuera").unlink()
                 for bad in ["/etc/passwd",".env","../fuera.js"]:
                     err,txt=call(5,"rea_analyze_javascript",{"input_path":bad}); self.assertTrue(err,bad)
                 err,_=call(6,"analyze_javascript_application",{}); self.assertTrue(err)  # nombre completo REA no expuesto en lite
             finally:
                 proc.terminate()
+                try: proc.wait(timeout=10)
+                except Exception: proc.kill(); proc.wait(timeout=10)
+                for _f in (proc.stdin,proc.stdout,proc.stderr):
+                    try: _f.close()
+                    except Exception: pass
             # Timeout: con 1.000 ms el análisis debe terminar como timedOut/evidencia, nunca colgado.
             env2=dict(env); env2["FACTORY_REA_TIMEOUT_MS"]="1000"
             proc2=subprocess.Popen(["node",str(rea_lite)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=env2,cwd=str(root))
@@ -2732,6 +2763,35 @@ console.log(JSON.stringify(out));
                 self.assertTrue(ev["timedOut"] or ev["exitCode"]==0, txt[:500])  # si terminó antes del límite, también válido
             finally:
                 proc2.terminate()
+                try: proc2.wait(timeout=10)
+                except Exception: proc2.kill(); proc2.wait(timeout=10)
+                for _f in (proc2.stdin,proc2.stdout,proc2.stderr):
+                    try: _f.close()
+                    except Exception: pass
+        # Misión V §1.3: concurrencia acotada — con máximo 1, la segunda llamada simultánea se rechaza ocupada.
+        with tempfile.TemporaryDirectory() as td2:
+            root2=pathlib.Path(td2); (root2/"app").mkdir(); (root2/"app"/"app.js").write_text("console.log(1);\n"); (root2/"app"/"package.json").write_text('{"name":"fixture","main":"app.js"}\n')
+            env3=dict(env); env3["FACTORY_REA_PROJECT_ROOT"]=str(root2); env3["FACTORY_REA_MAX_CONCURRENT"]="1"
+            proc3=subprocess.Popen(["node",str(rea_lite)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=env3,cwd=str(root2))
+            try:
+                proc3.stdin.write(json.dumps({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})+"\n"); proc3.stdin.flush(); proc3.stdout.readline()
+                for i in (2,3):
+                    proc3.stdin.write(json.dumps({"jsonrpc":"2.0","id":i,"method":"tools/call","params":{"name":"rea_analyze_javascript","arguments":{"input_path":"app"}}})+"\n")
+                proc3.stdin.flush()
+                replies={}
+                for _ in range(2):
+                    line=proc3.stdout.readline(); self.assertTrue(line)
+                    r=json.loads(line); replies[r["id"]]=r["result"]
+                texts=[v["content"][0]["text"] for v in replies.values()]
+                self.assertTrue(any("ocupado" in t for t in texts), str(texts)[:600])
+                self.assertTrue(any(v.get("isError") for v in replies.values()))
+            finally:
+                proc3.terminate()
+                try: proc3.wait(timeout=10)
+                except Exception: proc3.kill(); proc3.wait(timeout=10)
+                for _f in (proc3.stdin,proc3.stdout,proc3.stderr):
+                    try: _f.close()
+                    except Exception: pass
         # Lanzador Playwright: dry-run resuelve; env inválido falla sin descargar; caché vacío falla con instrucciones.
         base=dict(os.environ); base["FACTORY_PLAYWRIGHT_LAUNCHER_DRYRUN"]="1"
         r=subprocess.run(["node",str(launcher)],capture_output=True,text=True,env={**base,"FACTORY_PLAYWRIGHT_EXECUTABLE":"/nonexistent/chrome"})
@@ -2745,5 +2805,12 @@ console.log(JSON.stringify(out));
         cache=str(fake.parents[1])  # tmpdir que contiene chromium-9999/
         r=subprocess.run(["node",str(launcher)],capture_output=True,text=True,env={**base,"FACTORY_PLAYWRIGHT_CACHE":cache,"FACTORY_PLAYWRIGHT_EXECUTABLE":""})
         self.assertEqual(r.returncode,0,r.stderr); self.assertTrue(json.loads(r.stdout)["executable"].endswith("chromium-9999/chrome-linux64/chrome"))
+        # Misión V §1.4: el paquete fijado se resuelve offline (sin npx -y/descarga)
+        r=subprocess.run(["node",str(launcher)],capture_output=True,text=True,env={**base,"FACTORY_PLAYWRIGHT_MCP_DIR":"/nonexistent-pw"})
+        self.assertEqual(r.returncode,2); self.assertIn("no contiene",r.stderr)
+        r=subprocess.run(["node",str(launcher)],capture_output=True,text=True,env={**base})
+        # En este host la caché npx local contiene la versión exacta fijada.
+        if r.returncode==0: self.assertTrue(json.loads(r.stdout)["mcpEntry"].endswith("@playwright/mcp/cli.js"))
+        else: self.assertIn("no encontrado localmente",r.stderr)
 
 if __name__=="__main__": unittest.main()

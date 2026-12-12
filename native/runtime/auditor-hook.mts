@@ -260,9 +260,12 @@ async function validateExternalMcpArgs(name:string,input:unknown,rootReal:string
   if(suffix==="browser_take_screenshot"){
    const fn=str("filename"); if(fn===null)return null;
    if(!/\.(png|jpe?g)$/i.test(fn))return deny("browser_take_screenshot: filename debe terminar en .png/.jpg/.jpeg: "+fn);
+   // Misión V §1.2: contención CANÓNICA (ancestro existente real resuelto),
+   // no léxica: un filename bajo un directorio simbólico que apunta fuera
+   // del proyecto se deniega aunque su forma léxica parezca interior.
    const abs=resolvePath(rootReal,fn);
-   if(abs!==rootReal&&!abs.startsWith(rootReal+"/"))return deny("browser_take_screenshot: filename fuera del proyecto: "+fn);
-   if(isSensitiveFilesystemPath(fn))return deny("browser_take_screenshot: filename sensible: "+fn);
+   if(!(await canonicalInside(abs,rootReal)))return deny("browser_take_screenshot: filename fuera del proyecto canónico (resolución real de ancestros): "+fn);
+   if(isSensitiveFilesystemPath(fn)||isSensitiveFilesystemPath(abs))return deny("browser_take_screenshot: filename sensible: "+fn);
    return null;
   }
   if(suffix==="browser_evaluate"){
@@ -273,11 +276,20 @@ async function validateExternalMcpArgs(name:string,input:unknown,rootReal:string
   return null;
  }
  if(name.startsWith("mcp__plugin_factory_rea__")||name.startsWith("mcp__rea__")){
-  for(const [k,v] of Object.entries(rec)){
-   if(typeof v!=="string")continue;
-   if(/path|file|dir|input|target|artifact/i.test(k)){
-    const bad=await validatePathArgValue(v,rootReal,k); if(bad)return bad;
+  // Misión V §1.2: escaneo recursivo acotado (profundidad 3) de claves con
+  // pinta de ruta, también anidadas (input/context/targets[]...).
+  const walk=(node:unknown,depth:number):string[]=>{
+   const hits:string[]=[];
+   if(depth>3||!node||typeof node!=="object")return hits;
+   for(const [k,v] of Object.entries(node as Record<string,unknown>)){
+    if(typeof v==="string"&&/path|file|dir|input|target|artifact/i.test(k))hits.push(v);
+    else if(Array.isArray(v))for(const item of v)hits.push(...walk({[k]:item},depth+1));
+    else if(v&&typeof v==="object")hits.push(...walk(v,depth+1));
    }
+   return hits;
+  };
+  for(const v of walk(rec,0)){
+   const bad=await validatePathArgValue(v,rootReal,"path"); if(bad)return bad;
   }
   return null;
  }

@@ -408,20 +408,22 @@ async function call(name:unknown,a:unknown){
        let gwKnown=false;let gwTokens=0;
        if(claudeGatewayMode){
         const gwU=gatewayCredentialUsage(famrDbPath,invocationCredentialPrefix);
-        if(gwU&&gwU.known&&gwU.requests>0){gwKnown=true;gwTokens=gwU.inputTokens+gwU.outputTokens;}
+        if(gwU&&gwU.known&&gwU.requests>0){gwKnown=true;gwTokens=gwU.inputTokens+gwU.outputTokens+gwU.cacheReadTokens+gwU.cacheCreationTokens;}  // Misión V §4: caché cuenta en el presupuesto
        }
        if(claudeGatewayMode&&gwKnown){
         tokensUsed+=gwTokens;
         usageLog.push({agent:request.agentId,model:observedEffective,turnTokens:gwTokens,total:tokensUsed+unknownReservedTokens});
        }else if(!claudeGatewayMode&&r.usageKnown&&r.usage){
-        famrSettle({inputTokens:Number(r.usage.inputTokens),outputTokens:Number(r.usage.outputTokens)});
-        const tt=Number(r.usage.inputTokens)+Number(r.usage.outputTokens);tokensUsed+=tt;
+        const cacheIn=Number(r.usage.cacheReadTokens??0)||0, cacheOut=Number(r.usage.cacheCreationTokens??0)||0;
+        famrSettle({inputTokens:Number(r.usage.inputTokens),outputTokens:Number(r.usage.outputTokens),cacheReadTokens:cacheIn,cacheCreationTokens:cacheOut});
+        const tt=Number(r.usage.inputTokens)+Number(r.usage.outputTokens)+cacheIn+cacheOut;tokensUsed+=tt;
         usageLog.push({agent:request.agentId,model:observedEffective,turnTokens:tt,total:tokensUsed+unknownReservedTokens});
        }else{
         famrSettle(null);unknownUsageTurns++;unknownReservedTokens+=reserveAmount;
         usageLog.push({agent:request.agentId,model:observedEffective,turnTokens:null,total:tokensUsed+unknownReservedTokens});
        }
        if(tokensUsed+unknownReservedTokens>budgetTokens)throw Error("presupuesto_excedido: uso acumulado conservador "+(tokensUsed+unknownReservedTokens)+" tokens > tope autorizado "+budgetTokens);
+       if(process.env.FACTORY_AUDIT_DEBUG_LOG){try{const out=String(r.text??"");appendFileSync(process.env.FACTORY_AUDIT_DEBUG_LOG,JSON.stringify({ts:new Date().toISOString(),agent:request.agentId,chars:out.length,head:out.slice(0,240),tail:out.slice(-240)})+"\n");}catch{}}
        return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:r.sessionId,handoffId:request.handoffId,status:"succeeded",output:r.text,startedAt,finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:null};
       }catch(e){
        if(gatewayCredentialPrefix)revokeGatewayCredential(famrDbPath,gatewayCredentialPrefix);
@@ -458,6 +460,7 @@ async function call(name:unknown,a:unknown){
      else{famrSettle(null);unknownUsageTurns++;unknownReservedTokens+=reserveAmount;}
      usageLog.push({agent:request.agentId,model:effectiveModelId,turnTokens,total:tokensUsed+unknownReservedTokens});
      if(tokensUsed+unknownReservedTokens>budgetTokens)throw Error("presupuesto_excedido: uso acumulado conservador "+(tokensUsed+unknownReservedTokens)+" tokens > tope autorizado "+budgetTokens);
+     if(process.env.FACTORY_AUDIT_DEBUG_LOG){try{appendFileSync(process.env.FACTORY_AUDIT_DEBUG_LOG,JSON.stringify({ts:new Date().toISOString(),agent:request.agentId,chars:text.length,head:text.slice(0,240),tail:text.slice(-240)})+"\n");}catch{}}
      return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId,handoffId:request.handoffId,status:"succeeded",output:text,startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:null};
      }catch(e){famrSettle(null);throw e;}
     }

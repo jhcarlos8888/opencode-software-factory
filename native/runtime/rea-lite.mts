@@ -1,6 +1,7 @@
 import {spawn} from "node:child_process";
 import {createHash} from "node:crypto";
-import {existsSync, realpathSync, statSync} from "node:fs";
+import {existsSync, lstatSync, readdirSync, realpathSync, statSync} from "node:fs";
+import {homedir} from "node:os";
 import {isAbsolute, join, relative, resolve, sep} from "node:path";
 import {isSensitiveFilesystemPath} from "../../control-center/src/api/filesystem-guards.js";
 
@@ -37,8 +38,47 @@ function validateInputPath(input: unknown): string {
   if (rel.startsWith(".." + sep) || rel === ".." || isAbsolute(rel)) throw fail("input_path fuera de la raíz de proyecto autorizada: " + input);
   if (isSensitiveFilesystemPath(real) || SENSITIVE_RE.test(real) || SENSITIVE_RE.test(input)) throw fail("input_path sensible rechazada: " + input);
   try { statSync(real); } catch { throw fail("input_path no accesible: " + input); }
+  rejectEscapingSymlinks(real);
   return real;
 }
+function redactText(text: string): string {
+  let out = text;
+  if (ROOT) out = out.split(ROOT).join("<project>");
+  const home = homedir();
+  if (home) out = out.split(home).join("~");
+  return out;
+}
+// Escapes indirectos: symlinks dentro del artefacto analizado que apunten
+// fuera de la raíz autorizada (profundidad y entradas acotadas).
+function rejectEscapingSymlinks(inputReal: string): void {
+  let isDir = false;
+  try { isDir = statSync(inputReal).isDirectory(); } catch { return; }
+  if (!isDir) return;
+  let seen = 0;
+  const walk = (dir: string, depth: number): void => {
+    if (depth > 6 || seen > 5000) return;
+    let entries: string[] = [];
+    try { entries = readdirSync(dir); } catch { return; }
+    for (const name of entries) {
+      seen += 1;
+      const full = join(dir, name);
+      let st: ReturnType<typeof lstatSync>;
+      try { st = lstatSync(full); } catch { continue; }
+      if (st.isSymbolicLink()) {
+        let target = "";
+        try { target = realpathSync(full); } catch { throw fail("symlink no resoluble dentro del artefacto: " + relative(ROOT, full)); }
+        const rel = relative(ROOT, target);
+        if (rel.startsWith(".." + sep) || rel === ".." || isAbsolute(rel)) throw fail("symlink dentro del artefacto apunta fuera de la raíz autorizada: " + relative(ROOT, full));
+      } else if (st.isDirectory()) walk(full, depth + 1);
+    }
+  };
+  walk(inputReal, 0);
+}
+function maxConcurrent(): number {
+  const n = Number(process.env.FACTORY_REA_MAX_CONCURRENT ?? 2);
+  return Number.isSafeInteger(n) ? Math.min(4, Math.max(1, n)) : 2;
+}
+let activeRuns = 0;
 function reaExecutable(): string {
   const env = process.env.FACTORY_REA_EXECUTABLE;
   if (env) {
@@ -56,12 +96,22 @@ function runRea(args: string[], timeout: number, signal: AbortSignal): Promise<R
       const v = process.env[k]; if (typeof v === "string" && v) env[k] = v;
     }
     let child: ReturnType<typeof spawn>;
-    try { child = spawn(reaExecutable(), args, {env, shell: false, stdio: ["ignore", "pipe", "pipe"]}); }
+    try { child = spawn(reaExecutable(), args, {env, shell: false, cwd: ROOT, detached: true, stdio: ["ignore", "pipe", "pipe"]}); }
     catch (e) { resolvePromise({code: null, stdout: "", stderr: String(e), truncated: false, durationMs: Date.now() - t0, timedOut: false}); return; }
     const chunks: Buffer[] = []; let total = 0; let truncated = false; let timedOut = false; let killed = false;
     const timer = setTimeout(() => { timedOut = true; kill(); }, timeout);
     const onAbort = () => { kill(); };
-    const kill = () => { if (!killed) { killed = true; try { child.kill("SIGTERM"); } catch {} } };
+    // Misión V §1.3: grupo de proceso completo, SIGTERM -> SIGKILL, pipes cerrados al terminar.
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+    const killGroup = (sig: NodeJS.Signals) => {
+      try { process.kill(-(child.pid ?? 0), sig); return; } catch {}
+      try { child.kill(sig); } catch {}
+    };
+    const kill = () => {
+      if (killed) return; killed = true;
+      killGroup("SIGTERM");
+      killTimer = setTimeout(() => killGroup("SIGKILL"), 2000);
+    };
     signal.addEventListener("abort", onAbort, {once: true});
     child.stdout.on("data", (c: Buffer) => {
       total += c.length;
@@ -71,11 +121,15 @@ function runRea(args: string[], timeout: number, signal: AbortSignal): Promise<R
     const errChunks: Buffer[] = []; let errTotal = 0;
     child.stderr.on("data", (c: Buffer) => { errTotal += c.length; if (errTotal <= 65536) errChunks.push(c); });
     child.on("error", (e) => {
-      clearTimeout(timer); signal.removeEventListener("abort", onAbort);
+      clearTimeout(timer); if (killTimer) clearTimeout(killTimer);
+      try { child.stdout.destroy(); child.stderr.destroy(); } catch {}
+      signal.removeEventListener("abort", onAbort);
       resolvePromise({code: null, stdout: Buffer.concat(chunks).toString("utf8"), stderr: String(e), truncated, durationMs: Date.now() - t0, timedOut});
     });
     child.on("close", (code) => {
-      clearTimeout(timer); signal.removeEventListener("abort", onAbort);
+      clearTimeout(timer); if (killTimer) clearTimeout(killTimer);
+      try { child.stdout.destroy(); child.stderr.destroy(); } catch {}
+      signal.removeEventListener("abort", onAbort);
       resolvePromise({code, stdout: Buffer.concat(chunks).toString("utf8"), stderr: Buffer.concat(errChunks).toString("utf8"), truncated, durationMs: Date.now() - t0, timedOut});
     });
   });
@@ -83,14 +137,17 @@ function runRea(args: string[], timeout: number, signal: AbortSignal): Promise<R
 function digestOf(s: string): string { return createHash("sha256").update(s).digest("hex"); }
 function evidence(tool: string, args: string[], r: RunResult, extra: Record<string, unknown> = {}): Record<string, unknown> {
   let parsed: unknown = null; let parseError: string | null = null;
-  try { parsed = JSON.parse(r.stdout); } catch { parseError = "salida no-JSON"; }
+  const cleanStdout = redactText(r.stdout);
+  try { parsed = JSON.parse(cleanStdout); } catch { parseError = "salida no-JSON"; }
+  const errorKind = r.timedOut ? "timeout" : r.truncated ? "output_truncated" : r.code !== 0 ? "exitCode=" + String(r.code) : null;
   return {
     evidenceId: "sha256:" + digestOf(tool + "\n" + args.join("\n") + "\n" + r.stdout),
+    ...(errorKind ? {error: errorKind} : {}),
     tool, command: "rea", args: args.map((a) => a === ROOT || a.startsWith(ROOT + sep) ? relative(ROOT, a) || "." : a),
     exitCode: r.code, durationMs: r.durationMs, timedOut: r.timedOut, truncated: r.truncated,
     cancelled: r.code === null && !r.timedOut,
-    stderr: r.stderr.slice(0, 2000) || null,
-    output: parsed ?? r.stdout.slice(0, 200_000),
+    stderr: redactText(r.stderr).slice(0, 2000) || null,
+    output: parsed ?? cleanStdout.slice(0, 200_000),
     ...(parseError ? {parseError} : {}),
     ...extra,
   };
@@ -109,6 +166,11 @@ const STATIC_CMD: Record<string, string> = {
   rea_inspect_binary_layout: "inspect-binary-layout",
 };
 async function callTool(name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
+  if (activeRuns >= maxConcurrent()) throw fail("REA-lite ocupado: concurrencia máxima alcanzada (" + String(maxConcurrent()) + "); reintenta cuando termine una ejecución previa.");
+  activeRuns += 1;
+  try { return await callToolInner(name, args, signal); } finally { activeRuns -= 1; }
+}
+async function callToolInner(name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
   if (name === "rea_capabilities") {
     const query = typeof args.query === "string" ? args.query : "";
     if (query.length > 200) throw fail("query demasiado larga (máx. 200).");
@@ -135,14 +197,20 @@ async function callTool(name: string, args: Record<string, unknown>, signal: Abo
 const pending = new Map<number, AbortController>();
 let buf = "";
 process.stdin.setEncoding("utf8");
-process.stdin.on("data", async (chunk: string) => {
+process.stdin.on("data", (chunk: string) => {
   buf += chunk;
   let i: number;
   while ((i = buf.indexOf("\n")) >= 0) {
     const line = buf.slice(0, i); buf = buf.slice(i + 1);
     if (!line.trim()) continue;
+    // Misión V §1.3: cada petición en paralelo acotado; el límite de
+    // concurrencia se aplica de verdad y las respuestas se correlacionan por id.
+    void handleLine(line);
+  }
+});
+async function handleLine(line: string): Promise<void> {
     let msg: {id?: number; method?: string; params?: Record<string, unknown>};
-    try { msg = JSON.parse(line); } catch { continue; }
+    try { msg = JSON.parse(line); } catch { return; }
     const reply = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\n");
     try {
       if (msg.method === "initialize") {
@@ -154,7 +222,9 @@ process.stdin.on("data", async (chunk: string) => {
         const ac = new AbortController(); pending.set(msg.id, ac);
         try {
           const out = await callTool(String(params.name ?? ""), params.arguments ?? {}, ac.signal);
-          reply({jsonrpc: "2.0", id: msg.id, result: {content: [{type: "text", text: JSON.stringify(out, null, 1)}]}});
+          const ev = out as {exitCode?: unknown; timedOut?: unknown; truncated?: unknown};
+          const failed = !!ev && (ev.timedOut === true || ev.truncated === true || (typeof ev.exitCode === "number" && ev.exitCode !== 0));
+          reply({jsonrpc: "2.0", id: msg.id, result: {content: [{type: "text", text: JSON.stringify(out, null, 1)}], ...(failed ? {isError: true} : {})}});
         } catch (e) {
           reply({jsonrpc: "2.0", id: msg.id, result: {content: [{type: "text", text: String(e instanceof Error ? e.message : e)}], isError: true}});
         } finally { pending.delete(msg.id); }
@@ -167,5 +237,4 @@ process.stdin.on("data", async (chunk: string) => {
     } catch (e) {
       if (msg.id !== undefined) reply({jsonrpc: "2.0", id: msg.id, error: {code: -32603, message: String(e)}});
     }
-  }
-});
+}

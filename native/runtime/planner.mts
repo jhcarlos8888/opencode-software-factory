@@ -24,8 +24,14 @@ function call(name:unknown,a:unknown){
  // Misión IV §2: modalidad explícita derivada. Quick = ejecución mínima
  // (un especialista); Deep = equipo completo; Adaptive = roster calculado.
  const derivedMode = computed.tier>=4||p.depth==="deep" ? "deep" : (p.depth==="quick"||computed.tier<=1 ? "quick" : "adaptive");
- const mode = typeof args.mode==="string" ? args.mode : derivedMode;
+ const requestedMode = typeof args.mode==="string" ? args.mode : derivedMode;
+ // Misión V §1.1: los requisitos críticos (equipo completo explícito, orden
+ // de participación total o auditoría integral de seguridad) tienen
+ // precedencia sobre una preferencia económica. Quick jamás los reduce.
+ const criticalPrecedence = args.fullTeam===true || requiresFullTeamInstructions(args.instructions) || p.securityOperation?.kind==="full_audit";
+ const mode = criticalPrecedence && requestedMode==="quick" ? (computed.tier>=4 ? "deep" : "adaptive") : requestedMode;
  const modeReasons: string[] = [];
+ if(criticalPrecedence && requestedMode==="quick") modeReasons.push("Precedencia crítica (Misión V §1.1): fullTeam/auditoría integral anula Quick; se conserva el roster calculado completo.");
  let roster = computed;
  if(mode==="quick" && computed.agents.length>1){
    roster={tier:1,agents:[computed.agents[0]],reasons:[...computed.reasons,"Modo Quick (Misión IV §2): roster reducido al especialista mínimo; el resto queda disponible si el resultado lo exige."]};
@@ -34,7 +40,7 @@ function call(name:unknown,a:unknown){
    roster={tier:4,agents:["architect","build","implementer","reviewer","tester","reverse","cloud-arbiter"],reasons:[...computed.reasons,"Modo Deep (Misión IV §2): equipo completo para máximo contraste."]};
    modeReasons.push("Modo Deep aplicado: equipo completo.");
  }
- return {kind:p.kind,depth:p.depth,securityOperation:p.securityOperation,changesExpected:p.changesExpected,mode,derivedMode,modeReasons,roster,waves:deriveWavePlan(roster.agents),authorizesExecution:false,executionAvailable:false};
+ return {kind:p.kind,depth:p.depth,securityOperation:p.securityOperation,changesExpected:p.changesExpected,mode,requestedMode,derivedMode,criticalPrecedence,modeReasons,roster,waves:deriveWavePlan(roster.agents),authorizesExecution:false,executionAvailable:false};
 }
 const send=(m:unknown)=>process.stdout.write(JSON.stringify(m)+"\n");
 for await(const line of createInterface({input:process.stdin,crlfDelay:Infinity})){
