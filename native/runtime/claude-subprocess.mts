@@ -48,6 +48,12 @@ export function sdkChildEnv():Record<string,string>{
   const v=src[k];if(typeof v==="string"&&v)out[k]=v;
  }
  out.CLAUDE_AGENT_SDK_CLIENT_APP="software-factory-claude-adapter";
+ // Deferred tool loading (tool_search) es incompatible con gateways no
+ // Anthropic: OpenRouter rechaza 400 «At least one tool must have
+ // defer_loading=false…» ante el shape diferido de Claude Code. Con
+ // ENABLE_TOOL_SEARCH=false todas las herramientas autorizadas cargan
+ // upfront (conjunto ya acotado por allowedTools/disallowedTools).
+ out.ENABLE_TOOL_SEARCH="false";
  return out;
 }
 /** Valida que la URL del gateway sea loopback HTTP sin credenciales ni query.

@@ -356,7 +356,14 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
     clearTimeout(attemptTimer);activeTimer=null;
     const retryAfter=up.headers.get("retry-after");const retrySecs=retryAfter&&/^\d+$/.test(retryAfter)?Number(retryAfter):undefined;
     const kind=up.status===429?"http_429":up.status===401?"http_401":up.status===403?"http_403":up.status===404?"http_404":"http_5xx";
-    recordAttempt(decisionId,providerId,upstreamModel,kind,up.status,retrySecs);
+    // Extracto del error upstream (diagnóstico Fase D): acotado y con la clave
+    // redactada si apareciera; jamás se devuelve al cliente ni se reintenta.
+    let upstreamError:string|undefined;
+    try{
+     const txt=await up.text();
+     if(txt){const clean=key?txt.split(key).join("[redacted]"):txt;upstreamError=clean.slice(0,300);}
+    }catch{}
+    recordAttempt(decisionId,providerId,upstreamModel,kind,up.status,retrySecs,upstreamError?{upstreamError}:undefined);
     if(up.status===429)setProviderCooldown(providerId,retrySecs??300); // cuota compartida: bloquear el proveedor entero
     lastStatus=up.status===429?429:502;
     lastKind=up.status===429?"rate_limit_error":up.status===401||up.status===403?"permission_error":up.status===404?"not_found_error":"api_error";
