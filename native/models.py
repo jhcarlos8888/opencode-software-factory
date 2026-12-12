@@ -567,6 +567,42 @@ def cmd_provider_revoke(args):
     finally: conn.close()
     print(f"OK: conexión de {args.provider} REVOCADA (enabled=0, referencia eliminada).")
 
+def cmd_routes(args):
+    """Misión IV §3: matriz de rutas EFECTIVAS por especialista (solo lectura).
+    Cruza las 4 capas: asignación canónica, preferencias runtime, perfiles
+    guardados y registro de proveedores/modelos habilitados. No cambia nada."""
+    sd = canonical_state_dir(args.state_dir); conn = open_ro(db_path(sd))
+    try:
+        _fav, asg = read_config(conn)
+        profiles = read_profiles(conn) or {}
+        reg = read_registry(conn)
+        providers = {p["providerId"]: p for p in reg["providers"]}
+        models = {m["exactId"]: m for m in reg["models"]}
+        prefs = {}
+        if table_exists(conn, "router_agent_prefs"):
+            for agent, payload in conn.execute("SELECT agent_id,payload_json FROM router_agent_prefs"):
+                try: prefs[agent] = json.loads(payload)
+                except Exception: prefs[agent] = {"_unparsable": True}
+    finally: conn.close()
+    def registry_status(model_id):
+        hits = []
+        for exact, m in models.items():
+            if exact == model_id or m.get("modelId") == model_id:
+                prov = providers.get(m["providerId"], {})
+                hits.append({"exactId": exact, "modelStatus": m["status"], "providerId": m["providerId"], "providerEnabled": bool(prov.get("enabled"))})
+        return hits
+    matrix = []
+    for a in asg:
+        agent = a["agentId"]
+        matrix.append({
+            "agentId": agent,
+            "assignment": {"engine": a["engine"], "modelId": a["modelId"], "enabled": a["enabled"], "permissionProfile": a["permissionProfile"]},
+            "runtimePref": prefs.get(agent),
+            "profiles": {name: prof.get("assignments", {}).get(agent) for name, prof in profiles.items() if isinstance(prof, dict) and agent in (prof.get("assignments") or {})},
+            "registry": registry_status(a["modelId"]),
+        })
+    print(json.dumps({"routes": matrix, "profilesAvailable": sorted(profiles), "note": "Asignación ≠ habilitación: una ruta solo es ejecutable si su proveedor/modelo está enabled/active en el registro y la credencial la autoriza. Esta vista no modifica estado."}, indent=2, ensure_ascii=False))
+
 def cmd_quota_view(args):
     sd = canonical_state_dir(args.state_dir); conn = open_ro(db_path(sd))
     try:
@@ -733,6 +769,7 @@ def main():
     p = sub.add_parser("provider-connect"); p.add_argument("--state-dir", required=True); p.add_argument("--provider", required=True); p.add_argument("--kind", required=True, choices=["subscription","free","local","other"]); p.add_argument("--privacy", default="cloud", choices=["local","cloud"]); p.add_argument("--harness", default="opencode", choices=["opencode","claude","any"]); p.add_argument("--connection-ref", required=True); p.add_argument("--display-name"); p.add_argument("--disable", action="store_true"); p.set_defaults(fn=cmd_provider_connect)
     p = sub.add_parser("provider-revoke"); p.add_argument("--state-dir", required=True); p.add_argument("--provider", required=True); p.set_defaults(fn=cmd_provider_revoke)
     p = sub.add_parser("quota-view"); p.add_argument("--state-dir", required=True); p.set_defaults(fn=cmd_quota_view)
+    p = sub.add_parser("routes"); p.add_argument("--state-dir", required=True); p.set_defaults(fn=cmd_routes)
     p = sub.add_parser("decisions-view"); p.add_argument("--state-dir", required=True); p.add_argument("--limit", type=int, default=20); p.set_defaults(fn=cmd_decisions_view)
     p = sub.add_parser("sandbox-grant"); p.add_argument("--state-dir", required=True); p.add_argument("--project", required=True); p.add_argument("--access", choices=["ro","rw"], default="ro"); p.add_argument("--network", choices=["loopback-only","none"], default="loopback-only"); p.add_argument("--ttl-hours", type=int, default=24); p.set_defaults(fn=cmd_sandbox_grant)
     p = sub.add_parser("sandbox-revoke"); p.add_argument("--state-dir", required=True); p.add_argument("--grant-id", required=True); p.set_defaults(fn=cmd_sandbox_revoke)

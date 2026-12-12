@@ -1435,6 +1435,16 @@ console.log(JSON.stringify(res));
             self.assertFalse(groq["enabled"]); self.assertIsNone(groq["connectionRef"])
             dec=json.loads(run("decisions-view","--state-dir",d))
             self.assertIn("decisions",dec)
+            # Misión IV §3: matriz de rutas (solo lectura, 4 capas)
+            _c=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
+            _c.execute("INSERT OR REPLACE INTO agent_assignments (agent_id,engine,model_id,permission_mode,permission_profile,enabled,updated_at) VALUES ('architect','claude','glm-5.3','manual','read-only',1,'2026-01-01')"); _c.commit(); _c.close()
+            routes=json.loads(run("routes","--state-dir",d))
+            self.assertEqual([r["agentId"] for r in routes["routes"]],["architect"])
+            self.assertEqual(routes["routes"][0]["assignment"]["modelId"],"glm-5.3")
+            self.assertEqual(routes["routes"][0]["registry"],[])  # sin fila en registro FAMR: ruta no ejecutable por gateway
+            for row in routes["routes"]:
+                self.assertIn("assignment",row); self.assertIn("registry",row)
+            self.assertIn("note",routes)
     def test_famr_guard_failclosed_matrix(self):
         mock=str(ROOT/"test"/"opencode-mock.mjs")
         with tempfile.TemporaryDirectory() as d:
