@@ -2,7 +2,8 @@ import {createInterface} from "node:readline";
 import {homedir} from "node:os";
 import {dirname,join,resolve} from "node:path";
 import {accessSync,constants,mkdirSync,readFileSync,realpathSync} from "node:fs";
-import {spawn,type ChildProcess} from "node:child_process";
+import {spawn,execFile,type ChildProcess} from "node:child_process";
+import {fileURLToPath} from "node:url";
 import {createServer as netServer} from "node:net";
 import {request as httpRequest} from "node:http";
 import {routerGuard,routerReserve,routerSettle,routerRelease,listFamrCandidates,setProviderCooldown} from "./router-guard.mjs";
@@ -25,7 +26,7 @@ if(explicitReal!==explicitStateDir)throw Error("FACTORY_STATE_DIR contiene enlac
 const activeReal=(()=>{try{return realpathSync(ACTIVE_STATE_ROOT);}catch{return ACTIVE_STATE_ROOT;}})();
 const SEP=resolve("/");
 if(explicitReal===activeReal||explicitReal.startsWith(activeReal+SEP)||activeReal.startsWith(explicitReal+SEP))throw Error("FACTORY_STATE_DIR se solapa con el estado activo de la fábrica; delegate se niega (fail-closed).");
-const {getExecutionSnapshot,listAssignments,addExecutionEvent,updateExecutionAgent}=await import("../../control-center/src/api/database.js");
+const {getExecutionSnapshot,listAssignments,addExecutionEvent,updateExecutionAgent,getFactoryDatabase}=await import("../../control-center/src/api/database.js");
 const {redactSecrets}=await import("../../control-center/src/api/redaction.js");
 const {buildOpenCodePermissionRules}=await import("../../control-center/src/api/opencode-permissions.js");
 const {prepareFactoryOpenCodeEnvironment,factoryOpenCodeDatabasePath}=await import("../../control-center/src/api/opencode-environment.js");
@@ -101,6 +102,76 @@ function authoritativeModel(agentId:string,provided:unknown):string{
  return modelId;
 }
 
+// Claude: primera integración de delegación con el adaptador empaquetado.
+// Solo contrato explícito del operador. La ruta SDK externa sigue cerrada
+// hasta que tenga sandbox, credencial por ejecución y presupuesto real.
+async function runClaudeContract(runId:string,agentId:string,args:Record<string,unknown>){
+ const snap=requireActiveRun(runId);
+ const agent=snap.agents.find(a=>a.agentId===agentId&&a.engine==="claude");
+ if(!agent)throw Error("Especialista Claude ajeno al roster.");
+ const blocked=(reason:string)=>{addExecutionEvent(runId,"delegate","delegation-blocked",reason);return {runId,agentId,blocked:true,reason,authorizesExecution:false};};
+ const modulePath=process.env.FACTORY_NATIVE_CLAUDE_QUERY_MODULE;
+ if(process.env.FACTORY_NATIVE_CLAUDE_CONTRACT!=="1"||!modulePath)return blocked("Claude: ruta externa deshabilitada; contrato requiere autorización explícita y módulo de prueba.");
+ if(realpathSync(snap.run.projectPath)!==realpathSync(process.cwd()))return blocked("Claude: proyecto de ejecución distinto del registrado.");
+ const budget=Number(process.env.FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS??0);
+ if(!Number.isSafeInteger(budget)||budget<=0)return blocked("Claude: presupuesto de contrato inválido o ausente.");
+ if(agent.status!=="queued")throw Error("Claude: ejecución duplicada o reintento no autorizado.");
+ const instructions=redactSecrets(text(args.instructions,MAX_INSTRUCTIONS));
+ const dbPath=join(explicitReal,"control-center","control-center.sqlite");
+ const threadId=snap.run.threadId;
+ if(!threadId)return blocked("Claude: thread de ejecución ausente.");
+ const guard=routerGuard({dbPath,threadId,agentId,engine:"claude",exactModelId:agent.modelId,provenance:"delegate-claude-contract"});
+ if(!guard.allowed||guard.legacy||!guard.hasPref||guard.decisionId==null)return blocked("Claude: FAMR exige registro y política persistida: "+(guard.reason??"sin política"));
+ const decisionId=guard.decisionId;
+ if(!routerReserve(dbPath,decisionId,threadId,agentId,budget,Math.min(budget,guard.prefMaxTokensPerRun??budget)))return blocked("Claude: reserva presupuestaria rechazada.");
+ const db=getFactoryDatabase();
+ const startedAt=new Date().toISOString();
+ // Reclamo atómico: dos procesos MCP no pueden iniciar el mismo especialista.
+ const claim=db.prepare("UPDATE execution_agents SET status='running',started_at=? WHERE id=? AND status='queued' AND EXISTS (SELECT 1 FROM execution_runs WHERE id=? AND status IN ('queued','running','waiting'))").run(startedAt,agent.id,runId);
+ if(Number(claim.changes)!==1){routerRelease(dbPath,decisionId);return blocked("Claude: especialista o ronda ya reclamados/cerrados.");}
+ const ac=new AbortController();
+ const poll=setInterval(()=>{try{const r=getExecutionSnapshot(runId);if(!r||!["queued","running","waiting"].includes(r.run.status))ac.abort();}catch{ac.abort();}},150);
+ let attempted=false;
+ try{
+  const adapter=fileURLToPath(new URL("./claude-adapter.mjs",import.meta.url));
+  const timeout=Number(process.env.FACTORY_NATIVE_CLAUDE_TIMEOUT_MS??30000);
+  if(!Number.isSafeInteger(timeout)||timeout<1000||timeout>120000)throw Error("Claude: timeout inválido.");
+  // Se ejecuta exclusivamente la función de contrato confiada por el operador,
+  // no el SDK externo. No se heredan credenciales ni settings globales.
+  const scratch=prepareSandboxExecutorRoot(explicitReal,"claude-contract");
+  const childEnv=buildSandboxEnv({executor:scratch,sourceEnv:{LANG:"C.UTF-8"},extra:{PATH:process.env.PATH??"/usr/bin:/bin",FACTORY_NATIVE_CLAUDE_QUERY_MODULE:realpathSync(modulePath)}});
+  const result=await new Promise<string>((ok,fail)=>{
+   const child=execFile(process.execPath,[adapter],{cwd:process.cwd(),env:childEnv,timeout,signal:ac.signal,maxBuffer:1_000_000},(err,stdout)=>err?fail(Error("Claude: proceso de contrato fallido o interrumpido.")):ok(stdout));
+   attempted=true;
+   child.stdin?.on("error",()=>{});
+   child.stdin?.end(JSON.stringify({prompt:instructions,modelId:agent.modelId,cwd:process.cwd(),permissionProfile:"read-only"}));
+  });
+  if(ac.signal.aborted)throw Error("Claude: ronda cancelada.");
+  const r=JSON.parse(result) as {text?:unknown;observedModelId?:unknown;sessionId?:unknown;usage?:{inputTokens?:unknown;outputTokens?:unknown};usageKnown?:boolean;toolsUsed?:unknown};
+  const i=r.usage?.inputTokens,o=r.usage?.outputTokens;
+  const known=r.usageKnown===true&&typeof i==="number"&&typeof o==="number"&&Number.isSafeInteger(i)&&Number.isSafeInteger(o)&&i>=0&&o>=0&&Number.isSafeInteger(i+o);
+  routerSettle(dbPath,decisionId,known?{inputTokens:i as number,outputTokens:o as number}:null);
+  if(r.observedModelId!==agent.modelId||typeof r.sessionId!=="string"||!r.sessionId||typeof r.text!=="string"||!r.text.trim())throw Error("Claude: identidad, sesión o resultado no verificable.");
+  if(!Array.isArray(r.toolsUsed)||r.toolsUsed.some(t=>!["Read","Grep","Glob","LS"].includes(String(t))))throw Error("Claude: herramienta fuera del contrato read-only.");
+  if(!known)throw Error("Claude: consumo desconocido; reserva conservada.");
+  if((i as number)+(o as number)>budget)throw Error("Claude: presupuesto excedido.");
+  // No se confunde un resultado de contrato con ejecución productiva.
+  const safeText=redactSecrets(r.text).slice(0,12000);
+  const done=db.prepare("UPDATE execution_agents SET status='succeeded',session_id=?,finished_at=? WHERE id=? AND status='running' AND EXISTS (SELECT 1 FROM execution_runs WHERE id=? AND status IN ('queued','running','waiting'))").run(r.sessionId,new Date().toISOString(),agent.id,runId);
+  if(Number(done.changes)!==1)throw Error("Claude: ronda cerrada durante ejecución.");
+  addExecutionEvent(runId,"delegate","delegation-executed","Claude contract-test; agente="+agentId+" modelo="+agent.modelId);
+  addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"claude",agent:agentId,model:agent.modelId,sessionId:r.sessionId,mode:"contract-test",usage:{input:i,output:o},usageKnown:true,budgetTokens:budget}));
+  addExecutionEvent(runId,"delegate","handoff-observed",safeText);
+  return {runId,agentId,engine:"claude",modelId:agent.modelId,sessionId:r.sessionId,mode:"contract-test",usage:{input:i,output:o},usageKnown:true,resultText:safeText.slice(0,4000),provenance:"observed",productionCertified:false};
+ }catch(e){
+  if(attempted)routerSettle(dbPath,decisionId,null);else routerRelease(dbPath,decisionId);
+  const reason=redactSecrets(String(e).slice(0,300));
+  updateExecutionAgent(agent.id,{status:ac.signal.aborted?"cancelled":"failed",error:reason,finishedAt:new Date().toISOString()});
+  addExecutionEvent(runId,"delegate","delegation-failed",reason);
+  throw Error(reason);
+ }finally{clearInterval(poll);}
+}
+
 const defs=[
  {name:"delegate_status",description:"Estado del adaptador OpenCode auxiliar (preparación validada; ejecución bloqueada).",inputSchema:{type:"object",properties:{},additionalProperties:false}},
  {name:"prepare_delegation",description:"Valida y registra una delegación OpenCode read-only para una ronda activa; devuelve el contrato exacto sin ejecutar nada.",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},agentId:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},instructions:{type:"string",minLength:1,maxLength:20000},modelId:{type:"string",minLength:1,maxLength:128}},required:["runId","agentId","instructions"],additionalProperties:false}},
@@ -141,13 +212,11 @@ async function call(name:unknown,a:unknown){
   // B10: identidad desde el SNAPSHOT inmutable de la ronda (resuelto al crear
   // la ronda desde las asignaciones autoritativas de entonces); los cambios
   // posteriores de preferencias no alteran la identidad histórica. El motor
-  // claude productivo queda pendiente del adaptador (C1) y se rechaza aquí.
+  // Claude entra en su ruta de contrato separada; la externa sigue cerrada.
   const snapshotModelId=rosterAgent.modelId;
   let modelId=snapshotModelId;
   if(rosterAgent.engine==="claude"){
-   const reason="Bloqueada: el especialista está asignado al motor claude en esta ronda; el adaptador productivo claude (C1) no está disponible todavía.";
-   addExecutionEvent(runId,"delegate","delegation-blocked",reason);
-   return {runId,agentId,blocked:true,reason,authorizesExecution:false};
+   return await runClaudeContract(runId,agentId,args);
   }
   // B (FAMR): la selección efectiva por candidatos se resuelve más abajo
   // (§2: el snapshot manda como semilla, no como camisa de fuerza).

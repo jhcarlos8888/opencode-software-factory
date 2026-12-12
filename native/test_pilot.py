@@ -921,6 +921,56 @@ class Pilot(unittest.TestCase):
                 except Exception: gw.kill()
                 if gw.stdout: gw.stdout.close()
                 upa.shutdown(); upa.server_close(); upb.shutdown(); upb.server_close()
+    def test_delegate_claude_contract_with_registry(self):
+        import datetime
+        with tempfile.TemporaryDirectory() as d:
+            state=pathlib.Path(d,"state");state.mkdir()
+            project=pathlib.Path(d,"project");project.mkdir()
+            (project/"README.md").write_text("synthetic project\n")
+            module=pathlib.Path(d,"contract.mjs")
+            module.write_text("""export async function queryClaudeNative(req){
+              if(process.env.SYNTHETIC_PARENT_ONLY)throw Error('inherited environment');
+              if(req.prompt.includes('MISMATCH'))return {text:'x',sessionId:'fixture',observedModelId:'wrong/model',usage:{inputTokens:10,outputTokens:5},toolsUsed:[]};
+              if(req.prompt.includes('UNKNOWN'))return {text:'x',sessionId:'fixture',observedModelId:req.modelId,usage:null,toolsUsed:[]};
+              return {text:'contract report',sessionId:'fixture-session',observedModelId:req.modelId,usage:{inputTokens:10,outputTokens:5},toolsUsed:['Read']};
+            }""")
+            env=dict(os.environ,FACTORY_STATE_DIR=str(state),FACTORY_NATIVE_CLAUDE_CONTRACT="1",FACTORY_NATIVE_CLAUDE_QUERY_MODULE=str(module),FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS="1000",SYNTHETIC_PARENT_ONLY="not-inherited")
+            def call(script,name,args,extra=None):
+                return rpc(script,[tool(1,name,args)],project,extra if extra is not None else env)[0]
+            tid=body(call("ledger.mjs","create_task",{"objective":"Claude contract"}))["threadId"]
+            db=state/"control-center/control-center.sqlite"
+            now=datetime.datetime.now(datetime.timezone.utc).isoformat()
+            exact="openrouter/fixture-claude"
+            with sqlite3.connect(db) as c:
+                for ag in ("architect","reviewer","tester","implementer"):
+                    c.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES (?,'claude',?,'read-only','manual',1,?)",(ag,exact,now))
+            self._seed_registry(str(db),[("openrouter","fixture-claude","free","enabled",{"priceVerifiedAt":now,"toolsVerified":True})])
+            with sqlite3.connect(db) as c:
+                c.execute("UPDATE router_providers SET harness='claude'")
+                for ag in ("architect","reviewer","tester","implementer"):
+                    c.execute("INSERT INTO router_agent_prefs VALUES (?,?,?)",(ag,json.dumps({"preferredEngine":"claude","providerPolicy":"free-only","budget":{"maxTokensPerRun":1000}}),now))
+            rid=body(call("ledger.mjs","start_run",{"threadId":tid,"roster":["architect","reviewer","tester","implementer"]}))["runId"]
+            def delegate(ag,instructions="Analyze",extra=None):
+                return call("delegate.mjs","run_delegation",{"runId":rid,"agentId":ag,"instructions":instructions},extra)
+            noflag={**env,"FACTORY_NATIVE_CLAUDE_CONTRACT":"0"}
+            self.assertTrue(body(delegate("architect",extra=noflag))["blocked"])
+            ok=body(delegate("architect"))
+            self.assertEqual(ok["mode"],"contract-test")
+            self.assertFalse(ok["productionCertified"])
+            self.assertEqual(ok["usage"],{"input":10,"output":5})
+            self.assertTrue(delegate("architect")["result"]["isError"])
+            self.assertTrue(delegate("reviewer","MISMATCH")["result"]["isError"])
+            self.assertTrue(delegate("tester","UNKNOWN")["result"]["isError"])
+            with sqlite3.connect(db) as c:
+                c.execute("UPDATE router_agent_prefs SET payload_json=? WHERE agent_id='implementer'",(json.dumps({"preferredEngine":"claude","providerPolicy":"free-only","budget":{"maxTokensPerRun":0}}),))
+            self.assertTrue(body(delegate("implementer"))["blocked"])
+            snap=body(call("ledger.mjs","get_run",{"runId":rid}))
+            self.assertEqual({a["agentId"]:a["status"] for a in snap["agents"]},{"architect":"succeeded","reviewer":"failed","tester":"failed","implementer":"queued"})
+            self.assertTrue(call("ledger.mjs","finish_run",{"runId":rid,"status":"succeeded"})["result"]["isError"])
+            with sqlite3.connect(db) as c:
+                states=dict(c.execute("SELECT agent_id,state FROM router_budget_reservations"))
+            self.assertEqual(states,{"architect":"settled","reviewer":"settled","tester":"settled_unknown"})
+
     def test_famr_delegate_guard(self):
         mock=str(ROOT/"test"/"opencode-mock.mjs")
         with tempfile.TemporaryDirectory() as d:

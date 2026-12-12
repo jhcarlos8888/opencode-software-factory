@@ -312,3 +312,24 @@ comparable; no se alteran preferencias activas.
   adaptador nativo y registro FAMR, con identidad, permisos y presupuesto
   vinculados. delegate.mjs aún rechaza especialistas Claude en esa ruta;
   los ensayos del gateway y del adaptador no certifican esa integración.
+
+## Delegación Claude: integración de contrato
+
+- run_delegation ya dispone de ruta separada para especialistas Claude
+  del snapshot inmutable, activable exclusivamente por el operador con
+  FACTORY_NATIVE_CLAUDE_CONTRACT=1, FACTORY_NATIVE_CLAUDE_QUERY_MODULE
+  (módulo de prueba confiable) y FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS.
+  Sin estos gates la ruta sigue bloqueada; no se permite inferencia externa.
+- Exige proyecto coincidente, registro FAMR no legacy, política persistida,
+  reserva por thread y especialista, y reclama atómicamente el agente queued.
+  Ejecuta el adaptador empaquetado como proceso hijo con entorno explícito,
+  HOME/XDG de scratch, tiempo y tamaño de respuesta limitados.
+- Valida identidad exacta, sesión, herramientas read-only y consumo conocido;
+  ante incertidumbre conserva la reserva. No reintenta el agente fallido.
+  Toda ejecución de esta ruta se etiqueta contract-test, nunca productiva.
+- El módulo de contrato es código local confiado por el operador, no un
+  sandbox de seguridad para código no confiable. La prueba no usa claves
+  ni SDK externo. La ruta productiva requiere aislamiento efectivo,
+  credencial de gateway vinculada al run/agente/thread y presupuesto.
+- Regresión: flag ausente, delegación exitosa, duplicados, identidad errónea,
+  consumo desconocido, presupuesto cero y cierre falso bloqueado.
