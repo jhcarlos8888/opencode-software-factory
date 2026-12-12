@@ -116,3 +116,39 @@ Estado verificado en esta misión: el servidor local sigue **apagado**
   auditoría integral **no se certifica**: falta un proveedor/modelo elegible
   que cumpla el formato estricto (o LM Studio operativo como segunda ruta).
   No se declara PASS con evidencia incompleta y ASE sigue bloqueado.
+
+## §5 Primer RC experimental (0.1.0-rc.1)
+
+- Versión del plugin: `0.1.0-rc.1` en `native/plugin/.claude-plugin/plugin.json`
+  (propagada al marketplace por `native/build.py`). La descripción declara el
+  carácter experimental y que el núcleo **no** está certificado integralmente.
+- Etiqueta honesta del RC: incluye §1–§4 de esta misión; la certificación
+  integral sigue bloqueada (un solo proveedor elegible, auditoría real
+  descartada por formato del modelo, LM Studio apagado). RC ≠ certificación.
+
+### Procedimiento del propietario desde cualquier proyecto
+
+Requisitos: repositorio clonado, `node` ≥ 24, `python3`, Claude Code con el
+plugin instalado desde el marketplace local generado por el build.
+
+1. Construye y publica el plugin una vez (en el repositorio):
+   `python3 native/build.py` → `native/dist/factory/` + marketplace local.
+2. Inicializa el estado nativo si aún no existe (idempotente, con respaldo):
+   `bash scripts/factory-claude.sh init`
+3. Diagnóstico real (estado, gateway, Playwright offline, LM Studio):
+   `bash scripts/factory-claude.sh doctor`
+4. Arranca el gateway FAMR local: `bash scripts/factory-claude.sh gateway start`
+   (escucha solo en loopback; el token vive en el directorio de estado, jamás
+   en el repositorio).
+5. Desde **cualquier** proyecto, abre Claude Code con el plugin `factory`
+   activo. El desarrollo usa las herramientas del plugin
+   (`plan_task` respeta la precedencia crítica §1.1; el `auditor-hook` exige
+   concesión de sandbox para mutaciones y deniega rutas fuera del proyecto).
+   Las skills propias de cada proyecto se conservan: la fábrica complementa,
+   nunca sobrescribe instrucciones del proyecto.
+6. Modelos: consulta `python3 native/models.py routes --state-dir <estado>`
+   antes de asumir qué ejecuta cada especialista (§2: asignación ≠
+   habilitación). Cambios de modelo solo por el canal humano de la CLI con
+   doble hash; ningún comando conversacional habilita rutas.
+7. Actualización/rollback del plugin instalado:
+   `bash scripts/factory-claude.sh update` / `bash scripts/factory-claude.sh rollback`.
