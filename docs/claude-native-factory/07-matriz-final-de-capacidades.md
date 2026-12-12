@@ -61,3 +61,6 @@ Niveles (excluyentes y honestos — una capacidad se reporta en su nivel MÁXIMO
 | 4 | Sesión real extendida con el plugin instalado (si autorizas 1) usando los comandos `/factory:*` end-to-end | tu gateway actual (glm-5.3/deepseek) | variable según uso; acotable con `--max-turns` | evidencia de UX nativa completa |
 
 Sin estas autorizaciones, el resto del sistema queda verificado en los niveles VL/VS/VR descritos arriba.
+
+| FAMR fase 3 núcleo/guardia/SDK/gateway multiproveedor | VERIFICADO_CONTRATO | test_famr_guard_failclosed_matrix, test_famr_reservation_blocks_invocation, test_audit_claude_identity_mismatch, test_famr_gateway_and_claude_adapter (30/30); validate ×2 PASS |
+| Certificación productiva (proveedores reales) | BLOQUEADO POR DISPONIBILIDAD/AUTORIZACIÓN | ver 12-pruebas-reales-para-chatgpt.md |

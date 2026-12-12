@@ -37,3 +37,6 @@ No copia sesiones, historiales, credenciales ni grants. La operación es reversi
 
 ## Validación de estructura
 Engine ∈ {opencode, claude}; tier ∈ {economy, balanced, premium}; asignaciones opencode exigen `proveedor/modelo`; duplicados, claves desconocidas, `enabled` no booleano y marcadores `CAMBIAR_*` se rechazan. Los snapshots de rondas ya creadas no cambian al importar (identidad histórica inmutable, verificada en `test_model_config_management`).
+
+## Fase 3: administración del registro (CLI humana)
+`discover --file fixture|opencode models` (declarado, deshabilitado) · `provider-connect --provider P --kind K --connection-ref env:NOMBRE` (solo referencia; el secreto jamás entra por CLI) · `provider-revoke` (enabled=0 y referencia eliminada) · `quota-view` (registro+cooldowns; catálogo ≠ disponibilidad) · `decisions-view` · `recover-model --reason` (único canal de reactivación). Los comandos conversacionales solo consultan/preparan; aplicar cambios de modelos pasa por esta CLI.
