@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+# factory-claude — launcher operativo de Software Factory (Misión III §4).
+# Unifica estado nativo (FACTORY_NATIVE_STATE_DIR), gateway FAMR y Claude Code
+# con el plugin, sin decenas de variables manuales ni secretos en el repo.
+#
+#   factory-claude init [STATE_DIR]      inicializa el estado nativo canónico
+#   factory-claude doctor [STATE_DIR]    identidad del estado + salud MCP/gateway
+#   factory-claude gateway start|stop|status [STATE_DIR]
+#   factory-claude start [PROYECTO]      gateway + Claude Code con el plugin
+#   factory-claude config [STATE_DIR]    configuración efectiva (sin valores secretos)
+#   factory-claude recover [STATE_DIR]   recuperación de ejecuciones interrumpidas
+#   factory-claude update                reconstruir artefacto (con respaldo) + validar
+#   factory-claude rollback              restaurar el último artefacto respaldado
+#
+# Estado por defecto: ~/.local/state/factory-gateway (FACTORY_NATIVE_STATE_DIR lo sustituye).
+# El sandbox es obligatorio en la ruta Claude real: este launcher NUNCA fija
+# FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL (si viene heredada, la retira y avisa).
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(dirname "$SCRIPT_DIR")"
+DIST="$REPO_ROOT/native/dist"
+STATE_DEFAULT="${FACTORY_NATIVE_STATE_DIR:-$HOME/.local/state/factory-gateway}"
+BACKUPS_DIR="${FACTORY_BACKUPS_DIR:-$HOME/.local/state/factory-integration-backups}"
+
+err() { echo "ERROR: $*" >&2; exit 2; }
+info() { echo "$*"; }
+
+ensure_token() {
+  local state="$1" tok_file="$1/gateway-token"
+  if [[ -f "$tok_file" ]]; then
+    [[ "$(stat -c '%a' "$tok_file")" == "600" ]] || err "gateway-token debe ser 600; ajústalo o elimínalo para regenerarlo."
+    cat "$tok_file"
+  else
+    local tok; tok="$(openssl rand -hex 32)"
+    ( umask 077; printf '%s' "$tok" > "$tok_file" )
+    chmod 600 "$tok_file"
+    printf '%s' "$tok"
+  fi
+}
+
+rpc_once() { # runtime.mjs toolName jsonArgs stateDir [cwd]
+  local script="$1" tool="$2" args="$3" state="$4" cwd="${5:-$REPO_ROOT}"
+  printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"%s","arguments":%s}}\n' "$tool" "$args" \
+    | (cd "$cwd" && FACTORY_NATIVE_STATE_DIR="$state" node "$DIST/factory/runtime/$script") \
+    | head -n 1
+}
+
+db_path() { echo "$1/control-center/control-center.sqlite"; }
+
+cmd_init() {
+  local state="${1:-$STATE_DEFAULT}"
+  mkdir -p "$state"; chmod 700 "$state"
+  rpc_once ledger.mjs create_task '{"objective":"factory-claude init"}' "$state" >/dev/null
+  [[ -f "$(db_path "$state")" ]] || err "la inicialización no creó la BD en $state"
+  info "OK: estado nativo inicializado en $state"
+  info "BD: $(db_path "$state")"
+  python3 "$REPO_ROOT/native/models.py" quota-view --state-dir "$state" >/dev/null \
+    && info "Registro FAMR legible (models.py quota-view OK; sin asignaciones hasta que las prepares por el canal humano)." \
+    || info "AVISO: el registro FAMR aún no tiene proveedores (esperado en una instalación nueva)."
+}
+
+cmd_doctor() {
+  local state="${1:-$STATE_DEFAULT}"
+  info "== Software Factory — doctor =="
+  info "stateDir: $state"
+  if [[ -f "$(db_path "$state")" ]]; then
+    python3 - "$state" <<'PY'
+import sqlite3,sys,pathlib
+state=pathlib.Path(sys.argv[1]); db=state/"control-center/control-center.sqlite"
+c=sqlite3.connect(f"file:{db}?mode=ro",uri=True)
+tabs={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+def n(t): return c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] if t in tabs else "-"
+print(f"BD nativa: OK (router_models={n('router_models')}, providers={n('router_providers')}, asignaciones={n('agent_assignments')}, tareas={n('work_threads') if 'work_threads' in tabs else '-'})")
+PY
+  else
+    info "BD nativa: AUSENTE (ejecuta: factory-claude init)"
+  fi
+  if [[ -f "$(db_path "$state")" ]]; then
+    info "-- ledger_status:"; rpc_once ledger.mjs ledger_status '{}' "$state" | python3 -c 'import json,sys; r=json.load(sys.stdin); print(r["result"]["content"][0]["text"][:500])' || info "(ledger no respondió)"
+    info "-- router_status:"; rpc_once router.mjs router_status '{}' "$state" | python3 -c 'import json,sys; r=json.load(sys.stdin); d=json.loads(r["result"]["content"][0]["text"]); print("stateDir:",d.get("stateDir"),"| source:",d.get("stateSource"),"| proveedores autorizados:",d.get("authorizedProviders"))' || info "(router no respondió)"
+  fi
+  info "-- gateway:"
+  if [[ -f "$state/gateway.port" ]] && curl -fsS --max-time 3 "http://127.0.0.1:$(cat "$state/gateway.port")/healthz" >/dev/null 2>&1; then
+    curl -fsS --max-time 3 "http://127.0.0.1:$(cat "$state/gateway.port")/healthz"; echo
+  else
+    info "detenido (factory-claude gateway start)"
+  fi
+  if [[ "${FACTORY_NATIVE_CLAUDE_REAL:-}" == "1" ]]; then info "gate Claude real: ACTIVO en este entorno"; else info "gate Claude real: inactivo (la sesión 'start' lo activará solo para ese proceso)"; fi
+  if [[ -n "${FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL:-}" ]]; then info "AVISO: FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL está heredada; el perfil operativo la ignora/retira."; fi
+}
+
+cmd_gateway_start() {
+  local state="${1:-$STATE_DEFAULT}"
+  [[ -f "$(db_path "$state")" ]] || err "estado no inicializado en $state (factory-claude init)"
+  if [[ -f "$state/gateway.port" ]] && curl -fsS --max-time 2 "http://127.0.0.1:$(cat "$state/gateway.port")/healthz" >/dev/null 2>&1; then
+    info "gateway ya en marcha (puerto $(cat "$state/gateway.port"))"; return 0
+  fi
+  local tok; tok="$(ensure_token "$state")"
+  FACTORY_GATEWAY_TOKEN="$tok" nohup bash "$REPO_ROOT/scripts/run-factory-gateway.sh" "$state" >"$state/gateway.log" 2>&1 &
+  echo $! > "$state/gateway.pid"
+  for _ in $(seq 1 50); do
+    if grep -q '"port"' "$state/gateway.log" 2>/dev/null; then
+      local port; port="$(grep -o '"port":[0-9]*' "$state/gateway.log" | head -1 | cut -d: -f2)"
+      if [[ -n "$port" ]] && curl -fsS --max-time 2 "http://127.0.0.1:$port/healthz" >/dev/null 2>&1; then
+        printf '%s' "$port" > "$state/gateway.port"
+        info "gateway en marcha: http://127.0.0.1:$port (log: $state/gateway.log)"
+        curl -fsS --max-time 2 "http://127.0.0.1:$port/healthz"; echo
+        return 0
+      fi
+    fi
+    sleep 0.2
+  done
+  err "el gateway no respondió a healthz; revisa $state/gateway.log"
+}
+
+cmd_gateway_stop() {
+  local state="${1:-$STATE_DEFAULT}"
+  if [[ -f "$state/gateway.pid" ]]; then
+    local pid; pid="$(cat "$state/gateway.pid")"
+    kill "$pid" 2>/dev/null || true
+    for _ in $(seq 1 25); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+    kill -9 "$pid" 2>/dev/null || true
+    rm -f "$state/gateway.pid" "$state/gateway.port"
+    info "gateway detenido (pid $pid)."
+  else
+    info "gateway no estaba en marcha (sin pidfile)."
+  fi
+}
+
+cmd_start() {
+  local project="${1:-$PWD}" state="${FACTORY_NATIVE_STATE_DIR:-$STATE_DEFAULT}"
+  [[ -d "$project" ]] || err "proyecto inexistente: $project"
+  [[ -f "$(db_path "$state")" ]] || cmd_init "$state"
+  cmd_gateway_start "$state" >/dev/null
+  local port; port="$(cat "$state/gateway.port")"
+  if [[ -n "${FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL:-}" ]]; then
+    echo "AVISO: se retira FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL heredada; el perfil operativo exige sandbox bwrap." >&2
+    unset FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL
+  fi
+  export FACTORY_NATIVE_STATE_DIR="$state"
+  export FACTORY_STATE_DIR="$state"
+  export FACTORY_NATIVE_CLAUDE_REAL=1
+  export FACTORY_NATIVE_CLAUDE_GATEWAY_URL="http://127.0.0.1:$port"
+  export FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS="${FACTORY_CLAUDE_BUDGET_TOKENS:-200000}"
+  cd "$project"
+  if [[ "${FACTORY_CLAUDE_USE_INSTALLED:-}" == "1" ]]; then
+    exec claude
+  else
+    exec claude --plugin-dir "$DIST/factory"
+  fi
+}
+
+cmd_config() {
+  local state="${1:-$STATE_DEFAULT}"
+  info "stateDir: $state"
+  info "plugin: $DIST/factory"
+  info "gateway: $( [[ -f "$state/gateway.port" ]] && echo "puerto $(cat "$state/gateway.port")" || echo detenido )"
+  info "gate real (este entorno): ${FACTORY_NATIVE_CLAUDE_REAL:-0}"
+  info "allow-unsandboxed heredada: $( [[ -n "${FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL:-}" ]] && echo SÍ\(será retirada por start\) || echo no )"
+  if [[ -f "$(db_path "$state")" ]]; then
+    python3 "$REPO_ROOT/native/models.py" quota-view --state-dir "$state" 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print("proveedores:",[(p["providerId"],p["enabled"]) for p in d.get("providers",[])]); print("modelos:",[(m["providerId"]+"/"+m["modelId"],m["status"]) for m in d.get("models",[])])' || info "(registro FAMR vacío o ilegible)"
+  fi
+}
+
+cmd_recover() {
+  local state="${1:-$STATE_DEFAULT}"
+  [[ -f "$(db_path "$state")" ]] || err "estado no inicializado en $state"
+  rpc_once ledger.mjs recover_state '{}' "$state" | python3 -c 'import json,sys; r=json.load(sys.stdin); print(r["result"]["content"][0]["text"][:600])'
+  info "OK: recuperación de arranque ejecutada (las ejecuciones interrumpidas quedan marcadas; revísalas con /factory:resume)."
+}
+
+cmd_update() {
+  [[ -d "$DIST/factory" ]] || err "no existe $DIST/factory; construye primero (python3 native/build.py)."
+  local bk="$BACKUPS_DIR/pre-update-$(date +%Y%m%d%H%M%S)"
+  mkdir -p "$bk"; mv "$DIST" "$bk/factory-dist"
+  info "artefacto anterior preservado en $bk/factory-dist"
+  python3 "$REPO_ROOT/native/build.py"
+  claude plugin validate "$DIST/factory" --strict
+  claude plugin validate "$DIST" --strict
+  info "OK: artefacto reconstruido y validado. Si usas marketplace instalado: claude plugin marketplace update factory-local && claude plugin update factory@factory-local"
+}
+
+cmd_rollback() {
+  local latest; latest="$(ls -td "$BACKUPS_DIR"/*/factory-dist 2>/dev/null | head -1 || true)"
+  [[ -n "$latest" && -d "$latest" ]] || err "sin respaldos en $BACKUPS_DIR"
+  local bk="$BACKUPS_DIR/pre-rollback-$(date +%Y%m%d%H%M%S)"
+  mkdir -p "$bk"
+  if [[ -d "$DIST" ]]; then mv "$DIST" "$bk/factory-dist"; info "artefacto actual preservado en $bk/factory-dist"; fi
+  mv "$latest" "$DIST"
+  claude plugin validate "$DIST/factory" --strict
+  info "OK: rollback a $latest (validado). Respaldo de lo anterior en $bk/factory-dist."
+}
+
+main() {
+  local cmd="${1:-doctor}"; shift || true
+  case "$cmd" in
+    init) cmd_init "${1:-}" ;;
+    doctor) cmd_doctor "${1:-}" ;;
+    gateway)
+      case "${1:-status}" in
+        start) cmd_gateway_start "${2:-}" ;;
+        stop) cmd_gateway_stop "${2:-}" ;;
+        status) cmd_doctor "${2:-}" ;;
+        *) err "uso: factory-claude gateway start|stop|status [STATE_DIR]" ;;
+      esac ;;
+    start) cmd_start "${1:-}" ;;
+    config) cmd_config "${1:-}" ;;
+    recover) cmd_recover "${1:-}" ;;
+    update) cmd_update ;;
+    rollback) cmd_rollback ;;
+    -h|--help|help) sed -n '2,20p' "${BASH_SOURCE[0]}" ;;
+    *) err "comando desconocido: $cmd (usa --help)" ;;
+  esac
+}
+main "$@"

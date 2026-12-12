@@ -1115,6 +1115,36 @@ class Pilot(unittest.TestCase):
                 except subprocess.TimeoutExpired: gw.kill();gw.wait()
                 if gw.stdout: gw.stdout.close()
             su.shutdown(); su.server_close()
+    def test_missionIII_factory_claude_launcher_lifecycle(self):
+        # Misión III §4: factory-claude init/doctor/gateway/config/recover/stop
+        # sobre un estado temporal, sin tocar configuración global ni secretos reales.
+        with tempfile.TemporaryDirectory() as d:
+            state=pathlib.Path(d,"state")
+            script=str(ROOT.parent/"scripts/factory-claude.sh")
+            def fc(*args,env_extra=None):
+                e=dict(os.environ)
+                for k in ("FACTORY_NATIVE_STATE_DIR","FACTORY_STATE_DIR","FACTORY_GATEWAY_STATE_DIR","FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL"):
+                    e.pop(k,None)
+                if env_extra: e.update(env_extra)
+                return subprocess.run(["bash",script,*args],capture_output=True,text=True,timeout=60,env=e,cwd=str(ROOT))
+            r=fc("init",str(state)); self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+            self.assertTrue((state/"control-center/control-center.sqlite").exists())
+            self.assertEqual(os.stat(state).st_mode&0o777,0o700)
+            r=fc("doctor",str(state)); self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+            self.assertIn("FACTORY_NATIVE_STATE_DIR",r.stdout)
+            r=fc("gateway","start",str(state)); self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+            self.assertIn("127.0.0.1",r.stdout)
+            import urllib.request as _ur
+            port=(state/"gateway.port").read_text()
+            with _ur.urlopen(f"http://127.0.0.1:{port}/healthz",timeout=5) as resp: hz=json.loads(resp.read().decode())
+            self.assertEqual(hz.get("stateSource"),"FACTORY_NATIVE_STATE_DIR")
+            self.assertEqual(pathlib.Path(hz.get("stateDir","")).resolve(),pathlib.Path(state).resolve())
+            self.assertEqual(os.stat(state/"gateway-token").st_mode&0o777,0o600)
+            r=fc("config",str(state)); self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+            self.assertNotIn("fgw_",r.stdout)  # jamás imprime el token
+            r=fc("recover",str(state)); self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+            r=fc("gateway","stop",str(state)); self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+            self.assertFalse((state/"gateway.pid").exists())
     def test_missionIII_gateway_launcher_strict_secrets(self):
         # Misión III §2: el launcher PARSEA secretos como datos (sin source/eval):
         # lista cerrada, charset estricto, sin duplicados, solo inyecta proveedores
