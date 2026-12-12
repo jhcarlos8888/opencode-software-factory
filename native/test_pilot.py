@@ -1144,6 +1144,8 @@ class Pilot(unittest.TestCase):
             self.assertEqual(os.stat(state).st_mode&0o777,0o700)
             r=fc("doctor",str(state)); self.assertEqual(r.returncode,0,r.stdout+r.stderr)
             self.assertIn("FACTORY_NATIVE_STATE_DIR",r.stdout)
+            self.assertIn("lmstudio:",r.stdout)  # MIV §4: contingencia visible en doctor (sin inferencia)
+            self.assertIn("playwright:",r.stdout)  # MIV §1.3: detección Chromium en doctor
             r=fc("gateway","start",str(state)); self.assertEqual(r.returncode,0,r.stdout+r.stderr)
             self.assertIn("127.0.0.1",r.stdout)
             import urllib.request as _ur

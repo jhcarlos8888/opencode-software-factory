@@ -86,6 +86,20 @@ PY
   else
     info "detenido (factory-claude gateway start)"
   fi
+  # Misión IV §1.3: Chromium para Playwright MCP (detección, jamás descarga)
+  if [[ -f "$DIST/factory/runtime/playwright-launch.mjs" ]]; then
+    if pl="$(FACTORY_PLAYWRIGHT_LAUNCHER_DRYRUN=1 node "$DIST/factory/runtime/playwright-launch.mjs" 2>/dev/null)"; then
+      info "-- playwright: Chromium detectado: $(printf '%s' "$pl" | python3 -c 'import json,sys; print(json.load(sys.stdin)["executable"])' 2>/dev/null || echo "$pl")"
+    else
+      info "-- playwright: SIN Chromium compatible (instala con \`npx playwright install chromium\` o fija FACTORY_PLAYWRIGHT_EXECUTABLE; la fábrica jamás descarga)"
+    fi
+  fi
+  # Misión IV §4: contingencia LM Studio (local, preparada; servidor = app del operador)
+  if curl -fsS --max-time 2 "http://127.0.0.1:1234/v1/models" >/dev/null 2>&1; then
+    info "-- lmstudio: servidor local ACTIVO en 127.0.0.1:1234 (proveedor sigue deshabilitado en registro hasta habilitación humana expresa)"
+  else
+    info "-- lmstudio: servidor apagado (contingencia preparada y deshabilitada). Activación exacta: abre LM Studio → carga el modelo GGUF → pestaña Local Server → Start Server (1234); verifica con este doctor y solo entonces habilita el proveedor por CLI humana."
+  fi
   if [[ "${FACTORY_NATIVE_CLAUDE_REAL:-}" == "1" ]]; then info "gate Claude real: ACTIVO en este entorno"; else info "gate Claude real: inactivo (la sesión 'start' lo activará solo para ese proceso)"; fi
   if [[ -n "${FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL:-}" ]]; then info "AVISO: FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL está heredada; el perfil operativo la ignora/retira."; fi
 }
