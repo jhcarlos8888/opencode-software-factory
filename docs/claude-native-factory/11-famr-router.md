@@ -239,3 +239,23 @@ Coste desconocido excluido SIEMPRE; clases subscription/free/known/unknown con `
 - Pendientes: prueba real de Claude Code mediante FAMR, presupuesto
   preventivo integral de entrada y salida, contingencia real autorizada
   y certificación productiva. No se modifican perfiles activos.
+
+## Reserva preventiva de entrada y salida del gateway
+
+- La reserva transaccional incluye el máximo de salida y una estimación
+  local de entrada (bytes UTF-8 de la solicitud JSON completa + 128).
+  El snapshot registra método, estimación, límite de salida y total.
+  Es una aproximación conservadora, no un tokenizer oficial ni una
+  garantía de límite exacto de coste; la liquidación usa consumo observado.
+- Un prompt grande con una salida pequeña no puede omitir esta estimación.
+  Las preferencias de presupuesto, privacidad y clasificación inválidas
+  se rechazan antes de invocar. La clasificación HTTP solo admite valores
+  propios del catálogo (public/internal/confidential).
+- Una liquidación ausente, incompleta, negativa o no entera no se considera
+  consumo cero: la guardia conserva la reserva original como desconocida.
+- Regresiones locales: prompt grande bloqueado, clasificación inválida
+  rechazada, reserva de entrada + salida observable, consumo histórico
+  corrupto conservador y presupuesto persistido inválido denegado.
+  Suite nativa 43/43; plugin y marketplace estrictos PASS.
+- La estimación preventiva no sustituye cuotas reales ni límites del
+  proveedor. La aceptación externa y el despliegue siguen pendientes.

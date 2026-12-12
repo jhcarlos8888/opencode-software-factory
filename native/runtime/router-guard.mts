@@ -97,7 +97,11 @@ export function routerReserve(dbPath:string,decisionId:number,threadId:string,ag
    const rows=db.prepare("SELECT max_tokens,state,consumption_json FROM router_budget_reservations WHERE thread_id=? AND agent_id=? AND state IN ('reserved','settled','settled_unknown')").all(threadId,agentId) as Array<{max_tokens:number;state:string;consumption_json:string|null}>;
    let used=0;
    for(const r of rows){
-    if(r.state==="settled"){try{const c=JSON.parse(r.consumption_json||"{}") as {inputTokens?:unknown;outputTokens?:unknown;input?:unknown;output?:unknown};used+=Number(c.inputTokens??c.input??0)+Number(c.outputTokens??c.output??0);}catch{used+=Number(r.max_tokens);}}
+    if(r.state==="settled"){try{
+     const c=JSON.parse(r.consumption_json||"{}") as {inputTokens?:unknown;outputTokens?:unknown;input?:unknown;output?:unknown};
+     const i=c.inputTokens??c.input,o=c.outputTokens??c.output;
+     used+=typeof i==="number"&&typeof o==="number"&&Number.isSafeInteger(i)&&Number.isSafeInteger(o)&&i>=0&&o>=0&&Number.isSafeInteger(i+o)?i+o:Number(r.max_tokens);
+    }catch{used+=Number(r.max_tokens);}}
     else used+=Number(r.max_tokens); // reserved y settled_unknown conservan su máximo (conservador)
    }
    if(used+maxTokens>limit){db.exec("ROLLBACK");return false;}
@@ -172,7 +176,9 @@ export function routerSettle(dbPath:string,decisionId:number,consumption:{inputT
  let db:DatabaseSync;try{db=openDb(dbPath);}catch{return;}
  try{
   db.exec(GUARD_DDL);
+  const i=consumption?.inputTokens,o=consumption?.outputTokens;
+  const known=typeof i==="number"&&typeof o==="number"&&Number.isSafeInteger(i)&&Number.isSafeInteger(o)&&i>=0&&o>=0&&Number.isSafeInteger(i+o);
   db.prepare("UPDATE router_budget_reservations SET state=?, consumption_json=?, settled_at=? WHERE decision_id=? AND state='reserved'")
-   .run(consumption?"settled":"settled_unknown",consumption?JSON.stringify(consumption):null,new Date().toISOString(),decisionId);
+   .run(known?"settled":"settled_unknown",known?JSON.stringify(consumption):null,new Date().toISOString(),decisionId);
  }finally{db.close();}
 }

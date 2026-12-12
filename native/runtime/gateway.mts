@@ -3,7 +3,7 @@ import type {IncomingMessage,ServerResponse} from "node:http";
 import {DatabaseSync} from "node:sqlite";
 import {existsSync,lstatSync,realpathSync} from "node:fs";
 import {join,resolve} from "node:path";
-import {evaluateEligibility,mergeCaps,parseJsonObj,type ModelRow,type ProviderRow} from "./router-select.mjs";
+import {evaluateEligibility,mergeCaps,parseJsonObj,POLICY_KINDS,type ModelRow,type ProviderRow} from "./router-select.mjs";
 import {routerReserve,routerSettle} from "./router-guard.mjs";
 import {createHash} from "node:crypto";
 
@@ -77,9 +77,16 @@ function loadGatewayPref(agent:string):GatewayPref|null{
   if(!exists)return null;
   const row=db.prepare("SELECT payload_json FROM router_agent_prefs WHERE agent_id=?").get(agent) as {payload_json:string}|undefined;
   if(!row)return null;
-  const pref=parseJsonObj(row.payload_json);
+  const raw:unknown=JSON.parse(row.payload_json);
+  if(!raw||typeof raw!=="object"||Array.isArray(raw))return null;
+  const pref=raw as Record<string,unknown>;
+  if(pref.providerPolicy!==undefined&&(typeof pref.providerPolicy!=="string"||!Object.hasOwn(POLICY_KINDS,pref.providerPolicy)))return null;
+  if(pref.dataClassification!==undefined&&!["public","internal","confidential"].includes(String(pref.dataClassification)))return null;
+  if(pref.privacyRequired!==undefined&&!["local","cloud"].includes(String(pref.privacyRequired)))return null;
+  if(pref.budget!==undefined&&(!pref.budget||typeof pref.budget!=="object"||Array.isArray(pref.budget)))return null;
   const cls=pref.dataClassification==="internal"||pref.dataClassification==="confidential"?pref.dataClassification:"public";
   const budget=(pref.budget&&typeof pref.budget==="object"?pref.budget:{}) as Record<string,unknown>;
+  if(budget.maxTokensPerRun!==undefined&&(typeof budget.maxTokensPerRun!=="number"||!Number.isSafeInteger(budget.maxTokensPerRun)||budget.maxTokensPerRun<0))return null;
   return {
    policy:typeof pref.providerPolicy==="string"?pref.providerPolicy:"subscription+free",
    dataClassification:cls,
@@ -211,11 +218,11 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
  }else if(presentedToken!==TOKEN){anthropicError(res,401,"authentication_error","Token de gateway ausente o inválido.",{"www-authenticate":"Bearer"});return;}
  if(inFlight>=MAX_CONCURRENT){anthropicError(res,429,"rate_limit_error","Concurrencia máxima del gateway alcanzada.",{"retry-after":"1"});return;}
  let body:Record<string,unknown>;
- try{body=JSON.parse(await readBody(req)) as Record<string,unknown>;}catch(e){anthropicError(res,e instanceof Error&&e.message==="body-too-large"?413:400,"invalid_request_error","Cuerpo inválido o demasiado grande.");return;}
+ try{const parsed:unknown=JSON.parse(await readBody(req));if(!parsed||typeof parsed!=="object"||Array.isArray(parsed))throw Error("invalid-body");body=parsed as Record<string,unknown>;}catch(e){anthropicError(res,e instanceof Error&&e.message==="body-too-large"?413:400,"invalid_request_error","Cuerpo inválido o demasiado grande.");return;}
  const requested=typeof body.model==="string"?body.model:"";
  if(!requested||!ALLOWED.has(requested)){anthropicError(res,404,"not_found_error",`Modelo no permitido por este gateway: ${requested||"(vacío)"}`);return;}
  if(DENY_PREFIXES.some(p=>requested.startsWith(p))){anthropicError(res,403,"permission_error","Prefijo denegado por política (OpenCode Free no es upstream de Claude Code).");return;}
- if(body.max_tokens!==undefined&&(typeof body.max_tokens!=="number"||!Number.isFinite(body.max_tokens)||!Number.isInteger(body.max_tokens)||body.max_tokens<=0)){anthropicError(res,400,"invalid_request_error","max_tokens inválido: debe ser un entero positivo finito.");return;}
+ if(body.max_tokens!==undefined&&(typeof body.max_tokens!=="number"||!Number.isFinite(body.max_tokens)||!Number.isSafeInteger(body.max_tokens)||body.max_tokens<=0)){anthropicError(res,400,"invalid_request_error","max_tokens inválido: debe ser un entero positivo finito.");return;}
  const maxTokens=typeof body.max_tokens==="number"?body.max_tokens:1024;
  if(maxTokens>MAX_TOKENS_REQ){anthropicError(res,400,"invalid_request_error",`max_tokens excede el tope por petición (${MAX_TOKENS_REQ}).`);return;}
  // §2: la credencial de ejecución FIJA agente/run/thread. Las cabeceras
@@ -262,9 +269,15 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
  const privacyEff:"local"|"cloud"=(pref?.privacyRequired==="local"||headerPrivacy==="local")?"local":"cloud";
  const clsRank:Record<string,number>={public:0,internal:1,confidential:2};
  const headerCls=String(req.headers["x-factory-data-classification"]??"public");
- if(!(headerCls in clsRank)){anthropicError(res,400,"invalid_request_error","x-factory-data-classification inválido.");return;}
+ if(!Object.hasOwn(clsRank,headerCls)){anthropicError(res,400,"invalid_request_error","x-factory-data-classification inválido.");return;}
  const dataCls=((clsRank[pref?.dataClassification??"public"]>=clsRank[headerCls])?(pref?.dataClassification??"public"):headerCls) as "public"|"internal"|"confidential";
  const hasTools=Array.isArray(body.tools)&&body.tools.length>0;
+ // Estimación conservadora local de entrada: bytes UTF-8 de la solicitud
+ // completa + margen fijo. Incluye system/tools/historial, no es un conteo
+ // exacto del tokenizer ni garantiza el coste real del proveedor.
+ const inputEstimate=Buffer.byteLength(JSON.stringify(body),"utf8")+128;
+ const reservedTokens=maxTokens+inputEstimate;
+ if(!Number.isSafeInteger(reservedTokens)){anthropicError(res,400,"invalid_request_error","Reserva de tokens inválida.");return;}
  // Cadena de contingencia (profundidad ≤2), ANTES de responder.
  const chain=[requested];let cur=requested;
  for(let i=0;i<2;i++){const nxt=FALLBACKS.get(cur);if(!nxt||chain.includes(nxt))break;chain.push(nxt);cur=nxt;}
@@ -272,12 +285,12 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
  if(db){
   try{
    const info=db.prepare("INSERT INTO router_decisions (thread_id,agent_id,harness,policy,selected_provider,selected_model,engine_fallback,snapshot_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)")
-    .run(resolvedThreadId,agent,"claude",pref?.policy??"subscription+free",null,null,0,JSON.stringify({requested,chain,identity:{agent,runId,threadId:resolvedThreadId,boundToRegistry:db!==null,credentialPrefix:credential?credential.token_prefix:null},provenance:"gateway",policy:pref?.policy??"subscription+free",dataClassification:dataCls,privacyRequired:privacyEff,hasPref:pref!==null,at:new Date().toISOString()}),new Date().toISOString());
+    .run(resolvedThreadId,agent,"claude",pref?.policy??"subscription+free",null,null,0,JSON.stringify({requested,chain,identity:{agent,runId,threadId:resolvedThreadId,boundToRegistry:db!==null,credentialPrefix:credential?credential.token_prefix:null},provenance:"gateway",budgetEstimate:{inputEstimate,outputLimit:maxTokens,reservedTokens,method:"utf8-json-bytes-plus-128-v1"},policy:pref?.policy??"subscription+free",dataClassification:dataCls,privacyRequired:privacyEff,hasPref:pref!==null,at:new Date().toISOString()}),new Date().toISOString());
    decisionId=Number(info.lastInsertRowid);
    // C: reserva ÚNICA transaccional (router-guard), ANTES de invocar; el
    // límite es el del pref persistido (0 = cero) o el tope por petición.
    const reserveLimit=pref?.budgetMax??MAX_TOKENS_REQ;
-   if(!dbPathGlobal||!routerReserve(dbPathGlobal,decisionId,resolvedThreadId,agent,maxTokens,reserveLimit)){
+   if(!dbPathGlobal||!routerReserve(dbPathGlobal,decisionId,resolvedThreadId,agent,reservedTokens,reserveLimit)){
     recordAttempt(decisionId,requested.split("/")[0],requested.slice(requested.indexOf("/")+1),"budget-reserve-rejected",429);
     anthropicError(res,429,"rate_limit_error","Presupuesto del especialista excedido o inválido: reserva rechazada antes de invocar al proveedor.",{"retry-after":"60"});return;
    }

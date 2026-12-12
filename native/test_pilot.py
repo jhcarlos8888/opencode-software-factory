@@ -1322,6 +1322,40 @@ console.log(JSON.stringify(out));
                     self.assertIn(("partial","response-incomplete"),rows)
                     self.assertNotIn(("partial","success"),rows)
                     self.assertEqual([x[0] for x in states],["settled","settled_unknown","settled_unknown","settled_unknown"])
+                    # A fresh thread with a small output cap cannot bypass its
+                    # budget by sending a large prompt or tool schema.
+                    with sqlite3.connect(db) as c:
+                        c.execute("UPDATE execution_runs SET thread_id='thread-budget' WHERE id='run-stream'")
+                        c.execute("UPDATE gateway_credentials SET thread_id='thread-budget' WHERE token_hash=?",(h,))
+                        pref={"preferredEngine":"claude","providerPolicy":"free-only","budget":{"maxTokensPerRun":1000}}
+                        c.execute("UPDATE router_agent_prefs SET payload_json=? WHERE agent_id='tester'",(json.dumps(pref),))
+                    def budget_request(text,classification=None):
+                        headers={"content-type":"application/json","x-api-key":token}
+                        if classification is not None:headers["x-factory-data-classification"]=classification
+                        payload={"model":"openrouter/complete","max_tokens":64,"messages":[{"role":"user","content":text}]}
+                        req=urllib.request.Request(url,data=json.dumps(payload).encode(),headers=headers)
+                        try:
+                            with urllib.request.urlopen(req,timeout=6) as r:return r.status
+                        except urllib.error.HTTPError as e:
+                            e.close();return e.code
+                    before=hits["primary"]
+                    self.assertEqual(budget_request("x"*2000),429)
+                    self.assertEqual(budget_request("x","constructor"),400)
+                    self.assertEqual(hits["primary"],before)
+                    self.assertEqual(budget_request("x"),200)
+                    with sqlite3.connect(db) as c:
+                        row=c.execute("SELECT snapshot_json FROM router_decisions ORDER BY id DESC LIMIT 1").fetchone()
+                        estimate=json.loads(row[0])["budgetEstimate"]
+                        self.assertGreater(estimate["reservedTokens"],64)
+                        self.assertEqual(estimate["outputLimit"],64)
+                        # A corrupted historical settlement must not count as zero.
+                        c.execute("INSERT INTO router_budget_reservations VALUES (990001,'thread-budget','tester',900,'settled','{}',?,?)",(now,now))
+                    before=hits["primary"]
+                    self.assertEqual(budget_request("x"),429)
+                    with sqlite3.connect(db) as c:
+                        c.execute("UPDATE router_agent_prefs SET payload_json=? WHERE agent_id='tester'",(json.dumps({**pref,"budget":{"maxTokensPerRun":"1000"}}),))
+                    self.assertEqual(budget_request("x"),403)
+                    self.assertEqual(hits["primary"],before)
                 finally:
                     gw.terminate()
                     try:gw.wait(timeout=5)
