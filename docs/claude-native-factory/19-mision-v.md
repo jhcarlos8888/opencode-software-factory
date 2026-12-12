@@ -93,3 +93,26 @@ Estado verificado en esta misión: el servidor local sigue **apagado**
   certificarse tras sondeo real + habilitación humana explícita.
 - Acción humana pendiente (única): abrir LM Studio, cargar el modelo y pulsar
   «Start Server» en el puerto 1234; después ejecutar el sondeo.
+
+## §4 Auditoría estructurada: causa probada, certificación sigue bloqueada
+
+- **Captura diagnóstica** (`FACTORY_AUDIT_DEBUG_LOG` en `audit.mts`): en las
+  auditorías reales el modelo cazador antepone sistemáticamente una frase de
+  narración («Caza de cobertura en `vuln.py` — leyendo únicamente esa ruta…»)
+  al objeto JSON. El JSON es válido, está completo y sin texto posterior; el
+  parser estricto del orquestador lo descarta por la prosa previa, sin
+  reparación (contrato deliberado del motor, no se debilita).
+- **Formato endurecido**: los cuatro constructores de prompt (reconocimiento,
+  cazador, crítico y verificación) exigen ahora que el primer carácter sea
+  `{` y el último `}`, sin narración. Tras el endurecimiento, el modelo
+  **sigue** anteponiendo una frase (verificado en un segundo intento real, con
+  resultado conocido, no reintentado).
+- **Presupuesto con caché**: el consumo del gateway en auditoría suma ahora
+  `cacheReadTokens + cacheCreationTokens` (y la rama OpenCode equilibra con
+  los mismos campos), en vez de solo entrada+salida.
+- **Resultado honesto**: dos intentos reales Quick sobre fixture de un archivo
+  (36.836 y 68.587 tokens conocidos, modelo free con precio 0 verificado)
+  terminaron `incomplete/provider_unavailable` por descarte del cazador. La
+  auditoría integral **no se certifica**: falta un proveedor/modelo elegible
+  que cumpla el formato estricto (o LM Studio operativo como segunda ruta).
+  No se declara PASS con evidencia incompleta y ASE sigue bloqueado.

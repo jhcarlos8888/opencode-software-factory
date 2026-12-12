@@ -1006,6 +1006,7 @@ function buildReconPrompt(config: SecurityAuditOrchestratorConfig, attempt: numb
     '{"surfaces":[{"path":"ruta/relativa","boundary":"frontera de confianza","subsystem":"subsistema","attack_class":"ETIQUETA"}],"prior_evidence":["huella o referencia previa observada"],"build_paths":["ruta de construcción"]}',
     "Usa etiquetas de ATTACK-CLASSES.md, un subsistema estable y una frontera breve formada por origen→control→destino (símbolos de código). Una unidad por operación, frontera y clase de ataque distinta; no crees variantes por sinónimos ni descripciones largas. Lectura y escritura, controles distintos y fronteras distintas se mantienen separados.",
     "Máximo 39900 caracteres. No incluyas conclusiones de seguridad ni hallazgos: esto es mapeo.",
+    "FORMATO ESTRICTO (Misión V §4): el PRIMER carácter de tu respuesta debe ser { y el ÚLTIMO debe ser }. Prohibida cualquier narración, explicación, saludo o resumen antes o después del objeto: modelos que narran antes del JSON hacen que la salida se descarte completa, sin reparación.",
   ].join("\n");
 }
 
@@ -1031,6 +1032,7 @@ function buildHunterPrompt(
     '{"unit_id":"<coverage_id>","candidates":[{"fingerprint":"id-estable","title":"título","description":"descripción con frontera y resultado","location":"ruta:linha","boundary":"frontera","impact":"impacto observado"}],"covered_paths":["ruta"],"uncovered":["ruta no cubierta"]}',
     "unit_id debe ser EXACTAMENTE el coverage_id de esta unidad. covered_paths solo rutas reales de la unidad que hayas revisado en la fuente (nunca paths de otras unidades, directorios ni nombres inventados); las locations de candidates deben caer en esas rutas; uncovered solo rutas de la unidad que quedaron sin cubrir. Máximo 39900 caracteres. Un único objeto JSON válido; no uses fences ni prosa fuera del objeto. Escapa las comillas de código dentro de strings.",
     "Si la unidad queda cubierta sin candidatos, devuelve candidates vacío con covered_paths completo. Máximo 39900 caracteres.",
+    "FORMATO ESTRICTO (Misión V §4): el PRIMER carácter de tu respuesta debe ser { y el ÚLTIMO debe ser }. Prohibida cualquier narración, explicación, saludo o resumen antes o después del objeto: modelos que narran antes del JSON hacen que la salida se descarte completa, sin reparación.",
   ].join("\n");
 }
 
@@ -1062,6 +1064,7 @@ function buildCriticPrompt(
     "reassign_ids debe usar el identificador corto mostrado (U…) o el coverage_id oficial de la unidad; también se acepta exactamente una surface listada arriba o un fingerprint listado. Prohibido inventar, acortar o aproximar IDs.",
     "Una unidad planned sin dueño ya está pendiente: no la reasignes ni la dupliques en missing_units. Reassign solo para un intento previo con dueño y evidencia insuficiente. Compara operación, frontera, subsistema y clase del ledger; no propongas sinónimos de unidades existentes. Mantén separadas operaciones o fronteras realmente distintas.",
     "stop=true solo si no faltan unidades ni reasignaciones. Máximo 39900 caracteres.",
+    "FORMATO ESTRICTO (Misión V §4): el PRIMER carácter de tu respuesta debe ser { y el ÚLTIMO debe ser }. Prohibida cualquier narración, explicación, saludo o resumen antes o después del objeto: modelos que narran antes del JSON hacen que la salida se descarte completa, sin reparación.",
   ].join("\n");
 }
 
@@ -1149,6 +1152,7 @@ function buildVerifierPrompt(
     "CONTRATO OFICIAL DEL OBJETO record (cada registro debe satisfacer UNA variante de items.oneOf):",
     JSON.stringify(JSON.parse(readFileSync(join(SECURITY_AUDIT_SKILL_DIR, "report-schema.json"), "utf8")).items),
     "Máximo 39900 caracteres. Responde con un único objeto JSON válido, sin fences, sin texto previo o posterior. Mantén descripciones breves y evita repetir evidencia; incluye todos los campos requeridos. No inventes evidencia.",
+    "FORMATO ESTRICTO (Misión V §4): el PRIMER carácter de tu respuesta debe ser { y el ÚLTIMO debe ser }. Prohibida cualquier narración, explicación, saludo o resumen antes o después del objeto: modelos que narran antes del JSON hacen que la salida se descarte completa, sin reparación.",
   );
   if (input.quick) {
     lines.push("Perfil quick: valida el candidato y, si queda confirmed o needs_validation, realiza también la verificación final del registro en esta misma instancia.");
