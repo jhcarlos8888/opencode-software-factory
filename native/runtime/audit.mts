@@ -8,7 +8,7 @@ import {spawn,type ChildProcess} from "node:child_process";
 import {createServer as netServer} from "node:net";
 import {request as httpRequest} from "node:http";
 import {fileURLToPath} from "node:url";
-import {routerGuard,routerReserve,routerSettle,listFamrCandidates,issueGatewayCredential,revokeGatewayCredential,type GuardResult} from "./router-guard.mjs";
+import {routerGuard,routerReserve,routerSettle,listFamrCandidates,issueGatewayCredential,revokeGatewayCredential,gatewayCredentialUsage,type GuardResult} from "./router-guard.mjs";
 import {sandboxEnabledFromEnv,activeSandboxGrant,buildSandboxCommand,appendSandboxReceipt,prepareSandboxExecutorRoot,buildSandboxEnv,sandboxServerBlockReason} from "./sandbox.mjs";
 import {runClaudeNative} from "./claude-adapter.mjs";
 import {runClaudeViaAdapter,validateLoopbackGatewayUrl,modelIdentityMatches} from "./claude-subprocess.mjs";
@@ -331,7 +331,7 @@ async function call(name:unknown,a:unknown){
      // contract-test histórica, jamás evidencia productiva.
      if(request.engine==="claude"&&(!CONTRACT_BINARY||auditClaudeQueryModule)){
       const startedAt=new Date().toISOString();
-      let gatewayCredentialPrefix="";
+      let gatewayCredentialPrefix="";let invocationCredentialPrefix="";
       try{
        let r:Awaited<ReturnType<typeof runClaudeNative>>;
        if(auditClaudeQueryModule){
@@ -342,9 +342,12 @@ async function call(name:unknown,a:unknown){
        }else if(claudeGatewayMode){
         // Productiva vía gateway: hijo acotado, credencial efímera por
         // invocación (agente+run de identidad+thread), revocada al salir.
-        const cred=issueGatewayCredential(famrDbPath,{agentId:request.agentId,runId:auditGatewayExecId,threadId:auditGatewayExecId,ttlMs:invocationTimeoutMs+60000});
+        // Fase I §I.3: presupuesto restante + contingencias FAMR evaluadas.
+        const remainingBudget=budgetTokens-(tokensUsed+unknownReservedTokens);
+        if(!Number.isSafeInteger(remainingBudget)||remainingBudget<=0)throw Error("presupuesto_excedido: sin presupuesto restante para la invocación.");
+        const cred=issueGatewayCredential(famrDbPath,{agentId:request.agentId,runId:auditGatewayExecId,threadId:auditGatewayExecId,ttlMs:invocationTimeoutMs+60000,policy:{maxTokens:remainingBudget,allowedModels:famrCandidates,modality:"audit-gateway"}});
         if(!cred)throw Error("claude_gateway_required: no se pudo emitir la credencial efímera del gateway para la auditoría.");
-        gatewayCredentialPrefix=cred.prefix;
+        gatewayCredentialPrefix=cred.prefix;invocationCredentialPrefix=cred.prefix;
         const scratch=prepareSandboxExecutorRoot(explicitReal,"audit-claude-gateway");
         const childEnvGw=buildSandboxEnv({executor:scratch,sourceEnv:{LANG:process.env.LANG},extra:{PATH:process.env.PATH??"/usr/bin:/bin",ANTHROPIC_BASE_URL:auditGatewayUrl!,ANTHROPIC_API_KEY:cred.token,CLAUDE_CONFIG_DIR:join(scratch.home,".claude")}});
         try{
@@ -354,17 +357,28 @@ async function call(name:unknown,a:unknown){
        }else{
         throw Error("claude_gateway_required: sin módulo de contrato ni gateway FAMR loopback con identidad de ejecución para esta auditoría; ruta SDK directa con credenciales generales bloqueada (Fase B).");
        }
-       if(r.observedModelId===null)throw Error("identity_unknown: el adaptador no observó la identidad del modelo; identidad ausente no es verificación");
-       if(!modelIdentityMatches(effectiveModelId,r.observedModelId))throw Error("identity_mismatch: observado="+r.observedModelId+" solicitado(efectivo)="+effectiveModelId);
-       // C: sin usage conocido NO se contabiliza 0: la reserva se liquida
-       // settled_unknown y se conserva su máximo en el acumulado conservador.
-       if(r.usageKnown&&r.usage){
+       // Fase I §I.1: cada identidad observada debe pertenecer a la ruta autorizada.
+       const observedIds=Array.isArray(r.observedModelIds)&&r.observedModelIds.length?r.observedModelIds:(typeof r.observedModelId==="string"?[r.observedModelId]:[]);
+       if(!observedIds.length)throw Error("identity_unknown: el adaptador no observó la identidad del modelo; identidad ausente no es verificación");
+       const effFor=(obs:string)=>famrCandidates.find(c=>modelIdentityMatches(c,obs))??null;
+       if(observedIds.some(o=>!effFor(String(o))))throw Error("identity_mismatch: observado="+JSON.stringify(observedIds)+" autorizados="+JSON.stringify(famrCandidates));
+       const observedEffective=effFor(String(observedIds[observedIds.length-1])) as string;
+       // Fase I §I.2: consumo autoritativo = reservas del gateway de esta credencial.
+       let gwKnown=false;let gwTokens=0;
+       if(claudeGatewayMode){
+        const gwU=gatewayCredentialUsage(famrDbPath,invocationCredentialPrefix);
+        if(gwU&&gwU.known&&gwU.requests>0){gwKnown=true;gwTokens=gwU.inputTokens+gwU.outputTokens;}
+       }
+       if(claudeGatewayMode&&gwKnown){
+        tokensUsed+=gwTokens;
+        usageLog.push({agent:request.agentId,model:observedEffective,turnTokens:gwTokens,total:tokensUsed+unknownReservedTokens});
+       }else if(!claudeGatewayMode&&r.usageKnown&&r.usage){
         famrSettle({inputTokens:Number(r.usage.inputTokens),outputTokens:Number(r.usage.outputTokens)});
         const tt=Number(r.usage.inputTokens)+Number(r.usage.outputTokens);tokensUsed+=tt;
-        usageLog.push({agent:request.agentId,model:effectiveModelId,turnTokens:tt,total:tokensUsed+unknownReservedTokens});
+        usageLog.push({agent:request.agentId,model:observedEffective,turnTokens:tt,total:tokensUsed+unknownReservedTokens});
        }else{
         famrSettle(null);unknownUsageTurns++;unknownReservedTokens+=reserveAmount;
-        usageLog.push({agent:request.agentId,model:effectiveModelId,turnTokens:null,total:tokensUsed+unknownReservedTokens});
+        usageLog.push({agent:request.agentId,model:observedEffective,turnTokens:null,total:tokensUsed+unknownReservedTokens});
        }
        if(tokensUsed+unknownReservedTokens>budgetTokens)throw Error("presupuesto_excedido: uso acumulado conservador "+(tokensUsed+unknownReservedTokens)+" tokens > tope autorizado "+budgetTokens);
        return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:r.sessionId,handoffId:request.handoffId,status:"succeeded",output:r.text,startedAt,finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:null};

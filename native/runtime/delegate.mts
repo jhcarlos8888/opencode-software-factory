@@ -6,7 +6,7 @@ import {spawn,execFile,type ChildProcess} from "node:child_process";
 import {fileURLToPath} from "node:url";
 import {createServer as netServer} from "node:net";
 import {request as httpRequest} from "node:http";
-import {routerGuard,routerReserve,routerSettle,routerRelease,listFamrCandidates,setProviderCooldown,issueGatewayCredential,revokeGatewayCredential} from "./router-guard.mjs";
+import {routerGuard,routerReserve,routerSettle,routerRelease,listFamrCandidates,setProviderCooldown,issueGatewayCredential,revokeGatewayCredential,gatewayCredentialUsage} from "./router-guard.mjs";
 import {sandboxEnabledFromEnv,activeSandboxGrant,buildSandboxCommand,appendSandboxReceipt,findBwrap,prepareSandboxExecutorRoot,buildSandboxEnv,sandboxServerBlockReason,type SandboxGrant,type SandboxExecutorRoot} from "./sandbox.mjs";
 import {runClaudeViaAdapter,validateLoopbackGatewayUrl,modelIdentityMatches} from "./claude-subprocess.mjs";
 
@@ -236,7 +236,16 @@ async function runClaudeReal(runId:string,agentId:string,args:Record<string,unkn
  const poll=setInterval(()=>{try{const r=getExecutionSnapshot(runId);if(!r||!["queued","running","waiting"].includes(r.run.status))ac.abort();}catch{ac.abort();}},150);
  let credentialPrefix="";
  try{
-  const cred=issueGatewayCredential(dbPath,{agentId,runId,threadId,ttlMs:timeoutMs+60000});
+  // Fase I §I.3: conjunto EXPLÍCITO de contingencias autorizadas = candidatos
+  // FAMR que la guardia admite (record:false); el primario manda. La credencial
+  // vincula presupuesto de invocación + modelos: el gateway aplica el mínimo.
+  const authorizedModels=[agent.modelId];
+  for(const cand of listFamrCandidates(dbPath,agentId,"claude",agent.modelId,"seed-first")){
+   if(authorizedModels.includes(cand))continue;
+   const g2=routerGuard({dbPath,threadId,agentId,engine:"claude",exactModelId:cand,provenance:"delegate-claude-real-candidate",record:false});
+   if(g2.allowed&&!g2.legacy&&g2.hasPref)authorizedModels.push(cand);
+  }
+  const cred=issueGatewayCredential(dbPath,{agentId,runId,threadId,ttlMs:timeoutMs+60000,policy:{maxTokens:budget,allowedModels:authorizedModels,modality:"delegate-real"}});
   if(!cred)throw Error("Claude real: no se pudo emitir la credencial efímera de ejecución del gateway.");
   credentialPrefix=cred.prefix;
   const scratch=prepareSandboxExecutorRoot(explicitReal,sandboxGrant?sandboxGrant.id:"claude-real");
@@ -258,22 +267,30 @@ async function runClaudeReal(runId:string,agentId:string,args:Record<string,unkn
    request:{prompt:instructions,modelId:agent.modelId,cwd:projectReal,permissionProfile:"read-only",timeoutMs},
   });
   if(ac.signal.aborted)throw Error("Claude real: ronda cancelada.");
-  const i=r.usage?.inputTokens,o=r.usage?.outputTokens;
-  const known=r.usageKnown===true&&typeof i==="number"&&typeof o==="number"&&Number.isSafeInteger(i)&&Number.isSafeInteger(o)&&i>=0&&o>=0&&Number.isSafeInteger(i+o);
-  if(!modelIdentityMatches(agent.modelId,r.observedModelId))throw Error("Claude real: identidad del modelo no verificable (observado="+String(r.observedModelId)+"); identidad desconocida jamás se acepta.");
+  // Fase I §I.1: TODA identidad observada (cada turno) debe pertenecer a la
+  // ruta autorizada (primario o contingencia explícita de la credencial); una
+  // contingencia válida difiere del primario sin ser rechazada por ello.
+  const observedIds=Array.isArray(r.observedModelIds)&&r.observedModelIds.length?r.observedModelIds:(typeof r.observedModelId==="string"?[r.observedModelId]:[]);
+  const effectiveFor=(obs:string)=>authorizedModels.find(a=>modelIdentityMatches(a,obs))??null;
+  if(!observedIds.length||observedIds.some(o=>!effectiveFor(String(o))))throw Error("Claude real: identidad del modelo no verificable en algún turno (observados="+JSON.stringify(observedIds)+"); identidad desconocida jamás se acepta.");
+  const effectiveModelId=effectiveFor(String(observedIds[observedIds.length-1])) as string;
   if(typeof r.sessionId!=="string"||!r.sessionId||typeof r.text!=="string"||!r.text.trim())throw Error("Claude real: sesión o resultado no verificable.");
   if(!Array.isArray(r.toolsUsed)||r.toolsUsed.some(t=>!["Read","Grep","Glob","LS"].includes(String(t))))throw Error("Claude real: herramienta fuera del contrato read-only.");
-  // Consumo desconocido: el gateway ya liquidó settled_unknown por petición;
-  // aquí NO se declara éxito (conservador, sin reintento ni liberación).
-  if(!known)throw Error("Claude real: consumo desconocido reportado por el adaptador; resultado no declarado exitoso.");
-  if((i as number)+(o as number)>budget)throw Error("Claude real: presupuesto efectivo excedido.");
+  // Fase I §I.2: reconciliación AUTORITATIVA contra las reservas del gateway
+  // de ESTA credencial (incluye auxiliares). Cualquier settled_unknown o la
+  // ausencia de requests ⇒ consumo desconocido: NO se declara éxito (sin
+  // reintento ni liberación). Los ceros técnicos del cliente jamás mandan.
+  const gwUsage=gatewayCredentialUsage(dbPath,credentialPrefix);
+  if(!gwUsage||!gwUsage.known||gwUsage.requests===0)throw Error("Claude real: consumo no reconciliable con el gateway (desconocido o sin requests); resultado no declarado exitoso.");
+  const i=gwUsage.inputTokens,o=gwUsage.outputTokens;
+  if(i+o>budget)throw Error("Claude real: presupuesto efectivo excedido.");
   const safeText=redactSecrets(r.text).slice(0,12000);
   const done=db.prepare("UPDATE execution_agents SET status='succeeded',session_id=?,finished_at=? WHERE id=? AND status='running' AND EXISTS (SELECT 1 FROM execution_runs WHERE id=? AND status IN ('queued','running','waiting'))").run(r.sessionId,new Date().toISOString(),agent.id,runId);
   if(Number(done.changes)!==1)throw Error("Claude real: ronda cerrada durante ejecución.");
   addExecutionEvent(runId,"delegate","delegation-executed","Claude real vía gateway FAMR; agente="+agentId+" modelo="+agent.modelId+" credencial="+credentialPrefix);
-  addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"claude",agent:agentId,model:agent.modelId,observedModel:r.observedModelId,sessionId:r.sessionId,mode:"real",gateway:true,credentialPrefix,usage:{input:i,output:o},usageKnown:true,budgetTokens:budget,toolsUsed:r.toolsUsed}));
+  addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"claude",agent:agentId,model:effectiveModelId,requestedModel:agent.modelId,observedModel:r.observedModelId,observedModels:observedIds,sessionId:r.sessionId,mode:"real",gateway:true,credentialPrefix,usage:{input:i,output:o},cacheReadTokens:gwUsage.cacheReadTokens,cacheCreationTokens:gwUsage.cacheCreationTokens,usageKnown:true,usageSource:"gateway-reservations",budgetTokens:budget,toolsUsed:r.toolsUsed}));
   addExecutionEvent(runId,"delegate","handoff-observed",safeText);
-  return {runId,agentId,engine:"claude",modelId:agent.modelId,observedModelId:r.observedModelId,sessionId:r.sessionId,mode:"real",usage:{input:i,output:o},usageKnown:true,resultText:safeText.slice(0,4000),provenance:"runtime",productionCertified:false,note:"Ejecución real contra el gateway FAMR local con credencial efímera por invocación; la reserva presupuestaria la liquidó el gateway (sin doble reserva). Certificación productiva independiente pendiente."};
+  return {runId,agentId,engine:"claude",modelId:agent.modelId,effectiveModelId,observedModelId:r.observedModelId,observedModelIds:observedIds,sessionId:r.sessionId,mode:"real",usage:{input:i,output:o},cacheReadTokens:gwUsage.cacheReadTokens,cacheCreationTokens:gwUsage.cacheCreationTokens,usageKnown:true,resultText:safeText.slice(0,4000),provenance:"runtime",productionCertified:false,note:"Ejecución real contra el gateway FAMR local con credencial efímera por invocación (presupuesto efectivo y modelos autorizados vinculados a la credencial); consumo reconciliado contra las reservas del gateway. Certificación productiva independiente pendiente."};
  }catch(e){
   const reason=redactSecrets(String(e instanceof Error?e.message:e).slice(0,300));
   try{updateExecutionAgent(agent.id,{status:ac.signal.aborted?"cancelled":"failed",error:reason,finishedAt:new Date().toISOString()});}catch{}

@@ -12,7 +12,7 @@ export interface ClaudeSubprocessRequest{
  timeoutMs:number;
 }
 export interface ClaudeSubprocessResult{
- text:string; requestedModelId:string; observedModelId:string|null;
+ text:string; requestedModelId:string; observedModelId:string|null; observedModelIds?:string[];
  usage:{inputTokens:number|null;outputTokens:number|null}|null; usageKnown:boolean;
  sessionId:string|null; events:string[]; modelId:string;
  authorizedTools:string[]; toolsUsed:string[];

@@ -63,7 +63,12 @@ if(STATE_DIR){
   CREATE TABLE IF NOT EXISTS router_attempts (id INTEGER PRIMARY KEY AUTOINCREMENT, decision_id INTEGER, provider_id TEXT NOT NULL, model_id TEXT NOT NULL, error_kind TEXT NOT NULL, http_status INTEGER, retry_after_seconds INTEGER, side_effects INTEGER NOT NULL DEFAULT 0, consumption_json TEXT, created_at TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS router_provider_cooldowns (provider_id TEXT NOT NULL, scope_key TEXT NOT NULL, cooldown_until TEXT NOT NULL, reason TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (provider_id, scope_key));
   CREATE TABLE IF NOT EXISTS router_budget_reservations (decision_id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, max_tokens INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'reserved' CHECK (state IN ('reserved','settled','settled_unknown','released')), consumption_json TEXT, created_at TEXT NOT NULL, settled_at TEXT);
-  CREATE TABLE IF NOT EXISTS gateway_credentials (token_hash TEXT PRIMARY KEY, token_prefix TEXT NOT NULL, agent_id TEXT NOT NULL, run_id TEXT NOT NULL, thread_id TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);`);
+  CREATE TABLE IF NOT EXISTS gateway_credentials (token_hash TEXT PRIMARY KEY, token_prefix TEXT NOT NULL, agent_id TEXT NOT NULL, run_id TEXT NOT NULL, thread_id TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, policy_json TEXT);`);
+  // Migración Fase I §I.3: política vinculante de la credencial (tope de la
+  // invocación, modelos autorizados, clasificación, privacidad, modalidad).
+  // Columna única nullable: las filas históricas quedan sin política (null =
+  // sin restricción adicional; el pref persistido sigue mandando).
+  try{const cols=(db.prepare("PRAGMA table_info(gateway_credentials)").all() as Array<{name:string}>).map(c=>c.name);if(!cols.includes("policy_json"))db.exec("ALTER TABLE gateway_credentials ADD COLUMN policy_json TEXT");}catch{}
  }catch(e){
   if(REQUIRE_REGISTRY)throw Error(`Registro FAMR ilegible y REQUIRE_REGISTRY=1: ${String(e).slice(0,120)}`);
   db=null;
@@ -99,15 +104,79 @@ function loadGatewayPref(agent:string):GatewayPref|null{
   };
  }catch{return null;}
 }
-interface GatewayCredential{token_hash:string;token_prefix:string;agent_id:string;run_id:string;thread_id:string;created_at:string;expires_at:string;revoked:number}
+interface GatewayCredentialPolicy{maxTokens?:number;allowedModels?:string[];dataClassification?:string;privacyPolicy?:string;modality?:string}
+interface GatewayCredential{token_hash:string;token_prefix:string;agent_id:string;run_id:string;thread_id:string;created_at:string;expires_at:string;revoked:number;policy_json?:string|null}
+function credentialPolicy(cred:GatewayCredential|null):GatewayCredentialPolicy{
+ if(!cred?.policy_json)return {};
+ try{const p=JSON.parse(cred.policy_json) as GatewayCredentialPolicy;if(!p||typeof p!=="object"||Array.isArray(p))return {};return p;}catch{return {maxTokens:0};} // política ilegible ⇒ tope cero (fail-closed)
+}
 /** §2: credencial de ejecución (solo hash en BD). Devuelve la fila o null. */
 function lookupGatewayCredential(token:string):GatewayCredential|null{
  if(!db||!token)return null;
  try{
   const hash=createHash("sha256").update(token).digest("hex");
-  const row=db.prepare("SELECT token_hash,token_prefix,agent_id,run_id,thread_id,created_at,expires_at,revoked FROM gateway_credentials WHERE token_hash=?").get(hash) as GatewayCredential|undefined;
+  const cols=(db.prepare("PRAGMA table_info(gateway_credentials)").all() as Array<{name:string}>).map(c=>c.name);
+  const sel=cols.includes("policy_json")?
+   "SELECT token_hash,token_prefix,agent_id,run_id,thread_id,created_at,expires_at,revoked,policy_json FROM gateway_credentials WHERE token_hash=?":
+   "SELECT token_hash,token_prefix,agent_id,run_id,thread_id,created_at,expires_at,revoked FROM gateway_credentials WHERE token_hash=?";
+  const row=db.prepare(sel).get(hash) as GatewayCredential|undefined;
   return row??null;
  }catch{return null;}
+}
+/** Fase I §I.1: identidad auténtica del upstream. Solo se acepta el id
+ * upstream exacto del intento o su forma con prefijo del proveedor
+ * (`proveedor/modelo`). Jamás se fabrica desde `requested`: requested aquí
+ * es el id FAMR (`proveedor/modelo`) y el observado debe probarlo. */
+function identityMatchesAttempt(providerId:string,upstreamModel:string,observed:unknown):boolean{
+ if(typeof observed!=="string"||!observed)return false;
+ return observed===upstreamModel||observed===providerId+"/"+upstreamModel;
+}
+/** Fase I §I.2: usage válido = enteros finitos no negativos en AMBOS campos;
+ * cualquier otra cosa es DESCONOCIDO (jamás se convierte en 0). */
+function validUsageNums(i:unknown,o:unknown):{inputTokens:number;outputTokens:number}|null{
+ return typeof i==="number"&&typeof o==="number"&&Number.isSafeInteger(i)&&Number.isSafeInteger(o)&&i>=0&&o>=0&&Number.isSafeInteger(i+o)?{inputTokens:i,outputTokens:o}:null;
+}
+function cacheNums(u:Record<string,unknown>):Record<string,number>{
+ const out:Record<string,number>={};
+ for(const [k,field] of [["cacheReadTokens","cache_read_input_tokens"],["cacheCreationTokens","cache_creation_input_tokens"]] as const){
+  const v=u[field];if(typeof v==="number"&&Number.isSafeInteger(v)&&v>=0)out[k]=v;
+ }
+ return out;
+}
+/** Fase I §I.5: extracto de error upstream ESTRUCTURADO y acotado. Solo
+ * campos cerrados (code/type/message truncado); el mensaje pasa por
+ * redacción por patrones (clave exacta,ᵉ bearer, sk-…, api_key=…) y cae a
+ * una categoría genérica si no parsea. Nunca cabeceras ni cuerpo crudo. */
+function structuredUpstreamError(txt:string,key:string,status:number):Record<string,unknown>{
+ const redact=(s:string):string=>{
+  let out=s;
+  if(key)out=out.split(key).join("[redacted]");
+  out=out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,"Bearer [redacted]");
+  out=out.replace(/sk-[A-Za-z0-9_-]{8,}/g,"sk-[redacted]");
+  out=out.replace(/(api[_-]?key|token|secret|password)\s*[:=]\s*[^\s,"}]+/gi,"$1=[redacted]");
+  out=out.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,"[redacted-email]");
+  return out.slice(0,160);
+ };
+ try{
+  const j=JSON.parse(txt) as Record<string,unknown>;
+  const err=(j.error&&typeof j.error==="object"?j.error:j) as Record<string,unknown>;
+  const code=typeof err.code==="string"&&/^[A-Za-z0-9_.:-]{1,64}$/.test(err.code)?err.code:undefined;
+  const type=typeof err.type==="string"&&/^[A-Za-z0-9_.:-]{1,64}$/.test(err.type)?err.type:undefined;
+  const msg=typeof err.message==="string"&&err.message?redact(err.message):undefined;
+  const rec:Record<string,unknown>={httpStatus:status};
+  if(code)rec.code=code;if(type)rec.type=type;if(msg)rec.message=msg;
+  return rec;
+ }catch{return {httpStatus:status,category:"upstream-non-json"};}
+}
+/** Lectura ACOTADA del cuerpo de error (deadline del intento SIGUE activo
+ * durante la lectura: el temporizador no se cancela antes). */
+async function readBoundedErrorText(up:Response,maxBytes=8192):Promise<string>{
+ if(!up.body)return "";
+ const reader=up.body.getReader();const dec=new TextDecoder();let out="";let total=0;
+ try{
+  for(;;){const {done,value}=await reader.read();if(done)break;total+=value.byteLength;out+=dec.decode(value,{stream:true});if(total>=maxBytes)break;}
+ }catch{}finally{try{await reader.cancel();}catch{}}
+ return out.slice(0,maxBytes);
 }
 function registryEligibility(exactId:string,pref:GatewayPref|null,privacyEff:"local"|"cloud",cls:"public"|"internal"|"confidential",hasTools:boolean):{ok:boolean;reason:string}{
  if(!db)return REQUIRE_REGISTRY?{ok:false,reason:"registry-unavailable"}:{ok:true,reason:"env-only"};
@@ -127,6 +196,40 @@ function registryEligibility(exactId:string,pref:GatewayPref|null,privacyEff:"lo
 function recordAttempt(decisionId:number|null,providerId:string,modelId:string,kind:string,status?:number,retryAfter?:number,consumption?:unknown){
  if(!db)return;
  try{db.prepare("INSERT INTO router_attempts (decision_id,provider_id,model_id,error_kind,http_status,retry_after_seconds,consumption_json,created_at) VALUES (?,?,?,?,?,?,?,?)").run(decisionId,providerId,modelId,kind,status??null,retryAfter??null,consumption===undefined?null:JSON.stringify(consumption),new Date().toISOString());}catch{}
+}
+/** Fase I §I.3: reserva ATÓMICA combinada en UNA transacción sobre la
+ * conexión del gateway: límite acumulado del pref (thread+agente) Y límite
+ * acumulado de la credencial efímera (por prefijo en el snapshot de la
+ * decisión). El límite efectivo es el mínimo de ambas acumulaciones.
+ * settled_unknown conserva su máximo (conservador); settled corrupto jamás
+ * cuenta como cero. Devuelve false sin insertar si cualquier límite se excede. */
+function reservationUsed(rows:Array<{max_tokens:number;state:string;consumption_json:string|null}>):number{
+ let used=0;
+ for(const r of rows){
+  if(r.state==="settled"){try{
+   const c=JSON.parse(r.consumption_json||"{}") as {inputTokens?:unknown;outputTokens?:unknown};
+   const vt=validUsageNums(c.inputTokens,c.outputTokens);
+   used+=vt?vt.inputTokens+vt.outputTokens:Number(r.max_tokens);
+  }catch{used+=Number(r.max_tokens);}}
+  else used+=Number(r.max_tokens);
+ }
+ return used;
+}
+function gatewayReserveAtomic(decisionId:number,threadId:string,agentId:string,reservedTokens:number,prefLimit:number,credPrefix:string|null,credLimit:number|null):boolean{
+ if(!db)return false;
+ if(!Number.isSafeInteger(reservedTokens)||reservedTokens<=0)return false;
+ if(prefLimit===0||credLimit===0)return false;
+ try{
+  db.exec("BEGIN IMMEDIATE");
+  const prefRows=db.prepare("SELECT max_tokens,state,consumption_json FROM router_budget_reservations WHERE thread_id=? AND agent_id=? AND state IN ('reserved','settled','settled_unknown')").all(threadId,agentId) as Array<{max_tokens:number;state:string;consumption_json:string|null}>;
+  if(reservationUsed(prefRows)+reservedTokens>prefLimit){db.exec("ROLLBACK");return false;}
+  if(credPrefix&&credLimit!==null){
+   const credRows=db.prepare("SELECT r.max_tokens,r.state,r.consumption_json FROM router_budget_reservations r JOIN router_decisions d ON d.id=r.decision_id WHERE json_extract(d.snapshot_json,'$.identity.credentialPrefix')=? AND r.state IN ('reserved','settled','settled_unknown')").all(credPrefix) as Array<{max_tokens:number;state:string;consumption_json:string|null}>;
+   if(reservationUsed(credRows)+reservedTokens>credLimit){db.exec("ROLLBACK");return false;}
+  }
+  db.prepare("INSERT INTO router_budget_reservations (decision_id,thread_id,agent_id,max_tokens,state,created_at) VALUES (?,?,?,?,'reserved',?)").run(decisionId,threadId,agentId,reservedTokens,new Date().toISOString());
+  db.exec("COMMIT");return true;
+ }catch{try{db.exec("ROLLBACK");}catch{}return false;}
 }
 function setProviderCooldown(providerId:string,secs:number){
  if(!db)return;
@@ -271,6 +374,18 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
  const headerCls=String(req.headers["x-factory-data-classification"]??"public");
  if(!Object.hasOwn(clsRank,headerCls)){anthropicError(res,400,"invalid_request_error","x-factory-data-classification inválido.");return;}
  const dataCls=((clsRank[pref?.dataClassification??"public"]>=clsRank[headerCls])?(pref?.dataClassification??"public"):headerCls) as "public"|"internal"|"confidential";
+ // Fase I §I.3: política VINCULANTE de la credencial efímera. Clasificación
+ // y privacidad efectivas jamás pueden exceder lo autorizado al emitir la
+ // credencial; el modelo pedido debe estar en el conjunto autorizado.
+ const credPol=credentialPolicy(credential);
+ if(credential){
+  if(credPol.dataClassification!==undefined&&!Object.hasOwn(clsRank,String(credPol.dataClassification))){anthropicError(res,403,"permission_error","Política de credencial inválida (clasificación).");return;}
+  if(credPol.dataClassification!==undefined&&clsRank[dataCls]>clsRank[String(credPol.dataClassification)]){anthropicError(res,403,"permission_error","La clasificación efectiva excede la autorizada para esta credencial de ejecución.");return;}
+  if(credPol.privacyPolicy!==undefined&&credPol.privacyPolicy!=="local"&&credPol.privacyPolicy!=="cloud"){anthropicError(res,403,"permission_error","Política de credencial inválida (privacidad).");return;}
+  if(credPol.privacyPolicy==="local"&&privacyEff!=="local"){anthropicError(res,403,"permission_error","La credencial exige tratamiento local y la ruta efectiva es cloud.");return;}
+  if(Array.isArray(credPol.allowedModels)&&credPol.allowedModels.length&&!credPol.allowedModels.includes(requested)){anthropicError(res,403,"permission_error","Modelo fuera del conjunto autorizado para esta credencial de ejecución.");return;}
+  if(credPol.maxTokens!==undefined&&(typeof credPol.maxTokens!=="number"||!Number.isSafeInteger(credPol.maxTokens)||credPol.maxTokens<0)){anthropicError(res,403,"permission_error","Política de credencial inválida (presupuesto).");return;}
+ }
  const hasTools=Array.isArray(body.tools)&&body.tools.length>0;
  // Estimación conservadora local de entrada: bytes UTF-8 de la solicitud
  // completa + margen fijo. Incluye system/tools/historial, no es un conteo
@@ -278,19 +393,23 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
  const inputEstimate=Buffer.byteLength(JSON.stringify(body),"utf8")+128;
  const reservedTokens=maxTokens+inputEstimate;
  if(!Number.isSafeInteger(reservedTokens)){anthropicError(res,400,"invalid_request_error","Reserva de tokens inválida.");return;}
- // Cadena de contingencia (profundidad ≤2), ANTES de responder.
+ // Cadena de contingencia (profundidad ≤2), ANTES de responder. Fase I §I.3:
+ // con credencial, la cadena se INTERSECA con su conjunto autorizado — un
+ // hijo jamás puede cambiar de modelo fuera de su autorización.
  const chain=[requested];let cur=requested;
  for(let i=0;i<2;i++){const nxt=FALLBACKS.get(cur);if(!nxt||chain.includes(nxt))break;chain.push(nxt);cur=nxt;}
+ if(credential&&Array.isArray(credPol.allowedModels)&&credPol.allowedModels.length){for(let i=chain.length-1;i>=0;i--)if(!credPol.allowedModels.includes(chain[i]))chain.splice(i,1);if(!chain.length)chain.push(requested);}
  let decisionId:number|null=null;
  if(db){
   try{
    const info=db.prepare("INSERT INTO router_decisions (thread_id,agent_id,harness,policy,selected_provider,selected_model,engine_fallback,snapshot_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)")
     .run(resolvedThreadId,agent,"claude",pref?.policy??"subscription+free",null,null,0,JSON.stringify({requested,chain,identity:{agent,runId,threadId:resolvedThreadId,boundToRegistry:db!==null,credentialPrefix:credential?credential.token_prefix:null},provenance:"gateway",budgetEstimate:{inputEstimate,outputLimit:maxTokens,reservedTokens,method:"utf8-json-bytes-plus-128-v1"},policy:pref?.policy??"subscription+free",dataClassification:dataCls,privacyRequired:privacyEff,hasPref:pref!==null,at:new Date().toISOString()}),new Date().toISOString());
    decisionId=Number(info.lastInsertRowid);
-   // C: reserva ÚNICA transaccional (router-guard), ANTES de invocar; el
-   // límite es el del pref persistido (0 = cero) o el tope por petición.
+   // C/I.3: reserva ÚNICA atómica combinada (pref persistido ∩ credencial
+   // efímera), ANTES de invocar. Sin doble reserva: esta es la única.
    const reserveLimit=pref?.budgetMax??MAX_TOKENS_REQ;
-   if(!dbPathGlobal||!routerReserve(dbPathGlobal,decisionId,resolvedThreadId,agent,reservedTokens,reserveLimit)){
+   const credLimit=credential&&typeof credPol.maxTokens==="number"?credPol.maxTokens:null;
+   if(!gatewayReserveAtomic(decisionId,resolvedThreadId,agent,reservedTokens,reserveLimit,credential?credential.token_prefix:null,credLimit)){
     recordAttempt(decisionId,requested.split("/")[0],requested.slice(requested.indexOf("/")+1),"budget-reserve-rejected",429);
     anthropicError(res,429,"rate_limit_error","Presupuesto del especialista excedido o inválido: reserva rechazada antes de invocar al proveedor.",{"retry-after":"60"});return;
    }
@@ -305,7 +424,7 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
  let activeAttempt:{providerId:string;modelId:string}|null=null;
  res.on("close",()=>{if(!res.writableEnded){clientClosed=true;currentAc?.abort();}});
  res.on("error",()=>{clientClosed=true;currentAc?.abort();});
- const settle=(usage:{inputTokens:number;outputTokens:number}|null)=>{
+ const settle=(usage:{inputTokens:number;outputTokens:number;[k:string]:unknown}|null)=>{
   if(dbPathGlobal&&decisionId!==null)routerSettle(dbPathGlobal,decisionId,usage); // null ⇒ settled_unknown (conservador, jamás 0)
  };
  try{
@@ -332,7 +451,8 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
     }else{
      let oaiMessages:Array<Record<string,unknown>>;let oaiTools:Array<Record<string,unknown>>|undefined;
      try{oaiMessages=translateMessages(body);oaiTools=translateTools(body);}catch(e){anthropicError(res,400,"invalid_request_error",e instanceof Error&&e.message==="orphan-tool-result"?"tool_result sin tool_use previo; el gateway no inventa llamadas.":"Solicitud no traducible.");return;}
-     const ub:Record<string,unknown>={model:upstreamModel,messages:oaiMessages,stream,...(oaiTools?{tools:oaiTools}:{})};
+     // Fase I §I.2: solicitar usage también en streaming (oficial OpenAI).
+     const ub:Record<string,unknown>={model:upstreamModel,messages:oaiMessages,stream,...(stream?{stream_options:{include_usage:true}}:{}),...(oaiTools?{tools:oaiTools}:{})};
      ub.max_tokens=maxTokens;
      up=await fetch(`${upstream.base}/chat/completions`,{method:"POST",signal:ac.signal,redirect:"error",headers:{"content-type":"application/json",...(key?{authorization:`Bearer ${key}`}:{})},body:JSON.stringify(ub)});
     }
@@ -353,17 +473,14 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
     return;
    }
    if(!up.ok){
-    clearTimeout(attemptTimer);activeTimer=null;
+    // Fase I §I.5: el deadline del intento SIGUE activo mientras se lee el
+    // cuerpo del error (acotado); solo se cancela tras leerlo/cancelarlo.
     const retryAfter=up.headers.get("retry-after");const retrySecs=retryAfter&&/^\d+$/.test(retryAfter)?Number(retryAfter):undefined;
     const kind=up.status===429?"http_429":up.status===401?"http_401":up.status===403?"http_403":up.status===404?"http_404":"http_5xx";
-    // Extracto del error upstream (diagnóstico Fase D): acotado y con la clave
-    // redactada si apareciera; jamás se devuelve al cliente ni se reintenta.
-    let upstreamError:string|undefined;
-    try{
-     const txt=await up.text();
-     if(txt){const clean=key?txt.split(key).join("[redacted]"):txt;upstreamError=clean.slice(0,300);}
-    }catch{}
-    recordAttempt(decisionId,providerId,upstreamModel,kind,up.status,retrySecs,upstreamError?{upstreamError}:undefined);
+    let upstreamError:Record<string,unknown>|undefined;
+    try{const txt=await readBoundedErrorText(up);if(txt)upstreamError=structuredUpstreamError(txt,key,up.status);}catch{}
+    clearTimeout(attemptTimer);activeTimer=null;
+    recordAttempt(decisionId,providerId,upstreamModel,kind,up.status,retrySecs,upstreamError);
     if(up.status===429)setProviderCooldown(providerId,retrySecs??300); // cuota compartida: bloquear el proveedor entero
     lastStatus=up.status===429?429:502;
     lastKind=up.status===429?"rate_limit_error":up.status===401||up.status===403?"permission_error":up.status===404?"not_found_error":"api_error";
@@ -380,102 +497,129 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
      const text=await up.text();
      let parsed:Record<string,unknown>|null=null;try{parsed=JSON.parse(text) as Record<string,unknown>;}catch{}
      if(!parsed||parsed.type==="error"||!Array.isArray(parsed.content)){recordAttempt(decisionId,providerId,upstreamModel,"invalid-upstream-response",502);settle(null);anthropicError(res,502,"api_error","Respuesta Anthropic inválida o incompleta.");return;}
-     const u=(parsed?.usage??{}) as {input_tokens?:unknown;output_tokens?:unknown};
-     const knownU=typeof u.input_tokens==="number"&&typeof u.output_tokens==="number";
-     settle(knownU?{inputTokens:u.input_tokens as number,outputTokens:u.output_tokens as number}:null);
+     // Fase I §I.1: identidad auténtica ANTES de entregar contenido (incl.
+     // tool_use). Ausente/incorrecta ⇒ error; jamás se presenta `requested`
+     // como si el proveedor lo hubiera ejecutado.
      const observedModel=typeof parsed?.model==="string"?parsed.model:null;
-     recordAttempt(decisionId,providerId,upstreamModel,"success",200,undefined,{observedModel,identityKnown:observedModel!==null,usageKnown:knownU,fallbackIndex:idx});
-     res.writeHead(200,{"content-type":"application/json","x-factory-usage-known":String(knownU),...(observedModel?{"x-factory-observed-model":observedModel}:{})});res.end(text);return;
+     if(!identityMatchesAttempt(providerId,upstreamModel,observedModel)){
+      recordAttempt(decisionId,providerId,upstreamModel,observedModel===null?"identity-unknown":"identity-mismatch",502,undefined,{observedModel,identityKnown:false,fallbackIndex:idx});
+      settle(null);anthropicError(res,502,"api_error","Identidad del modelo upstream ausente o distinta de la autorizada; contenido no entregado.");return;
+     }
+     const u=(parsed?.usage??{}) as {input_tokens?:unknown;output_tokens?:unknown};
+     const vt=validUsageNums(u.input_tokens,u.output_tokens);
+     // Fase I §I.2: usage desconocido jamás equivale a 0 ante el cliente:
+     // la petición se declara fallida (settled_unknown en el ledger).
+     if(!vt){recordAttempt(decisionId,providerId,upstreamModel,"usage-unknown",502,undefined,{observedModel,identityKnown:true,usageKnown:false,fallbackIndex:idx});settle(null);anthropicError(res,502,"api_error","El proveedor omitió el consumo (usage): resultado no declarado conocido ni cero.");return;}
+     settle({...vt,...cacheNums(u as Record<string,unknown>)});
+     recordAttempt(decisionId,providerId,upstreamModel,"success",200,undefined,{observedModel,identityKnown:true,usageKnown:true,fallbackIndex:idx});
+     res.writeHead(200,{"content-type":"application/json","x-factory-usage-known":"true","x-factory-observed-model":observedModel});res.end(text);return;
     }
-    res.writeHead(200,{"content-type":"text/event-stream","cache-control":"no-cache"});
+    // Fase I §I.1/I.2 (streaming Anthropic): se BUFFERIZA la respuesta
+    // completa (acotada) y se valida identidad+usage ANTES de entregar un
+    // solo byte al cliente — ningún tool_use llega de una respuesta cuya
+    // identidad no fue validada. El deadline del intento sigue activo.
     const reader=up.body?.getReader();if(!reader)throw Error("no-body");
-    const decoder=new TextDecoder();let pending="";let inputTokens:number|null=null,outputTokens:number|null=null,observedModel:string|null=null,stopped=false;
-    const readUsage=(v:unknown)=>{
-     if(!v||typeof v!=="object")return;
-     const u=v as {input_tokens?:unknown;output_tokens?:unknown};
-     if(typeof u.input_tokens==="number"&&Number.isSafeInteger(u.input_tokens)&&u.input_tokens>=0)inputTokens=u.input_tokens;
-     if(typeof u.output_tokens==="number"&&Number.isSafeInteger(u.output_tokens)&&u.output_tokens>=0)outputTokens=u.output_tokens;
-    };
-    const parseLine=(line:string)=>{
-     if(!line.startsWith("data:"))return;
-     const data=line.slice(5).trim();if(!data||data==="[DONE]")return;
+    const chunks:Buffer[]=[];let totalBytes=0;
+    for(;;){const {done,value}=await reader.read();if(done)break;totalBytes+=value.byteLength;if(totalBytes>8_388_608)throw Error("upstream-stream-too-large");chunks.push(Buffer.from(value));}
+    const raw=Buffer.concat(chunks);const textAll=raw.toString("utf8");
+    let inputTokensRaw:unknown=null,outputTokensRaw:unknown=null,cacheExtra:Record<string,number>={},observedModel:string|null=null,stopped=false;const observedModels=new Set<string>();
+    for(const line of textAll.split("\n")){
+     const t=line.trimEnd();if(!t.startsWith("data:"))continue;
+     const data=t.slice(5).trim();if(!data||data==="[DONE]")continue;
      const ev=JSON.parse(data) as Record<string,unknown>;
      if(ev.type==="error")throw Error("upstream-stream-error");
      if(ev.type==="message_start"&&ev.message&&typeof ev.message==="object"){
-      const msg=ev.message as Record<string,unknown>;if(typeof msg.model==="string")observedModel=msg.model;readUsage(msg.usage);
+      const msg=ev.message as Record<string,unknown>;if(typeof msg.model==="string"){observedModel=msg.model;observedModels.add(msg.model);}
+      const u=(msg.usage??{}) as Record<string,unknown>;inputTokensRaw=u.input_tokens??inputTokensRaw;cacheExtra={...cacheExtra,...cacheNums(u)};
      }
-     if(ev.type==="message_delta")readUsage(ev.usage);
+     if(ev.type==="message_delta"&&ev.usage&&typeof ev.usage==="object"){const u=ev.usage as Record<string,unknown>;outputTokensRaw=u.output_tokens??outputTokensRaw;cacheExtra={...cacheExtra,...cacheNums(u)};}
      if(ev.type==="message_stop")stopped=true;
-    };
-    for(;;){
-     const {done,value}=await reader.read();if(done)break;
-     pending+=decoder.decode(value,{stream:true});let i:number;
-     while((i=pending.indexOf("\n"))>=0){parseLine(pending.slice(0,i).trimEnd());pending=pending.slice(i+1);}
-     if(pending.length>MAX_BODY)throw Error("upstream-stream-event-too-large");
-     res.write(value);
     }
-    pending+=decoder.decode();if(pending.trim())parseLine(pending.trimEnd());
     if(!stopped)throw Error("upstream-stream-incomplete");
-    const usage=inputTokens!==null&&outputTokens!==null?{inputTokens,outputTokens}:null;
-    settle(usage);
-    recordAttempt(decisionId,providerId,upstreamModel,"success",200,undefined,{observedModel,identityKnown:observedModel!==null,usageKnown:usage!==null,fallbackIndex:idx});
-    res.end();return;
+    if(observedModels.size!==1||!identityMatchesAttempt(providerId,upstreamModel,observedModel)){
+     recordAttempt(decisionId,providerId,upstreamModel,observedModel===null?"identity-unknown":"identity-mismatch",502,undefined,{observedModel,observedModels:[...observedModels],identityKnown:false,fallbackIndex:idx});
+     settle(null);anthropicError(res,502,"api_error","Identidad del modelo upstream ausente o distinta de la autorizada; contenido no entregado.");return;
+    }
+    const vt=validUsageNums(inputTokensRaw,outputTokensRaw);
+    if(!vt){recordAttempt(decisionId,providerId,upstreamModel,"usage-unknown",502,undefined,{observedModel,identityKnown:true,usageKnown:false,fallbackIndex:idx});settle(null);anthropicError(res,502,"api_error","El proveedor omitió el consumo (usage) en streaming: resultado no declarado conocido ni cero.");return;}
+    settle({...vt,...cacheExtra});
+    recordAttempt(decisionId,providerId,upstreamModel,"success",200,undefined,{observedModel,identityKnown:true,usageKnown:true,fallbackIndex:idx});
+    res.writeHead(200,{"content-type":"text/event-stream","cache-control":"no-cache","x-factory-usage-known":"true","x-factory-observed-model":observedModel});res.write(raw);res.end();return;
    }
    if(!stream){
     let data:Record<string,unknown>;
     try{data=JSON.parse(await up.text()) as Record<string,unknown>;}catch{anthropicError(res,502,"api_error","Respuesta upstream no JSON.");settle(null);return;}
     const choice=((data.choices??[]) as Array<Record<string,unknown>>)[0];
     if(!choice){anthropicError(res,502,"api_error","Respuesta upstream sin choices.");settle(null);return;}
+    // Fase I §I.1/I.2: identidad observada manda (jamás `requested`); usage
+    // desconocido ⇒ error, nunca 0/0 fabricado ante el cliente.
+    const observedModel=typeof data.model==="string"?data.model:null;
+    if(!identityMatchesAttempt(providerId,upstreamModel,observedModel)){
+     recordAttempt(decisionId,providerId,upstreamModel,observedModel===null?"identity-unknown":"identity-mismatch",502,undefined,{observedModel,identityKnown:false,fallbackIndex:idx});
+     settle(null);anthropicError(res,502,"api_error","Identidad del modelo upstream ausente o distinta de la autorizada; contenido no entregado.");return;
+    }
+    const usage=(data.usage??{}) as {prompt_tokens?:unknown;completion_tokens?:unknown;prompt_tokens_details?:unknown;completion_tokens_details?:unknown};
+    const vt=validUsageNums(usage.prompt_tokens,usage.completion_tokens);
+    if(!vt){recordAttempt(decisionId,providerId,upstreamModel,"usage-unknown",502,undefined,{observedModel,identityKnown:true,usageKnown:false,fallbackIndex:idx});settle(null);anthropicError(res,502,"api_error","El proveedor omitió el consumo (usage): resultado no declarado conocido ni cero.");return;}
     try{
      const {content,stopReason}=toAnthropicContent(choice);
-     const usage=(data.usage??{}) as {prompt_tokens?:unknown;completion_tokens?:unknown};
-     const known=typeof usage.prompt_tokens==="number"&&typeof usage.completion_tokens==="number";
-     settle(known?{inputTokens:usage.prompt_tokens as number,outputTokens:usage.completion_tokens as number}:null);
-     const observedModel=typeof data.model==="string"?data.model:null;
-     recordAttempt(decisionId,providerId,upstreamModel,"success",200,undefined,{observedModel,identityKnown:observedModel!==null,usageKnown:known,fallbackIndex:idx});
-     res.writeHead(200,{"content-type":"application/json","x-factory-usage-known":String(known),...(observedModel?{"x-factory-observed-model":observedModel}:{})});
-     res.end(JSON.stringify({id:"msg_"+Math.random().toString(36).slice(2,14),type:"message",role:"assistant",model:requested,content,stop_reason:stopReason,usage:{input_tokens:known?(usage.prompt_tokens as number):0,output_tokens:known?(usage.completion_tokens as number):0}}));
+     settle({...vt});
+     recordAttempt(decisionId,providerId,upstreamModel,"success",200,undefined,{observedModel,identityKnown:true,usageKnown:true,fallbackIndex:idx});
+     res.writeHead(200,{"content-type":"application/json","x-factory-usage-known":"true","x-factory-observed-model":observedModel});
+     res.end(JSON.stringify({id:"msg_"+Math.random().toString(36).slice(2,14),type:"message",role:"assistant",model:observedModel,content,stop_reason:stopReason,usage:{input_tokens:vt.inputTokens,output_tokens:vt.outputTokens}}));
     }catch{anthropicError(res,502,"api_error","Tool-call upstream inválido; no se inventa contenido ejecutable.");settle(null);}
     return;
    }
-   // Stream OpenAI→Anthropic (una sola petición, sin cambio de modelo a mitad).
-   res.writeHead(200,{"content-type":"text/event-stream","cache-control":"no-cache"});
+   // Fase I §I.1/I.2 (streaming OpenAI→Anthropic): BUFFERIZAR y validar
+   // identidad única + usage real ANTES de sintetizar evento alguno. Nada
+   // fabricado: message_start lleva el modelo observado y el input real.
    const msgId="msg_"+Math.random().toString(36).slice(2,14);
-   const sendEv=(ev:string,obj:unknown)=>{if(!res.writableEnded)res.write(`event: ${ev}\ndata: ${JSON.stringify(obj)}\n\n`);};
-   sendEv("message_start",{type:"message_start",message:{id:msgId,type:"message",role:"assistant",model:requested,content:[],stop_reason:null,usage:{input_tokens:0,output_tokens:0}}});
-   sendEv("content_block_start",{type:"content_block_start",index:0,content_block:{type:"text",text:""}});
-   let stopReason="end_turn";let finished=false;let inTok:number|null=null,outTok:number|null=null;let observedModel:string|null=null;
+   let stopReason="end_turn";let finished=false;let inTokRaw:unknown=null,outTokRaw:unknown=null;let observedModel:string|null=null;
+   const observedModels=new Set<string>();const textFragments:string[]=[];
    const toolAcc=new Map<number,{id:string;name:string;args:string}>();
-   try{
+   {
     const reader=up.body?.getReader();if(!reader)throw Error("no-body");
-    const dec=new TextDecoder();let buf="";
+    const dec=new TextDecoder();let buf="";let totalBytes=0;
     const handleChunk=(chunk:Record<string,unknown>)=>{
-     if(typeof chunk.model==="string")observedModel=chunk.model;
-     if(chunk.usage&&typeof chunk.usage==="object"){const u=chunk.usage as {prompt_tokens?:unknown;completion_tokens?:unknown};if(typeof u.prompt_tokens==="number")inTok=u.prompt_tokens;if(typeof u.completion_tokens==="number")outTok=u.completion_tokens;}
+     if(typeof chunk.model==="string"&&chunk.model){observedModel=chunk.model;observedModels.add(chunk.model);}
+     if(chunk.usage&&typeof chunk.usage==="object"){const u=chunk.usage as {prompt_tokens?:unknown;completion_tokens?:unknown};if(u.prompt_tokens!==undefined)inTokRaw=u.prompt_tokens;if(u.completion_tokens!==undefined)outTokRaw=u.completion_tokens;}
      const choice=((chunk.choices??[]) as Array<Record<string,unknown>>)[0];if(!choice)return;
      const delta=(choice.delta??{}) as {content?:unknown;tool_calls?:Array<Record<string,unknown>>};
-     if(typeof delta.content==="string"&&delta.content)sendEv("content_block_delta",{type:"content_block_delta",index:0,delta:{type:"text_delta",text:delta.content}});
+     if(typeof delta.content==="string"&&delta.content)textFragments.push(delta.content);
      for(const tc of delta.tool_calls??[]){const i=Number(tc.index??0);const fn=(tc.function??{}) as {name?:string;arguments?:string};const c0=toolAcc.get(i)??{id:"",name:"",args:""};if(tc.id)c0.id=String(tc.id);if(fn.name)c0.name+=fn.name;if(fn.arguments)c0.args+=fn.arguments;toolAcc.set(i,c0);}
      if(choice.finish_reason)finished=true;
      if(choice.finish_reason==="tool_calls")stopReason="tool_use";else if(choice.finish_reason==="length")stopReason="max_tokens";else if(choice.finish_reason)stopReason="end_turn";
     };
-    for(;;){const {done,value}=await reader.read();if(done)break;buf+=dec.decode(value,{stream:true});let i:number;while((i=buf.indexOf("\n"))>=0){const line=buf.slice(0,i).trim();buf=buf.slice(i+1);if(line.startsWith("data:")){const pl=line.slice(5).trim();if(pl&&pl!=="[DONE]")handleChunk(JSON.parse(pl) as Record<string,unknown>);}}}
+    for(;;){const {done,value}=await reader.read();if(done)break;totalBytes+=value.byteLength;if(totalBytes>8_388_608)throw Error("upstream-stream-too-large");buf+=dec.decode(value,{stream:true});let i:number;while((i=buf.indexOf("\n"))>=0){const line=buf.slice(0,i).trim();buf=buf.slice(i+1);if(line.startsWith("data:")){const pl=line.slice(5).trim();if(pl&&pl!=="[DONE]")handleChunk(JSON.parse(pl) as Record<string,unknown>);}}}
     if(buf.trim().startsWith("data:")){const pl=buf.trim().slice(5).trim();if(pl&&pl!=="[DONE]")handleChunk(JSON.parse(pl) as Record<string,unknown>);}
-   }catch(e){throw e;}
+   }
    if(!finished)throw Error("upstream-stream-incomplete");
+   if(observedModels.size!==1||!identityMatchesAttempt(providerId,upstreamModel,observedModel)){
+    recordAttempt(decisionId,providerId,upstreamModel,observedModel===null?"identity-unknown":"identity-mismatch",502,undefined,{observedModel,observedModels:[...observedModels],identityKnown:false,fallbackIndex:idx});
+    settle(null);anthropicError(res,502,"api_error","Identidad del modelo upstream ausente o distinta de la autorizada; contenido no entregado.");return;
+   }
+   const vtS=validUsageNums(inTokRaw,outTokRaw);
+   if(!vtS){recordAttempt(decisionId,providerId,upstreamModel,"usage-unknown",502,undefined,{observedModel,identityKnown:true,usageKnown:false,fallbackIndex:idx});settle(null);anthropicError(res,502,"api_error","El proveedor omitió el consumo (usage) en streaming: resultado no declarado conocido ni cero.");return;}
+   if(toolAcc.size)stopReason="tool_use";
+   // Validar argumentos de herramientas ANTES de emitir evento alguno.
+   const parsedTools:Array<{id:string;name:string;args:string;input:unknown}> = [];
+   for(const [,tc] of [...toolAcc.entries()].sort((a,b)=>a[0]-b[0])){let input:unknown;try{input=JSON.parse(tc.args||"{}");}catch{recordAttempt(decisionId,providerId,upstreamModel,"invalid-upstream-tool-arguments",502,undefined,{observedModel,identityKnown:true,fallbackIndex:idx});settle(null);anthropicError(res,502,"api_error","Tool-call upstream inválido; no se inventa contenido ejecutable.");return;}parsedTools.push({id:tc.id,name:tc.name,args:tc.args,input});}
+   res.writeHead(200,{"content-type":"text/event-stream","cache-control":"no-cache","x-factory-usage-known":"true","x-factory-observed-model":observedModel});
+   const sendEv=(ev:string,obj:unknown)=>{if(!res.writableEnded)res.write(`event: ${ev}\ndata: ${JSON.stringify(obj)}\n\n`);};
+   sendEv("message_start",{type:"message_start",message:{id:msgId,type:"message",role:"assistant",model:observedModel,content:[],stop_reason:null,usage:{input_tokens:vtS.inputTokens,output_tokens:0}}});
+   sendEv("content_block_start",{type:"content_block_start",index:0,content_block:{type:"text",text:""}});
+   for(const frag of textFragments)sendEv("content_block_delta",{type:"content_block_delta",index:0,delta:{type:"text_delta",text:frag}});
    sendEv("content_block_stop",{type:"content_block_stop",index:0});
    let bi=1;
-   for(const [,tc] of [...toolAcc.entries()].sort((a,b)=>a[0]-b[0])){
-    let input:unknown;try{input=JSON.parse(tc.args||"{}");}catch{throw Error("invalid-upstream-tool-arguments");}
-    sendEv("content_block_start",{type:"content_block_start",index:bi,content_block:{type:"tool_use",id:tc.id,name:tc.name,input}});
+   for(const tc of parsedTools){
+    sendEv("content_block_start",{type:"content_block_start",index:bi,content_block:{type:"tool_use",id:tc.id,name:tc.name,input:tc.input}});
     sendEv("content_block_delta",{type:"content_block_delta",index:bi,delta:{type:"input_json_delta",partial_json:tc.args}});
     sendEv("content_block_stop",{type:"content_block_stop",index:bi});bi++;
    }
-   if(toolAcc.size)stopReason="tool_use";
-   sendEv("message_delta",{type:"message_delta",delta:{stop_reason:stopReason},usage:{output_tokens:outTok??0,input_tokens:inTok??0,factory_usage_known:inTok!==null&&outTok!==null}});
+   sendEv("message_delta",{type:"message_delta",delta:{stop_reason:stopReason},usage:{output_tokens:vtS.outputTokens,input_tokens:vtS.inputTokens}});
    sendEv("message_stop",{type:"message_stop"});
-   settle(inTok!==null&&outTok!==null?{inputTokens:inTok,outputTokens:outTok}:null);
-   recordAttempt(decisionId,providerId,upstreamModel,"success",200,undefined,{observedModel,identityKnown:observedModel!==null,usageKnown:inTok!==null&&outTok!==null,fallbackIndex:idx});
+   settle({...vtS});
+   recordAttempt(decisionId,providerId,upstreamModel,"success",200,undefined,{observedModel,identityKnown:true,usageKnown:true,fallbackIndex:idx});
    res.end();return;
   }
   settle(null);

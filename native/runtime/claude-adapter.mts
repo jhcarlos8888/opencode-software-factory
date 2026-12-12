@@ -40,7 +40,8 @@ export interface ClaudeNativeResult{
  text:string;
  requestedModelId:string;
  observedModelId:string|null;              // jamás fabricado desde requested
- usage:{inputTokens:number|null;outputTokens:number|null}|null;
+ observedModelIds:string[];                // TODAS las identidades observadas por turno (Fase I §I.1)
+ usage:{inputTokens:number|null;outputTokens:number|null;cacheReadTokens?:number|null;cacheCreationTokens?:number|null}|null;
  usageKnown:boolean;
  sessionId:string|null; events:string[];
  modelId:string;                            // = requested (compat. con invocadores)
@@ -79,7 +80,8 @@ export async function runClaudeNative(req:ClaudeNativeRequest,queryFn?:ClaudeQue
    if(!gatewayEnvPresent())throw Error("claude_gateway_required: la ruta SDK productiva exige ANTHROPIC_BASE_URL loopback del gateway FAMR y credencial efímera de ejecución; ruta directa bloqueada.");
    const prompt=(r.handoffs?.length?("HANDOFFS:\n"+r.handoffs.join("\n---\n")+"\n\n"):"")+r.prompt;
    let text="",sessionId:string|null=null,observedModelId:string|null=null;
-   const events:string[]=[];const toolsUsed:string[]=[];
+   const events:string[]=[];const toolsUsed:string[]=[];const observedModelIds:string[]=[];
+   const noteModel=(m:unknown)=>{if(typeof m==="string"&&m){observedModelId=m;if(!observedModelIds.includes(m))observedModelIds.push(m);}};
    // Uso agregado: el resultado final del SDK (type=result) manda si trae
    // usage total; en su defecto se SUMAN los mensajes (input de cada
    // message_start + output final de cada message_delta). Sobrescribir por
@@ -99,8 +101,8 @@ export async function runClaudeNative(req:ClaudeNativeRequest,queryFn?:ClaudeQue
     events.push(String(msg.type??"message"));
     if(typeof msg.session_id==="string")sessionId=msg.session_id;
     if(typeof msg.sessionId==="string")sessionId=msg.sessionId;
-    const inner=(msg.message&&typeof msg.message==="object"?msg.message:{} ) as {model?:unknown;content?:unknown;usage?:{input_tokens?:unknown;output_tokens?:unknown}};
-    if(typeof inner.model==="string")observedModelId=inner.model;
+    const inner=(msg.message&&typeof msg.message==="object"?msg.message:{} ) as {model?:unknown;content?:unknown;usage?:{input_tokens?:unknown;output_tokens?:unknown;cache_read_input_tokens?:unknown;cache_creation_input_tokens?:unknown}};
+    noteModel(inner.model);
     if(Array.isArray(inner.content))for(const b of inner.content){
      if(b&&typeof b==="object"){
       const bb=b as {type?:string;text?:string;name?:string};
@@ -111,14 +113,21 @@ export async function runClaudeNative(req:ClaudeNativeRequest,queryFn?:ClaudeQue
     if(msg.type==="message_start"&&inner.usage){curIn=num(inner.usage.input_tokens);curOut=num(inner.usage.output_tokens)??0;}
     if(msg.type==="message_delta"){const d=(msg as {usage?:{output_tokens?:unknown}}).usage;const o=d?num(d.output_tokens):null;if(o!==null)curOut=o;}
     if(msg.type==="message_stop"){if(curIn!==null||curOut>0){sumIn+=curIn??0;sumOut+=curOut;sawUsage=true;}curIn=null;curOut=0;}
-    const topUsage=(msg as {usage?:{input_tokens?:unknown;output_tokens?:unknown}}).usage;
-    if(msg.type==="result"&&topUsage){resultUsage={inputTokens:num(topUsage.input_tokens),outputTokens:num(topUsage.output_tokens)};}
-    else if(msg.type==="result"&&sawUsage){resultUsage={inputTokens:sumIn,outputTokens:sumOut};}
-    if(typeof (msg as {model?:unknown}).model==="string"&&(msg as {model?:unknown}).model)observedModelId=String((msg as {model?:unknown}).model);
+    const topUsage=(msg as {usage?:{input_tokens?:unknown;output_tokens?:unknown;cache_read_input_tokens?:unknown;cache_creation_input_tokens?:unknown}}).usage;
+    // Fase I §I.2: el cierre del SDK debe ser un RESULTADO EXITOSO tipado.
+    // Un error del SDK que contenga texto/sesión/métricas jamás es éxito.
+    if(msg.type==="result"){
+     const subtype=(msg as {subtype?:unknown}).subtype;
+     const isErr=(msg as {is_error?:unknown}).is_error;
+     if(subtype!=="success"||isErr===true)throw Error("sdk_result_not_success: subtype="+String(subtype)+" is_error="+String(isErr));
+     if(topUsage){resultUsage={inputTokens:num(topUsage.input_tokens),outputTokens:num(topUsage.output_tokens),cacheReadTokens:num(topUsage.cache_read_input_tokens),cacheCreationTokens:num(topUsage.cache_creation_input_tokens)};}
+     else if(sawUsage){resultUsage={inputTokens:sumIn,outputTokens:sumOut};}
+    }
+    noteModel((msg as {model?:unknown}).model);
    }
    if(ac.signal.aborted)throw cancelledError();
    const usage=resultUsage??(sawUsage?{inputTokens:sumIn,outputTokens:sumOut}:null);
-   return {text,usage,sessionId,events,observedModelId,toolsUsed};
+   return {text,usage,sessionId,events,observedModelId,observedModelIds,toolsUsed};
   };
  }
  try{
@@ -133,12 +142,15 @@ export async function runClaudeNative(req:ClaudeNativeRequest,queryFn?:ClaudeQue
   const rogue=usedNow.filter(t=>!tools.includes(t));
   if(rogue.length)throw Error("tool_not_authorized: "+rogue.join(","));
   const usageRaw=out.usage??null;
-  const usage=usageRaw?{inputTokens:typeof usageRaw.inputTokens==="number"?usageRaw.inputTokens:null,outputTokens:typeof usageRaw.outputTokens==="number"?usageRaw.outputTokens:null}:null;
+  const okNum=(v:unknown):number|null=>typeof v==="number"&&Number.isSafeInteger(v)&&v>=0?v:null;
+  const usage=usageRaw?{inputTokens:okNum(usageRaw.inputTokens),outputTokens:okNum(usageRaw.outputTokens),cacheReadTokens:okNum(usageRaw.cacheReadTokens),cacheCreationTokens:okNum(usageRaw.cacheCreationTokens)}:null;
   const usageKnown=usage!==null&&usage.inputTokens!==null&&usage.outputTokens!==null;
+  const observedIds=Array.isArray(out.observedModelIds)?out.observedModelIds.map(String).filter(Boolean):(typeof out.observedModelId==="string"&&out.observedModelId?[out.observedModelId]:[]);
   return {
    text:out.text, usage, usageKnown,
    requestedModelId:req.modelId,
-   observedModelId:typeof out.observedModelId==="string"?out.observedModelId:null,
+   observedModelId:typeof out.observedModelId==="string"?out.observedModelId:(observedIds.length?observedIds[observedIds.length-1]:null),
+   observedModelIds:observedIds,
    sessionId:typeof out.sessionId==="string"?out.sessionId:null,
    events:Array.isArray(out.events)?out.events.map(String):[],
    modelId:req.modelId, engine:"claude", provenance:"runtime",

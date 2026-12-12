@@ -836,11 +836,11 @@ class Pilot(unittest.TestCase):
                             self.send_response(429); self.send_header("retry-after","7"); self.end_headers(); self.wfile.write(b'{"error":"slow"}'); return
                         if body.get("stream"):
                             self.send_response(200); self.send_header("content-type","text/event-stream"); self.end_headers()
-                            for chunk in [{"choices":[{"delta":{"content":"hola "}}]},{"choices":[{"delta":{"content":"mundo"}}]},{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}]:
+                            for chunk in [{"model":body.get("model"),"choices":[{"delta":{"content":"hola "}}]},{"model":body.get("model"),"choices":[{"delta":{"content":"mundo"}}]},{"model":body.get("model"),"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}]:
                                 self.wfile.write(("data: "+json.dumps(chunk)+"\n\n").encode())
                             self.wfile.write(b"data: [DONE]\n\n"); return
                         self.send_response(200); self.send_header("content-type","application/json"); self.end_headers()
-                        msg={"choices":[{"message":{"content":"respuesta upstream","tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"README.md\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":11,"completion_tokens":7}}
+                        msg={"model":body.get("model"),"choices":[{"message":{"content":"respuesta upstream","tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"README.md\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":11,"completion_tokens":7}}
                         self.wfile.write(json.dumps(msg).encode())
                 return Up
             upa=QuietSrv(("127.0.0.1",0),make_up("a")); upaport=upa.server_address[1]
@@ -914,7 +914,7 @@ class Pilot(unittest.TestCase):
                 # Failover ANTES de responder: groq 429 ⇒ NVIDIA sirve; BD registra intento+decisión+reserva
                 hits_a_before=hits["a"]
                 code,_,body=gwreq("/v1/messages",{"model":"groq/rate-model","messages":[{"role":"user","content":"hola"}]})
-                self.assertEqual(code,200,body); self.assertEqual(json.loads(body)["model"],"groq/rate-model")
+                self.assertEqual(code,200,body); self.assertEqual(json.loads(body)["model"],"z-ai/glm-5.3-flash")  # identidad EFECTIVA del fallback, jamás fabricada desde requested
                 c=sqlite3.connect(os.path.join(dbdir,"control-center.sqlite"))
                 atts=c.execute("SELECT provider_id,error_kind,http_status FROM router_attempts").fetchall()
                 cds=c.execute("SELECT provider_id FROM router_provider_cooldowns").fetchall()
@@ -1347,8 +1347,8 @@ console.log(JSON.stringify(out));
                             self.send_response(429); self.send_header("retry-after","7"); self.end_headers(); self.wfile.write(b'{"e":1}'); return
                         self.send_response(200); self.send_header("content-type","application/json"); self.end_headers()
                         if "nousage" in model:
-                            self.wfile.write(json.dumps({"choices":[{"message":{"content":"x"},"finish_reason":"stop"}]}).encode()); return
-                        self.wfile.write(json.dumps({"model":"observed-model-x","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3}}).encode())
+                            self.wfile.write(json.dumps({"model":model,"choices":[{"message":{"content":"x"},"finish_reason":"stop"}]}).encode()); return
+                        self.wfile.write(json.dumps({"model":model,"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3}}).encode())
                 return Up
             upa=QuietSrv(("127.0.0.1",0),make_up("a")); upaport=upa.server_address[1]
             upb=QuietSrv(("127.0.0.1",0),make_up("b")); upbport=upb.server_address[1]
@@ -1406,15 +1406,16 @@ console.log(JSON.stringify(out));
                 c=sqlite3.connect(dbp); c.execute("UPDATE router_provider_cooldowns SET cooldown_until='2020-01-01T00:00:00Z'"); c.commit(); c.close()
                 code,_,body=req("/v1/messages",{"model":"groq/openai/gpt-oss-120b","messages":[{"role":"user","content":"hola"}]},{"x-factory-agent":"gateway","x-factory-run-id":"run-quota"})
                 self.assertEqual(code,200,body)
-                # G8+G11 consumo e identidad desconocidos: reserva conservadora, jamás 0
+                # G8+G11 (Fase I): consumo desconocido jamás equivale a 0 ante el
+                # cliente: el gateway responde error y liquida settled_unknown.
                 code,hdrs,body=req("/v1/messages",{"model":"groq/nousage-model","messages":[{"role":"user","content":"hola"}]},{"x-factory-agent":"gateway","x-factory-run-id":"run-nousage"})
-                self.assertEqual(code,200,body); self.assertEqual(hdrs.get("X-Factory-Usage-Known") or hdrs.get("x-factory-usage-known"),"false")
+                self.assertEqual(code,502,body)
                 c=sqlite3.connect(dbp)
                 st=c.execute("SELECT state FROM router_budget_reservations WHERE thread_id='run-nousage'").fetchone()
-                att=c.execute("SELECT consumption_json FROM router_attempts WHERE error_kind='success' ORDER BY id DESC LIMIT 1").fetchone()
+                att=c.execute("SELECT consumption_json FROM router_attempts WHERE error_kind='usage-unknown' ORDER BY id DESC LIMIT 1").fetchone()
                 c.close()
                 self.assertEqual(st[0],"settled_unknown")
-                self.assertFalse(json.loads(att[0])["identityKnown"]); self.assertFalse(json.loads(att[0])["usageKnown"])
+                self.assertTrue(json.loads(att[0])["identityKnown"]); self.assertFalse(json.loads(att[0])["usageKnown"])
                 # G10 fallback contrario a la pref persistida (free-only vs modelo suscripción)
                 before_b=hits["b"]
                 code,_,body=req("/v1/messages",{"model":"groq/rate-model","max_tokens":100,"messages":[{"role":"user","content":"hola"}]},{"x-factory-agent":"builder","x-factory-run-id":"run-pref"})
@@ -1478,7 +1479,7 @@ console.log(JSON.stringify(out));
                     self.wfile.write(b'{"type":"message","model":"complete","content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":5,"output_tokens":2}}');return
                 def event(x):
                     self.wfile.write(("data: "+json.dumps(x)+"\n\n").encode());self.wfile.flush()
-                event({"type":"message_start","message":{"model":"observed-complete","usage":{"input_tokens":123,"output_tokens":0}}})
+                event({"type":"message_start","message":{"model":"complete","usage":{"input_tokens":123,"output_tokens":0}}})
                 event({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})
                 event({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"*7000}})
                 if m=="partial":return
@@ -1522,7 +1523,7 @@ console.log(JSON.stringify(out));
                     with _conn(db) as c:
                         receipt=json.loads(c.execute("SELECT consumption_json FROM router_attempts WHERE error_kind='success' ORDER BY id DESC LIMIT 1").fetchone()[0])
                         usage=json.loads(c.execute("SELECT consumption_json FROM router_budget_reservations ORDER BY decision_id DESC LIMIT 1").fetchone()[0])
-                    self.assertEqual(receipt["observedModel"],"observed-complete");self.assertTrue(receipt["usageKnown"])
+                    self.assertEqual(receipt["observedModel"],"complete");self.assertTrue(receipt["usageKnown"])
                     self.assertEqual(usage,{"inputTokens":123,"outputTokens":321})
                     status,_=request("ambiguous");self.assertEqual(status,502);self.assertEqual(hits["secondary"],0)
                     start=time.monotonic();status,_=request("stall")
@@ -1576,6 +1577,177 @@ console.log(JSON.stringify(out));
                     if gw.stdout:gw.stdout.close()
         finally:
             for server in (a,b):server.shutdown();server.server_close()
+
+    def test_faseI_gateway_identity_and_usage_both_protocols(self):
+        # Fase I §I.1/§I.2: identidad upstream distinta/ausente y usage omitido
+        # jamás producen 200 ni contenido (tool_use incluido), en ambos
+        # protocolos y modalidades; la contingencia válida sí pasa.
+        import urllib.request,urllib.error,threading
+        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        class QuietSrv(ThreadingHTTPServer):
+            def handle_error(self,*args): pass
+        hits={}
+        def anthropic_handler(self):
+            b=json.loads(self.rfile.read(int(self.headers["content-length"]))); m=b["model"]; hits[m]=hits.get(m,0)+1
+            observed={"wrong":"someone-else","noid":None}.get(m,m)
+            usage={} if m=="nousage" else {"input_tokens":9,"output_tokens":4}
+            if b.get("stream"):
+                self.send_response(200);self.send_header("content-type","text/event-stream");self.end_headers()
+                def ev(x): self.wfile.write(("data: "+json.dumps(x)+"\n\n").encode());self.wfile.flush()
+                msg={"id":"m1","type":"message","role":"assistant","content":[],"stop_reason":None,"usage":usage}
+                if observed is not None: msg["model"]=observed
+                ev({"type":"message_start","message":msg})
+                ev({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"Read","input":{}}})
+                ev({"type":"content_block_stop","index":0})
+                ev({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":usage})
+                ev({"type":"message_stop"});return
+            self.send_response(200);self.send_header("content-type","application/json");self.end_headers()
+            out={"id":"m1","type":"message","role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read","input":{}}],"stop_reason":"tool_use","usage":usage}
+            if observed is not None: out["model"]=observed
+            self.wfile.write(json.dumps(out).encode())
+        def openai_handler(self):
+            b=json.loads(self.rfile.read(int(self.headers["content-length"]))); m=b["model"]; hits[m]=hits.get(m,0)+1
+            observed="someone-else" if m=="wrongo" else m
+            usage=None if m=="nousageo" else {"prompt_tokens":6,"completion_tokens":3}
+            if b.get("stream"):
+                self.send_response(200);self.send_header("content-type","text/event-stream");self.end_headers()
+                def ch(x): self.wfile.write(("data: "+json.dumps(x)+"\n\n").encode());self.wfile.flush()
+                ch({"model":observed,"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"Read","arguments":"{}"}}]}}]})
+                ch({"model":observed,"choices":[{"delta":{},"finish_reason":"tool_calls"}],**({"usage":usage} if usage else {})})
+                self.wfile.write(b"data: [DONE]\n\n");return
+            self.send_response(200);self.send_header("content-type","application/json");self.end_headers()
+            out={"model":observed,"choices":[{"message":{"content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"Read","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+            if usage: out["usage"]=usage
+            self.wfile.write(json.dumps(out).encode())
+        class A(BaseHTTPRequestHandler):
+            def log_message(self,*a): pass
+            do_POST=anthropic_handler
+        class O(BaseHTTPRequestHandler):
+            def log_message(self,*a): pass
+            do_POST=openai_handler
+        sa=QuietSrv(("127.0.0.1",0),A); so=QuietSrv(("127.0.0.1",0),O)
+        for s in (sa,so): threading.Thread(target=s.serve_forever,daemon=True).start()
+        gw=None
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                dbdir=pathlib.Path(d,"control-center"); dbdir.mkdir(); db=pathlib.Path(dbdir,"control-center.sqlite")
+                now=__import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
+                elig={"priceVerifiedAt":now,"toolsVerified":True}
+                self._seed_registry(str(db),[("openrouter",m,"free","enabled",elig) for m in ("wrong","noid","nousage","ok")]+[("oai",m,"free","enabled",elig) for m in ("wrongo","nousageo","oko")])
+                token="fasei-cred"; h=hashlib.sha256(token.encode()).hexdigest()
+                with _conn(db) as c:
+                    c.execute("INSERT INTO router_agent_prefs VALUES ('tester',?,?)",(json.dumps({"preferredEngine":"claude","providerPolicy":"free-only","budget":{"maxTokensPerRun":1000000}}),now))
+                    c.execute("INSERT INTO execution_runs VALUES ('run-i','thread-i','active')")
+                    c.execute("INSERT INTO execution_agents VALUES ('a-i','run-i','tester')")
+                    c.execute("INSERT INTO gateway_credentials (token_hash,token_prefix,agent_id,run_id,thread_id,created_at,expires_at,revoked) VALUES (?,?,?,?,?,?,?,0)",(h,h[:12],"tester","run-i","thread-i",now,"2999-01-01T00:00:00Z"))
+                env={**os.environ,"FACTORY_GATEWAY_PORT":"0","FACTORY_GATEWAY_TOKEN":"g","FACTORY_GATEWAY_STATE_DIR":d,"FACTORY_GATEWAY_REQUIRE_REGISTRY":"1","FACTORY_GATEWAY_PROVIDERS":"openrouter,oai","FACTORY_GATEWAY_UPSTREAM_OPENROUTER":f"http://127.0.0.1:{sa.server_address[1]}/v1","FACTORY_GATEWAY_PROTOCOL_OPENROUTER":"anthropic","FACTORY_GATEWAY_UPSTREAM_OAI":f"http://127.0.0.1:{so.server_address[1]}/v1","FACTORY_GATEWAY_PROTOCOL_OAI":"openai","FACTORY_GATEWAY_MODELS":"openrouter/wrong,openrouter/noid,openrouter/nousage,openrouter/ok,oai/wrongo,oai/nousageo,oai/oko","FACTORY_GATEWAY_TIMEOUT_MS":"15000"}
+                gw=subprocess.Popen(["node",str(PLUGIN/"runtime/gateway.mjs")],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,env=env,cwd=ROOT)
+                info=json.loads(gw.stdout.readline()); url=f"http://127.0.0.1:{info['port']}/v1/messages"
+                def req(model,stream=False):
+                    payload={"model":model,"stream":stream,"messages":[{"role":"user","content":"x"}]}
+                    r=urllib.request.Request(url,data=json.dumps(payload).encode(),headers={"content-type":"application/json","x-api-key":token})
+                    try:
+                        with urllib.request.urlopen(r,timeout=10) as resp: return resp.status,resp.read().decode()
+                    except urllib.error.HTTPError as e:
+                        try: return e.code,e.read().decode()
+                        finally: e.close()
+                for model,kind in [("openrouter/wrong","identity-mismatch"),("openrouter/noid","identity-unknown"),("openrouter/nousage","usage-unknown"),("oai/wrongo","identity-mismatch"),("oai/nousageo","usage-unknown")]:
+                    code,body=req(model); self.assertEqual(code,502,(model,body)); self.assertNotIn("tool_use",body,model)
+                    code,body=req(model,stream=True); self.assertEqual(code,502,(model,body)); self.assertNotIn("tool_use",body,model)
+                code,body=req("openrouter/ok"); self.assertEqual(code,200,body); self.assertEqual(json.loads(body)["model"],"ok")
+                code,body=req("oai/oko"); self.assertEqual(code,200,body); self.assertEqual(json.loads(body)["model"],"oko")  # observado, jamás solicitado fabricado
+                code,body=req("oai/oko",stream=True); self.assertEqual(code,200,body); self.assertIn('"model": "oko"',body.replace('"model":"oko"','"model": "oko"'))
+                with _conn(db) as c:
+                    kinds=[r[0] for r in c.execute("SELECT error_kind FROM router_attempts").fetchall()]
+                    states=[r[0] for r in c.execute("SELECT state FROM router_budget_reservations ORDER BY decision_id").fetchall()]
+                self.assertEqual(kinds.count("identity-mismatch"),4); self.assertEqual(kinds.count("identity-unknown"),2); self.assertEqual(kinds.count("usage-unknown"),4)
+                self.assertEqual(states.count("settled_unknown"),10); self.assertEqual(states.count("settled"),3)
+        finally:
+            if gw:
+                gw.terminate()
+                try: gw.wait(timeout=5)
+                except subprocess.TimeoutExpired: gw.kill(); gw.wait()
+            for s in (sa,so): s.shutdown(); s.server_close()
+
+    def test_faseI_gateway_error_body_deadline_and_credential_policy(self):
+        # §I.5: cabeceras de error inmediatas + cuerpo retrasado ⇒ el deadline
+        # (1s) manda; §I.3: la política de la credencial acota modelo, datos y
+        # presupuesto de la invocación por debajo del pref.
+        import urllib.request,urllib.error,threading
+        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        class QuietSrv(ThreadingHTTPServer):
+            def handle_error(self,*args): pass
+        hits={}
+        class Up(BaseHTTPRequestHandler):
+            def log_message(self,*a): pass
+            def do_POST(self):
+                b=json.loads(self.rfile.read(int(self.headers["content-length"]))); m=b["model"]; hits[m]=hits.get(m,0)+1
+                if m=="slowerr":
+                    body=b'{"error":{"code":"x","message":"late"}}'
+                    self.send_response(500); self.send_header("content-type","application/json"); self.send_header("content-length",str(len(body))); self.end_headers(); self.wfile.flush()
+                    time.sleep(2.5)
+                    try: self.wfile.write(body)
+                    except Exception: pass
+                    return
+                self.send_response(200);self.send_header("content-type","application/json");self.end_headers()
+                self.wfile.write(json.dumps({"id":"m","type":"message","role":"assistant","model":m,"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}).encode())
+        su=QuietSrv(("127.0.0.1",0),Up); threading.Thread(target=su.serve_forever,daemon=True).start()
+        gw=None
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                dbdir=pathlib.Path(d,"control-center"); dbdir.mkdir(); db=pathlib.Path(dbdir,"control-center.sqlite")
+                now=__import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
+                elig={"priceVerifiedAt":now,"toolsVerified":True}
+                self._seed_registry(str(db),[("openrouter",m,"free","enabled",elig) for m in ("slowerr","ok","other")])
+                token="fasei-cred-2"; h=hashlib.sha256(token.encode()).hexdigest()
+                pol=json.dumps({"maxTokens":400,"allowedModels":["openrouter/ok"],"dataClassification":"public","modality":"test"})
+                with _conn(db) as c:
+                    c.execute("ALTER TABLE gateway_credentials ADD COLUMN policy_json TEXT")
+                    c.execute("INSERT INTO router_agent_prefs VALUES ('tester',?,?)",(json.dumps({"preferredEngine":"claude","providerPolicy":"free-only","budget":{"maxTokensPerRun":1000000}}),now))
+                    c.execute("INSERT INTO execution_runs VALUES ('run-p','thread-p','active')")
+                    c.execute("INSERT INTO execution_agents VALUES ('a-p','run-p','tester')")
+                    c.execute("INSERT INTO gateway_credentials (token_hash,token_prefix,agent_id,run_id,thread_id,created_at,expires_at,revoked,policy_json) VALUES (?,?,?,?,?,?,?,0,?)",(h,h[:12],"tester","run-p","thread-p",now,"2999-01-01T00:00:00Z",pol))
+                env={**os.environ,"FACTORY_GATEWAY_PORT":"0","FACTORY_GATEWAY_TOKEN":"g","FACTORY_GATEWAY_STATE_DIR":d,"FACTORY_GATEWAY_REQUIRE_REGISTRY":"1","FACTORY_GATEWAY_PROVIDERS":"openrouter","FACTORY_GATEWAY_UPSTREAM_OPENROUTER":f"http://127.0.0.1:{su.server_address[1]}/v1","FACTORY_GATEWAY_PROTOCOL_OPENROUTER":"anthropic","FACTORY_GATEWAY_MODELS":"openrouter/slowerr,openrouter/ok,openrouter/other","FACTORY_GATEWAY_TIMEOUT_MS":"1000","FACTORY_GATEWAY_FALLBACKS":"openrouter/slowerr=openrouter/ok"}
+                gw=subprocess.Popen(["node",str(PLUGIN/"runtime/gateway.mjs")],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,env=env,cwd=ROOT)
+                info=json.loads(gw.stdout.readline()); url=f"http://127.0.0.1:{info['port']}/v1/messages"
+                def req(model,max_tokens=None,cls=None):
+                    payload={"model":model,"messages":[{"role":"user","content":"x"}]}
+                    if max_tokens: payload["max_tokens"]=max_tokens
+                    hdrs={"content-type":"application/json","x-api-key":token}
+                    if cls: hdrs["x-factory-data-classification"]=cls
+                    r=urllib.request.Request(url,data=json.dumps(payload).encode(),headers=hdrs)
+                    try:
+                        with urllib.request.urlopen(r,timeout=10) as resp: return resp.status,resp.read().decode()
+                    except urllib.error.HTTPError as e:
+                        try: return e.code,e.read().decode()
+                        finally: e.close()
+                # Modelo fuera del conjunto de la credencial ⇒ 403 sin invocar
+                code,_=req("openrouter/other"); self.assertEqual(code,403); self.assertNotIn("other",hits)
+                # Clasificación efectiva por encima de la autorizada ⇒ 403
+                code,_=req("openrouter/ok",cls="internal"); self.assertEqual(code,403); self.assertNotIn("ok",hits)
+                # Presupuesto de la credencial (400) por debajo del pref (1M): reserva estimada >400 ⇒ 429 sin invocar
+                code,_=req("openrouter/ok",max_tokens=200); self.assertEqual(code,429); self.assertNotIn("ok",hits)
+                # Deadline durante la lectura del cuerpo de error (cadena recortada a la credencial: slowerr NO está autorizada ⇒ 403; se usa ok con fallback ninguno)
+                code,_=req("openrouter/slowerr"); self.assertEqual(code,403)
+                gw.terminate()
+                try: gw.wait(timeout=5)
+                except subprocess.TimeoutExpired: gw.kill(); gw.wait()
+                if gw.stdout: gw.stdout.close()
+                gw=None
+                # Segunda pasada sin política de credencial para el deadline real:
+                with _conn(db) as c: c.execute("UPDATE gateway_credentials SET policy_json=NULL")
+                gw=subprocess.Popen(["node",str(PLUGIN/"runtime/gateway.mjs")],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,env=env,cwd=ROOT)
+                info=json.loads(gw.stdout.readline()); url=f"http://127.0.0.1:{info['port']}/v1/messages"
+                start=time.monotonic(); code,_=req("openrouter/slowerr"); elapsed=time.monotonic()-start
+                self.assertEqual(code,502); self.assertLess(elapsed,2.2,elapsed)
+                self.assertEqual(hits.get("ok",0),0)  # 5xx ambiguo: jamás fallback tras enviar
+        finally:
+            if gw:
+                gw.terminate()
+                try: gw.wait(timeout=5)
+                except subprocess.TimeoutExpired: gw.kill(); gw.wait()
+                if gw.stdout: gw.stdout.close()
+            su.shutdown(); su.server_close()
 
     def test_audit_claude_unknown_usage_and_identity(self):
         mock=str(ROOT/"test"/"opencode-mock.mjs")

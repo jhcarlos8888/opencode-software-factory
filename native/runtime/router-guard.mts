@@ -160,24 +160,99 @@ export function listFamrCandidates(dbPath:string,agentId:string,engine:string,se
  * logs, SQLite (en claro), argumentos ni eventos. Revocación inmediata al
  * terminar; TTL corto como segunda barrera. */
 export interface GatewayCredentialIssued{token:string;prefix:string;expiresAt:string}
-const GW_CRED_DDL=`CREATE TABLE IF NOT EXISTS gateway_credentials (token_hash TEXT PRIMARY KEY, token_prefix TEXT NOT NULL, agent_id TEXT NOT NULL, run_id TEXT NOT NULL, thread_id TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);`;
-export function issueGatewayCredential(dbPath:string,input:{agentId:string;runId:string;threadId:string;ttlMs:number}):GatewayCredentialIssued|null{
+const GW_CRED_DDL=`CREATE TABLE IF NOT EXISTS gateway_credentials (token_hash TEXT PRIMARY KEY, token_prefix TEXT NOT NULL, agent_id TEXT NOT NULL, run_id TEXT NOT NULL, thread_id TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, policy_json TEXT);`;
+function ensureGwCredPolicyColumn(db:DatabaseSync):void{
+ db.exec(GW_CRED_DDL);
+ const cols=(db.prepare("PRAGMA table_info(gateway_credentials)").all() as Array<{name:string}>).map(c=>c.name);
+ if(!cols.includes("policy_json"))db.exec("ALTER TABLE gateway_credentials ADD COLUMN policy_json TEXT");
+}
+/** Fase I §I.3: política vinculante de la credencial efímera. El ~/gateway
+ * aplica el mínimo entre esta política y el pref persistido por petición. */
+export interface GatewayCredentialPolicyInput{maxTokens?:number;allowedModels?:string[];dataClassification?:"public"|"internal"|"confidential";privacyPolicy?:"local"|"cloud";modality?:string}
+function sanitizeCredentialPolicy(p:GatewayCredentialPolicyInput|undefined):Record<string,unknown>|null{
+ if(!p)return null;
+ const out:Record<string,unknown>={};
+ if(p.maxTokens!==undefined){if(!Number.isSafeInteger(p.maxTokens)||p.maxTokens<0)return null;out.maxTokens=p.maxTokens;}
+ if(p.allowedModels!==undefined){if(!Array.isArray(p.allowedModels)||!p.allowedModels.length||p.allowedModels.some(m=>typeof m!=="string"||!m||m.length>200))return null;out.allowedModels=[...new Set(p.allowedModels)];}
+ if(p.dataClassification!==undefined){if(!["public","internal","confidential"].includes(p.dataClassification))return null;out.dataClassification=p.dataClassification;}
+ if(p.privacyPolicy!==undefined){if(p.privacyPolicy!=="local"&&p.privacyPolicy!=="cloud")return null;out.privacyPolicy=p.privacyPolicy;}
+ if(p.modality!==undefined){if(typeof p.modality!=="string"||!/^[a-z0-9-]{1,32}$/.test(p.modality))return null;out.modality=p.modality;}
+ return out;
+}
+export function issueGatewayCredential(dbPath:string,input:{agentId:string;runId:string;threadId:string;ttlMs:number;policy?:GatewayCredentialPolicyInput}):GatewayCredentialIssued|null{
  let db:DatabaseSync;try{db=openDb(dbPath);}catch{return null;}
  try{
-  db.exec(GW_CRED_DDL);
+  ensureGwCredPolicyColumn(db);
   if(!input.agentId||!input.runId||!input.threadId||!Number.isSafeInteger(input.ttlMs)||input.ttlMs<=0)return null;
+  const policy=sanitizeCredentialPolicy(input.policy);
+  if(input.policy&&!policy)return null; // política inválida ⇒ no emitir (fail-closed)
   const token="fgw_"+randomBytes(32).toString("base64url");
   const hash=createHash("sha256").update(token).digest("hex");
   const now=new Date();const expiresAt=new Date(now.getTime()+input.ttlMs).toISOString();
-  db.prepare("INSERT INTO gateway_credentials (token_hash,token_prefix,agent_id,run_id,thread_id,created_at,expires_at,revoked) VALUES (?,?,?,?,?,?,?,0)")
-   .run(hash,hash.slice(0,12),input.agentId,input.runId,input.threadId,now.toISOString(),expiresAt);
+  db.prepare("INSERT INTO gateway_credentials (token_hash,token_prefix,agent_id,run_id,thread_id,created_at,expires_at,revoked,policy_json) VALUES (?,?,?,?,?,?,?,0,?)")
+   .run(hash,hash.slice(0,12),input.agentId,input.runId,input.threadId,now.toISOString(),expiresAt,policy?JSON.stringify(policy):null);
   return {token,prefix:hash.slice(0,12),expiresAt};
  }catch{return null;}finally{db.close();}
 }
-export function revokeGatewayCredential(dbPath:string,prefix:string):void{
+export function revokeGatewayCredential(dbPath:string,prefix:string,reason="revoked-by-executor"):void{
  if(!prefix)return;
  let db:DatabaseSync;try{db=openDb(dbPath);}catch{return;}
- try{db.exec(GW_CRED_DDL);db.prepare("UPDATE gateway_credentials SET revoked=1 WHERE token_prefix=? AND revoked=0").run(prefix);}catch{}finally{db.close();}
+ try{
+  ensureGwCredPolicyColumn(db);
+  // La revocación se REGISTRA (motivo en policy_json_.revocation si la hay);
+  // jamás se oculta: el gateway rechaza toda credencial revoked=1.
+  const row=db.prepare("SELECT revoked,policy_json FROM gateway_credentials WHERE token_prefix=?").get(prefix) as {revoked:number;policy_json:string|null}|undefined;
+  if(row&&row.revoked!==undefined){
+   let pol:Record<string,unknown>={};
+   try{pol=row.policy_json?JSON.parse(row.policy_json) as Record<string,unknown>:{};}catch{pol={policyCorrupt:true};}
+   pol.revocation={reason:String(reason).slice(0,80),at:new Date().toISOString()};
+   db.prepare("UPDATE gateway_credentials SET revoked=1,policy_json=? WHERE token_prefix=? AND revoked=0").run(JSON.stringify(pol),prefix);
+  }
+ }catch{}finally{db.close();}
+}
+/** Revoca TODAS las credenciales vivas de un run (p. ej. cierre de la
+ * ejecución de identidad de auditoría): ninguna invocación queda huérfana. */
+export function revokeGatewayCredentialsForRun(dbPath:string,runId:string,reason="run-closed"):number{
+ if(!runId)return 0;
+ let db:DatabaseSync;try{db=openDb(dbPath);}catch{return 0;}
+ try{
+  ensureGwCredPolicyColumn(db);
+  const rows=db.prepare("SELECT token_prefix,policy_json FROM gateway_credentials WHERE run_id=? AND revoked=0").all(runId) as Array<{token_prefix:string;policy_json:string|null}>;
+  for(const r of rows){
+   let pol:Record<string,unknown>={};
+   try{pol=r.policy_json?JSON.parse(r.policy_json) as Record<string,unknown>:{};}catch{pol={policyCorrupt:true};}
+   pol.revocation={reason:String(reason).slice(0,80),at:new Date().toISOString()};
+   db.prepare("UPDATE gateway_credentials SET revoked=1,policy_json=? WHERE token_prefix=?").run(JSON.stringify(pol),r.token_prefix);
+  }
+  return rows.length;
+ }catch{return 0;}finally{db.close();}
+}
+/** Fase I §I.2: reconciliación AUTORITATIVA del consumo de una invocación
+ * contra las reservas del gateway unidas a su credencial (incluye peticiones
+ * auxiliares del CLI). known=false si hay ≥1 settled_unknown/reserved o si
+ * no hubo requests. Jamás interpreta ceros técnicos del cliente como consumo. */
+export interface GatewayCredentialUsage{requests:number;known:boolean;inputTokens:number;outputTokens:number;cacheReadTokens:number;cacheCreationTokens:number;unknownRequests:number}
+export function gatewayCredentialUsage(dbPath:string,prefix:string):GatewayCredentialUsage|null{
+ if(!prefix)return null;
+ let db:DatabaseSync;try{db=openDb(dbPath);}catch{return null;}
+ try{
+  db.exec(GUARD_DDL);
+  const rows=db.prepare("SELECT r.state,r.consumption_json FROM router_budget_reservations r JOIN router_decisions d ON d.id=r.decision_id WHERE json_extract(d.snapshot_json,'$.identity.credentialPrefix')=?").all(prefix) as Array<{state:string;consumption_json:string|null}>;
+  if(!rows.length)return {requests:0,known:false,inputTokens:0,outputTokens:0,cacheReadTokens:0,cacheCreationTokens:0,unknownRequests:0};
+  let known=true,inputTokens=0,outputTokens=0,cacheReadTokens=0,cacheCreationTokens=0,unknownRequests=0;
+  for(const r of rows){
+   if(r.state!=="settled"){known=false;unknownRequests++;continue;}
+   try{
+    const c=JSON.parse(r.consumption_json||"{}") as Record<string,unknown>;
+    const i=c.inputTokens,o=c.outputTokens;
+    if(typeof i!=="number"||typeof o!=="number"||!Number.isSafeInteger(i)||!Number.isSafeInteger(o)||i<0||o<0){known=false;unknownRequests++;continue;}
+    inputTokens+=i;outputTokens+=o;
+    if(typeof c.cacheReadTokens==="number"&&Number.isSafeInteger(c.cacheReadTokens))cacheReadTokens+=c.cacheReadTokens as number;
+    if(typeof c.cacheCreationTokens==="number"&&Number.isSafeInteger(c.cacheCreationTokens))cacheCreationTokens+=c.cacheCreationTokens as number;
+   }catch{known=false;unknownRequests++;}
+  }
+  return {requests:rows.length,known,inputTokens,outputTokens,cacheReadTokens,cacheCreationTokens,unknownRequests};
+ }catch{return null;}finally{db.close();}
 }
 /** Cooldown de proveedor persistido (p. ej. 429 del ejecutor): la cuota es compartida. */
 export function setProviderCooldown(dbPath:string,providerId:string,seconds:number,reason:string):void{

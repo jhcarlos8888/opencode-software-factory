@@ -630,7 +630,12 @@ def cmd_sandbox_grants_view(args):
     sd = str(canonical_state_dir(args.state_dir))
     print(json.dumps(_read_sandbox_grants(sd), indent=2, ensure_ascii=False))
 
-GW_CRED_DDL = "CREATE TABLE IF NOT EXISTS gateway_credentials (token_hash TEXT PRIMARY KEY, token_prefix TEXT NOT NULL, agent_id TEXT NOT NULL, run_id TEXT NOT NULL, thread_id TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)"
+GW_CRED_DDL = "CREATE TABLE IF NOT EXISTS gateway_credentials (token_hash TEXT PRIMARY KEY, token_prefix TEXT NOT NULL, agent_id TEXT NOT NULL, run_id TEXT NOT NULL, thread_id TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, policy_json TEXT)"
+
+def _gw_ensure_policy_column(c):
+    c.execute(GW_CRED_DDL)
+    cols=[r[1] for r in c.execute("PRAGMA table_info(gateway_credentials)").fetchall()]
+    if "policy_json" not in cols: c.execute("ALTER TABLE gateway_credentials ADD COLUMN policy_json TEXT")
 
 def _gateway_db(sd):
     pth = pathlib.Path(sd) / "control-center" / "control-center.sqlite"
@@ -644,7 +649,7 @@ def cmd_gateway_issue_token(args):
     Code del coordinador cloud-arbiter con ANTHROPIC_API_KEY de esa sesión)."""
     sd = str(canonical_state_dir(args.state_dir))
     c = _gateway_db(sd)
-    c.execute(GW_CRED_DDL)
+    _gw_ensure_policy_column(c)
     run = c.execute("SELECT thread_id, status FROM execution_runs WHERE id=?", (args.run,)).fetchone()
     if not run: sys.exit("RECHAZADO: run inexistente en execution_runs: " + args.run)
     thread_id = run[0] or args.run
@@ -655,10 +660,22 @@ def cmd_gateway_issue_token(args):
     now = datetime.datetime.now(datetime.timezone.utc)
     expires = now + datetime.timedelta(minutes=args.ttl_minutes)
     h = hashlib.sha256(token.encode()).hexdigest()
-    c.execute("INSERT INTO gateway_credentials VALUES (?,?,?,?,?,?,?,0)", (h, h[:12], args.agent, args.run, thread_id, now.isoformat(), expires.isoformat()))
+    # Fase I §I.3: política vinculante opcional emitida por el canal humano.
+    policy={}
+    if args.max_tokens is not None:
+        if not isinstance(args.max_tokens,int) or args.max_tokens<0: sys.exit("RECHAZADO: --max-tokens debe ser un entero >= 0.")
+        policy["maxTokens"]=args.max_tokens
+    if args.models:
+        allowed=[m.strip() for m in args.models.split(",") if m.strip()]
+        if not allowed or any(len(m)>200 for m in allowed): sys.exit("RECHAZADO: --models debe listar ids exactos (proveedor/modelo).")
+        policy["allowedModels"]=allowed
+    if args.data_classification: policy["dataClassification"]=args.data_classification
+    if args.privacy_policy: policy["privacyPolicy"]=args.privacy_policy
+    policy["modality"]="human-cli"
+    c.execute("INSERT INTO gateway_credentials (token_hash,token_prefix,agent_id,run_id,thread_id,created_at,expires_at,revoked,policy_json) VALUES (?,?,?,?,?,?,?,0,?)", (h, h[:12], args.agent, args.run, thread_id, now.isoformat(), expires.isoformat(), json.dumps(policy)))
     c.commit(); c.close()
     print(f"CREDENCIAL EMITIDA (copiarla ahora; solo queda su hash en BD): {token}")
-    print(f"vinculada a agente={args.agent} run={args.run} thread={thread_id} prefijo={h[:12]} expira={expires.isoformat()}")
+    print(f"vinculada a agente={args.agent} run={args.run} thread={thread_id} prefijo={h[:12]} expira={expires.isoformat()} politica={json.dumps(policy)}")
 
 def cmd_gateway_revoke_token(args):
     sd = str(canonical_state_dir(args.state_dir))
@@ -720,7 +737,7 @@ def main():
     p = sub.add_parser("sandbox-grant"); p.add_argument("--state-dir", required=True); p.add_argument("--project", required=True); p.add_argument("--access", choices=["ro","rw"], default="ro"); p.add_argument("--network", choices=["loopback-only","none"], default="loopback-only"); p.add_argument("--ttl-hours", type=int, default=24); p.set_defaults(fn=cmd_sandbox_grant)
     p = sub.add_parser("sandbox-revoke"); p.add_argument("--state-dir", required=True); p.add_argument("--grant-id", required=True); p.set_defaults(fn=cmd_sandbox_revoke)
     p = sub.add_parser("sandbox-grants-view"); p.add_argument("--state-dir", required=True); p.set_defaults(fn=cmd_sandbox_grants_view)
-    p = sub.add_parser("gateway-issue-token"); p.add_argument("--state-dir", required=True); p.add_argument("--agent", required=True); p.add_argument("--run", required=True); p.add_argument("--thread"); p.add_argument("--ttl-minutes", type=int, default=480); p.set_defaults(fn=cmd_gateway_issue_token)
+    p = sub.add_parser("gateway-issue-token"); p.add_argument("--state-dir", required=True); p.add_argument("--agent", required=True); p.add_argument("--run", required=True); p.add_argument("--thread"); p.add_argument("--ttl-minutes", type=int, default=480); p.add_argument("--max-tokens", type=int); p.add_argument("--models"); p.add_argument("--data-classification", choices=["public","internal","confidential"]); p.add_argument("--privacy-policy", choices=["local","cloud"]); p.set_defaults(fn=cmd_gateway_issue_token)
     p = sub.add_parser("gateway-revoke-token"); p.add_argument("--state-dir", required=True); p.add_argument("--agent"); p.add_argument("--run"); p.add_argument("--token-prefix"); p.set_defaults(fn=cmd_gateway_revoke_token)
     p = sub.add_parser("gateway-tokens-view"); p.add_argument("--state-dir", required=True); p.set_defaults(fn=cmd_gateway_tokens_view)
     p = sub.add_parser("recover-model"); p.add_argument("--state-dir", required=True); p.add_argument("--provider", required=True); p.add_argument("--model", required=True); p.add_argument("--reason", required=True); p.set_defaults(fn=cmd_recover_model)
