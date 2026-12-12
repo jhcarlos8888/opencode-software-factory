@@ -131,7 +131,11 @@ export async function runClaudeNative(req:ClaudeNativeRequest,queryFn?:ClaudeQue
     if(msg.type==="result"){
      const subtype=(msg as {subtype?:unknown}).subtype;
      const isErr=(msg as {is_error?:unknown}).is_error;
-     if(subtype!=="success"||isErr===true)throw Error("sdk_result_not_success: subtype="+String(subtype)+" is_error="+String(isErr));
+     if(subtype!=="success"||isErr===true){
+      const errs=Array.isArray((msg as {errors?:unknown}).errors)?((msg as {errors:unknown[]}).errors).map(String).join(" | ").slice(0,300):"";
+      const resText=typeof (msg as {result?:unknown}).result==="string"?String((msg as {result:string}).result).slice(0,300):"";
+      throw Error("sdk_result_not_success: subtype="+String(subtype)+" is_error="+String(isErr)+(errs?" errors="+errs:"")+(resText?" result="+resText:""));
+     }
      if(topUsage){resultUsage={inputTokens:num(topUsage.input_tokens),outputTokens:num(topUsage.output_tokens),cacheReadTokens:num(topUsage.cache_read_input_tokens),cacheCreationTokens:num(topUsage.cache_creation_input_tokens)};}
      else if(sawUsage){resultUsage={inputTokens:sumIn,outputTokens:sumOut};}
     }

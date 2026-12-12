@@ -2,7 +2,7 @@ import {createInterface} from "node:readline";
 import {randomUUID,createHash} from "node:crypto";
 import {homedir} from "node:os";
 import {join,resolve,dirname} from "node:path";
-import {mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync,readFileSync,existsSync} from "node:fs";
+import {mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync,readFileSync,existsSync,appendFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {spawn,type ChildProcess} from "node:child_process";
 import {createServer as netServer} from "node:net";
@@ -12,6 +12,14 @@ import {routerGuard,routerReserve,routerSettle,listFamrCandidates,issueGatewayCr
 import {sandboxEnabledFromEnv,activeSandboxGrant,buildSandboxCommand,appendSandboxReceipt,findBwrap,prepareSandboxExecutorRoot,buildSandboxEnv,sandboxServerBlockReason,sandboxGrantsPath,type SandboxGrant} from "./sandbox.mjs";
 import {runClaudeNative} from "./claude-adapter.mjs";
 import {runClaudeViaAdapter,validateLoopbackGatewayUrl,modelIdentityMatches} from "./claude-subprocess.mjs";
+// Misión IV §5: el banner del bundle reescribe import.meta.url (shim de
+// validadores), así que new URL("./claude-adapter.mjs", import.meta.url)
+// apuntaba a un archivo inexistente y el hijo moría al instante. Se resuelve
+// desde argv[1] (ruta real de este servidor empaquetado).
+function adapterPathFromArgv():string{
+ try{const self=process.argv[1]; if(self) return join(dirname(realpathSync(self)),"claude-adapter.mjs");}catch{}
+ return fileURLToPath(new URL("./claude-adapter.mjs",import.meta.url));
+}
 
 // Fase 9 — flujo especializado de auditoría de seguridad, NATIVO.
 // Reutiliza el orquestador real (security-audit-orchestrator.ts) con su
@@ -33,7 +41,7 @@ const _nativeState=resolveNativeStateDir()!;
 const explicitStateDir=_nativeState.dir;
 const explicitReal=_nativeState.dir;
 const famrDbPath=join(explicitReal,"control-center","control-center.sqlite");
-const {getFactoryDatabase,createExecutionRecords,updateExecutionRun,updateExecutionAgent,appendExecutionAgent,getExecutionSnapshot,listAssignments}=await import("../../control-center/src/api/database.js");
+const {getFactoryDatabase,createExecutionRecords,createWorkThread,updateExecutionRun,updateExecutionAgent,appendExecutionAgent,getExecutionSnapshot,listAssignments}=await import("../../control-center/src/api/database.js");
 const {runSecurityAuditOrchestrator}=await import("../../control-center/src/api/security-audit-orchestrator.js");
 const {getSecurityAuditRun,updateSecurityAuditRunStatus,listSecurityAuditFindings,createSecurityAuditRemediation,transitionSecurityAuditRemediation}=await import("../../control-center/src/api/security-audit-persistence.js");
 const {prepareFocusedRevalidation}=await import("../../control-center/src/api/security-audit-focused-revalidation.js");
@@ -301,6 +309,10 @@ async function call(name:unknown,a:unknown){
    const auditSandboxSatisfied=auditSandboxGrant!==null||(!sandboxEnabledFromEnv()&&process.env.FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL==="1");
    if(!contractBinary&&!auditClaudeQueryModule&&auditGatewayUrl&&auditSandboxSatisfied&&roster.some(r=>r.engine==="claude")){
     try{
+     // Misión IV §5: execution_runs.thread_id tiene FK a work_threads;
+     // sin hilo previo la identidad gateway nacía muerta (ready=false en
+     // silencio) y toda invocación Claude de auditoría caía a settled_unknown.
+     try{createWorkThread({id:auditGatewayExecId,projectPath,objective:"Identidad gateway FAMR para auditoría "+runId});}catch{}
      createExecutionRecords({id:auditGatewayExecId,threadId:auditGatewayExecId,roundNumber:1,configurationSnapshot:{securityAuditGateway:{auditRunId:runId}} as never,continuityContext:"",projectPath,instructions:"Identidad gateway FAMR para invocaciones Claude de auditoría "+runId,status:"queued",startedAt:new Date().toISOString()},
       roster.filter(r=>r.engine==="claude").map(r=>({id:auditGatewayExecId+"-"+r.agentId,agentId:r.agentId,engine:r.engine,modelId:r.modelId,permissionProfile:"read-only" as const,status:"queued" as const})));
      updateExecutionRun(auditGatewayExecId,"running");
@@ -355,24 +367,32 @@ async function call(name:unknown,a:unknown){
         const cred=issueGatewayCredential(famrDbPath,{agentId:request.agentId,runId:auditGatewayExecId,threadId:auditGatewayExecId,ttlMs:invocationTimeoutMs+60000,policy:{maxTokens:remainingBudget,allowedModels:famrCandidates,modality:"audit-gateway"}});
         if(!cred)throw Error("claude_gateway_required: no se pudo emitir la credencial efímera del gateway para la auditoría.");
         gatewayCredentialPrefix=cred.prefix;invocationCredentialPrefix=cred.prefix;
-        const scratch=prepareSandboxExecutorRoot(explicitReal,auditSandboxGrant?auditSandboxGrant.id:"audit-claude-gateway");
+        // Misión IV §5: raíz ejecutora ÚNICA por invocación — el motor puede
+        // invocar instancias en paralelo y compartir raíz/env-file/CLAUDE_CONFIG_DIR
+        // hacía que la primera limpieza destruyera a las demás en vuelo.
+        const scratch=prepareSandboxExecutorRoot(explicitReal,(auditSandboxGrant?auditSandboxGrant.id:"audit-claude-gateway")+"-"+randomUUID().slice(0,8));
         const childEnvGw=buildSandboxEnv({executor:scratch,sourceEnv:{LANG:process.env.LANG},extra:{PATH:process.env.PATH??"/usr/bin:/bin",ANTHROPIC_BASE_URL:auditGatewayUrl!,ANTHROPIC_API_KEY:cred.token,CLAUDE_CONFIG_DIR:join(scratch.home,".claude")}});
         // Fase I §I.7: la cancelación de la auditoría se transmite a la
         // invocación Claude en curso (poll del run + AbortSignal al adaptador).
         const invAc=new AbortController();
-        const invPoll=setInterval(()=>{try{const row=getSecurityAuditRun(getFactoryDatabase(),runId);if(row?.runStatus==="incomplete"&&row.incompleteReason==="cancelled_by_user")invAc.abort();}catch{invAc.abort();}},200);
+        const invPoll=setInterval(()=>{try{const row=getSecurityAuditRun(getFactoryDatabase(),runId);if(row?.runStatus==="incomplete"&&row.incompleteReason==="cancelled_by_user")invAc.abort();}catch{/* Misión IV §5: un error transitorio de lectura (p. ej. BD ocupada) jamás aborta la invocación; solo la cancelación explícita del usuario lo hace. */}},200);
         try{
          let gwCommand:{file:string;args:string[]}|undefined;let gwEnv:Record<string,string>=childEnvGw;
          if(auditSandboxGrant){
-          const adapterPathGw=fileURLToPath(new URL("./claude-adapter.mjs",import.meta.url));
-          const localClaude=join(homedir(),".local","bin","claude");
-          const extraBinds=[dirname(adapterPathGw),...(existsSync(localClaude)?[join(homedir(),".local","bin")]:[])];
-          const specEnv={...childEnvGw,...(existsSync(localClaude)&&process.env.FACTORY_CLAUDE_CODE_EXECUTABLE===undefined?{FACTORY_CLAUDE_CODE_EXECUTABLE:realpathSync(localClaude)}:{})};
+          const adapterPathGw=adapterPathFromArgv();
+          // Misión IV §5: enlazar el directorio REAL del ejecutable Claude
+          // (paridad con el delegador): ~/.local/bin/claude es un symlink
+          // cuyo destino no quedaba enlazado y el SDK abortaba dentro del
+          // sandbox («Native CLI binary not found») antes de inferir.
+          const claudeCands=[process.env.FACTORY_CLAUDE_CODE_EXECUTABLE,...(process.env.PATH??"").split(":").filter(Boolean).map(d=>join(d,"claude")),join(homedir(),".local","bin","claude")];
+          const claudeExeResolved=claudeCands.find(c=>typeof c==="string"&&c.startsWith("/")&&existsSync(c))??null;
+          const extraBinds=[dirname(adapterPathGw),...(claudeExeResolved?[dirname(realpathSync(claudeExeResolved))]:[])];
+          const specEnv={...childEnvGw,...(claudeExeResolved?{FACTORY_CLAUDE_CODE_EXECUTABLE:realpathSync(claudeExeResolved)}:{})};
           const spec=buildSandboxCommand({binary:process.execPath,args:[adapterPathGw],projectPath,executorRoot:scratch.root,grant:auditSandboxGrant,env:specEnv,extraRoBinds:extraBinds,forbiddenBindPrefixes:[join(explicitReal,"control-center"),sandboxGrantsPath(explicitReal),join(explicitReal,"sandbox-receipts.jsonl")],envFileKeys:["ANTHROPIC_API_KEY"]});
           gwCommand={file:spec.file,args:spec.args};gwEnv={};
           appendSandboxReceipt(explicitReal,{kind:"audit-claude-gateway",agentId:request.agentId,model:effectiveModelId,projectPath,access:auditSandboxGrant.access,network:auditSandboxGrant.network,unshareNet:spec.unshareNet,envKeys:spec.envKeys,binary:process.execPath,grantId:auditSandboxGrant.id,executorRoot:spec.executorRoot});
          }
-         r=await runClaudeViaAdapter({adapterPath:fileURLToPath(new URL("./claude-adapter.mjs",import.meta.url)),env:gwEnv,signal:invAc.signal,command:gwCommand,request:{prompt:request.prompt+"\n[MODELO EFECTIVO AUTORIZADO FAMR: "+effectiveModelId+(effectiveModelId!==request.modelId?" — contingencia §2; snapshot histórico intacto":"")+"]",modelId:effectiveModelId,cwd:projectPath,permissionProfile:"read-only",timeoutMs:invocationTimeoutMs}});
+         r=await runClaudeViaAdapter({adapterPath:adapterPathFromArgv(),env:gwEnv,signal:invAc.signal,command:gwCommand,request:{prompt:request.prompt+"\n[MODELO EFECTIVO AUTORIZADO FAMR: "+effectiveModelId+(effectiveModelId!==request.modelId?" — contingencia §2; snapshot histórico intacto":"")+"]",modelId:effectiveModelId,cwd:projectPath,permissionProfile:"read-only",timeoutMs:invocationTimeoutMs}});
         }finally{clearInterval(invPoll);revokeGatewayCredential(famrDbPath,gatewayCredentialPrefix,"audit-invocation-finished");gatewayCredentialPrefix="";try{rmSync(join(scratch.root,".factory-env"),{force:true});rmSync(scratch.root,{recursive:true,force:true});}catch{}}
         if(!Array.isArray(r.toolsUsed)||r.toolsUsed.some(t=>!["Read","Grep","Glob","LS"].includes(String(t))))throw Error("tool_not_authorized: herramienta fuera del contrato read-only de auditoría.");
        }else{
@@ -407,6 +427,9 @@ async function call(name:unknown,a:unknown){
        if(gatewayCredentialPrefix)revokeGatewayCredential(famrDbPath,gatewayCredentialPrefix);
        famrSettle(null);
        const kind=e instanceof Error&&e.message==="cancelled"?"cancelled":(e instanceof Error&&e.message.startsWith("identity_mismatch")?"claude_identity_mismatch":e instanceof Error&&e.message.startsWith("identity_unknown")?"claude_identity_unknown":e instanceof Error&&e.message.startsWith("presupuesto_excedido")?"budget_exceeded":e instanceof Error&&e.message.startsWith("claude_gateway_required")?"claude_gateway_required":e instanceof Error&&e.message.startsWith("tool_not_authorized")?"claude_tool_not_authorized":"claude_gateway_required");
+       // Misión IV §5: diagnóstico persistido opcional del fallo de invocación
+       // (sin secretos: solo clase/tipo de error, jamás credenciales ni prompt).
+       if(process.env.FACTORY_AUDIT_DEBUG_LOG){try{appendFileSync(process.env.FACTORY_AUDIT_DEBUG_LOG,new Date().toISOString()+" agent="+request.agentId+" kind="+kind+" error="+String(e).slice(0,600)+"\n");}catch{}}
        return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:null,handoffId:request.handoffId,status:"failed",output:"",startedAt,finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:{kind,status:null}};
       }
      }
