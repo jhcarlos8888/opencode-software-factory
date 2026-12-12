@@ -293,3 +293,22 @@ reportada, ni se extrapola una cuota gratuita. Mantener los demás modelos
 Groq fuera de la selección automática hasta verificar acceso, precio,
 condiciones y capacidades. El ranking por especialista requiere benchmark
 comparable; no se alteran preferencias activas.
+
+## Integridad del cierre de rondas y procedencia del ledger
+
+- El cierre succeeded requiere que todos los agentes de la ronda tengan
+  estado succeeded registrado. Comprobación y cierre bajo una misma
+  transacción SQLite. Una ronda incompleta todavía puede cerrarse failed.
+- record_run_evidence usa el tipo fijo declared-evidence; el tipo solicitado
+  por el modelo se conserva como texto, nunca como clase de evento del
+  runtime. Rechaza referencias a agentRunId ajenos a la ronda. get_run y
+  get_usage también reconocen el prefijo declarado de registros anteriores.
+- Pruebas dirigidas: imposibilidad de cerrar agentes pendientes como éxito,
+  evidencia declarada con nombres de eventos reservados, compatibilidad
+  histórica, orquestación adaptativa con delegaciones de contrato y
+  certificador que rechaza simulaciones y reetiquetados. No se afirma
+  ejecución productiva ni se cambia ninguna asignación activa.
+- Siguiente frontera: delegación de especialistas Claude mediante el
+  adaptador nativo y registro FAMR, con identidad, permisos y presupuesto
+  vinculados. delegate.mjs aún rechaza especialistas Claude en esa ruta;
+  los ensayos del gateway y del adaptador no certifican esa integración.

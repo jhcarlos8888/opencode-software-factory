@@ -151,7 +151,7 @@ class Pilot(unittest.TestCase):
             self.assertEqual(snapshot["run"]["status"],"running")
             self.assertTrue(all(a["provenance"]=="runtime" for a in snapshot["agents"]))
             kinds={e["kind"] for e in snapshot["events"]}
-            self.assertIn("run-started",kinds); self.assertIn("hallazgo",kinds)
+            self.assertIn("run-started",kinds); self.assertIn("declared-evidence",kinds)
             declared=[e for e in snapshot["events"] if e["provenance"]=="declared"]
             self.assertIn("[REDACTED]",declared[0]["message"])
             self.assertNotIn("sk-abcdefghij1234567890abcd",declared[0]["message"])
@@ -162,6 +162,34 @@ class Pilot(unittest.TestCase):
             self.assertEqual(task["rounds"][0]["status"],"cancelled"); self.assertEqual(task["rounds"][0]["provenance"],"runtime")
             recovered=body(second[6]); self.assertEqual(recovered["provenance"],"runtime")
             self.assertTrue(second[7]["result"]["isError"])
+    def test_ledger_rejects_false_completion_and_event_provenance(self):
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,FACTORY_STATE_DIR=d)
+            tid=body(rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Provenance regression"})],ROOT,env)[0])["threadId"]
+            seed_assignments(d,agents=("implementer","tester"))
+            rid=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["implementer","tester"]})],ROOT,env)[0])["runId"]
+            # A model must not forge runtime events or close unexecuted work.
+            for kind in ("delegation-executed","handoff-observed","usage-tokens","run-finished"):
+                ev=body(rpc("ledger.mjs",[tool(1,"record_run_evidence",{"runId":rid,"area":"delegate","kind":kind,"message":"synthetic declared evidence"})],ROOT,env)[0])
+                self.assertEqual(ev["provenance"],"declared")
+            cross=rpc("ledger.mjs",[tool(1,"record_run_evidence",{"runId":rid,"area":"delegate","kind":"note","message":"x","agentRunId":"foreign-agent"})],ROOT,env)[0]
+            self.assertTrue(cross["result"]["isError"])
+            closed=rpc("ledger.mjs",[tool(1,"finish_run",{"runId":rid,"status":"succeeded"})],ROOT,env)[0]
+            self.assertTrue(closed["result"]["isError"])
+            # Historical records from the pre-namespace version remain declared.
+            with sqlite3.connect(pathlib.Path(d,"control-center","control-center.sqlite")) as c:
+                c.execute("UPDATE execution_events SET kind='delegation-executed' WHERE run_id=? AND kind='declared-evidence' AND message LIKE '%kind solicitado: delegation-executed%'",(rid,))
+            snap=body(rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,env)[0])
+            self.assertEqual(snap["run"]["status"],"running")
+            declared=[e for e in snap["events"] if e["message"].startswith("[declarado por el modelo")]
+            self.assertEqual(len(declared),4)
+            self.assertTrue(all(e["provenance"]=="declared" for e in declared))
+            usage=body(rpc("ledger.mjs",[tool(1,"get_usage",{"threadId":tid})],ROOT,env)[0])
+            self.assertEqual(usage["delegationsExecuted"],0)
+            self.assertEqual(usage["structuredUsageEvents"],0)
+            final=body(rpc("ledger.mjs",[tool(1,"finish_run",{"runId":rid,"status":"failed"})],ROOT,env)[0])
+            self.assertEqual(final["status"],"failed")
+
     def test_delegate(self):
         with tempfile.TemporaryDirectory() as d:
             env=dict(os.environ,FACTORY_STATE_DIR=d)

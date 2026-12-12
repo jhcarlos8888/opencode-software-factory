@@ -179,18 +179,20 @@ async function call(name:unknown,a:unknown){
   const snapshot=getExecutionSnapshot(threadIdOf(args.runId));
   if(!snapshot)throw Error("Ronda no encontrada.");
   const agents=snapshot.agents.map(a=>({id:a.id,agentId:a.agentId,engine:a.engine,modelId:a.modelId,permissionProfile:a.permissionProfile,status:a.status,sessionId:a.sessionId,handoffOut:a.handoffOut,provenance:"runtime"}));
-  const RUNTIME_KINDS=new Set(["run-started","run-finished","run-cancelled","delegation-prepared","delegation-executed","delegation-blocked","delegation-failed"]);
-  const events=snapshot.events.slice(-EVENTS_RETURNED).map(e=>({id:e.id,agentRunId:e.agentRunId,createdAt:e.createdAt,area:e.area,kind:e.kind,message:e.message.length>EVENT_CHARS_RETURNED?e.message.slice(0,EVENT_CHARS_RETURNED)+"…":e.message,provenance:e.kind==="handoff-observed"?"observed":RUNTIME_KINDS.has(e.kind)?"runtime":"declared"}));
+  const RUNTIME_KINDS=new Set(["run-started","run-finished","run-cancelled","delegation-prepared","delegation-executed","delegation-blocked","delegation-failed","usage-tokens"]);
+  const events=snapshot.events.slice(-EVENTS_RETURNED).map(e=>({id:e.id,agentRunId:e.agentRunId,createdAt:e.createdAt,area:e.area,kind:e.kind,message:e.message.length>EVENT_CHARS_RETURNED?e.message.slice(0,EVENT_CHARS_RETURNED)+"…":e.message,provenance:e.message.startsWith(DECLARED_NOTE)||e.kind==="declared-evidence"?"declared":e.kind==="handoff-observed"?"observed":RUNTIME_KINDS.has(e.kind)?"runtime":"declared"}));
   return {run:snapshot.run,agents,events};
  }
  if(name==="record_run_evidence"){
   const runId=threadIdOf(args.runId);
-  requireRunnableRun(runId);
+  const snapshot=requireRunnableRun(runId);
   const area=redactSecrets(text(args.area,MAX_AREA));
   const kind=redactSecrets(text(args.kind,MAX_KIND));
   const message=redactSecrets(text(args.message,MAX_EVENT));
   const agentRunId="agentRunId"in args?text(args.agentRunId,64):null;
-  addExecutionEvent(runId,area,kind,DECLARED_NOTE+"\n"+message,agentRunId);
+  if(agentRunId&&!snapshot.agents.some(a=>a.id===agentRunId))throw Error("La evidencia no puede referenciar un agente de otra ronda.");
+  // El llamador nunca elige la clase de un evento autoritativo.
+  addExecutionEvent(runId,area,"declared-evidence",DECLARED_NOTE+"\n[kind solicitado: "+kind+"]\n"+message,agentRunId);
   return {runId,provenance:"declared",note:"Evidencia declarada adjuntada a la ronda con redacción."};
  }
  if(name==="cancel_run"){
@@ -202,12 +204,21 @@ async function call(name:unknown,a:unknown){
  }
  if(name==="finish_run"){
   const runId=threadIdOf(args.runId);
-  requireRunnableRun(runId);
   const status=text(args.status,16);
   if(!RUN_FINISH.has(status))throw Error("Estado final inválido; usa succeeded o failed.");
   const note="note"in args?redactSecrets(text(args.note,MAX_EVENT)):null;
-  updateExecutionRun(runId,status,true);
-  addExecutionEvent(runId,"ledger","run-finished","Ronda cerrada por el runtime con estado "+status+(note?" — "+note:""));
+  // Comprobar y cerrar bajo la misma transacción SQLite; el modelo no
+  // puede declarar éxito de una ronda cuyos especialistas no terminaron.
+  const db=getFactoryDatabase();
+  db.exec("BEGIN IMMEDIATE");
+  try{
+   const snapshot=requireRunnableRun(runId);
+   if(status==="succeeded"&&(!snapshot.agents.length||snapshot.agents.some(a=>a.status!=="succeeded")))
+    throw Error("La ronda no puede finalizar succeeded: todos los especialistas deben tener éxito registrado por el runtime.");
+   updateExecutionRun(runId,status,true);
+   addExecutionEvent(runId,"ledger","run-finished","Ronda cerrada por el runtime con estado "+status+(note?" — "+note:""));
+   db.exec("COMMIT");
+  }catch(e){db.exec("ROLLBACK");throw e;}
   return {runId,status,provenance:"runtime"};
  }
  if(name==="recover_state"){
@@ -253,6 +264,8 @@ async function call(name:unknown,a:unknown){
   let delegations=0;let inputTotal=0;let outputTotal=0;let usageEvents=0;
   for(const round of snapshot.rounds){
    for(const event of round.events){
+    // También protege registros históricos declarados antes del namespace.
+    if(event.message.startsWith(DECLARED_NOTE)||event.kind==="declared-evidence")continue;
     if(event.kind==="delegation-executed"){delegations+=1;continue;}
     // Telemetría estructurada: el mensaje ES JSON puro (sin regex sobre texto).
     if(event.kind!=="usage-tokens")continue;
