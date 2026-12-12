@@ -44,7 +44,7 @@ export function gatewayEnvPresent():boolean{
 export function sdkChildEnv():Record<string,string>{
  const out:Record<string,string>={};
  const src=process.env;
- for(const k of ["PATH","HOME","XDG_DATA_HOME","XDG_STATE_HOME","XDG_CACHE_HOME","TMPDIR","LANG","LC_ALL","TZ","SHELL","ANTHROPIC_BASE_URL","ANTHROPIC_API_KEY","CLAUDE_CONFIG_DIR"]){
+ for(const k of ["PATH","HOME","XDG_DATA_HOME","XDG_STATE_HOME","XDG_CACHE_HOME","TMPDIR","LANG","LC_ALL","TZ","SHELL","ANTHROPIC_BASE_URL","ANTHROPIC_API_KEY","CLAUDE_CONFIG_DIR","FACTORY_CLAUDE_CODE_EXECUTABLE"]){
   const v=src[k];if(typeof v==="string"&&v)out[k]=v;
  }
  out.CLAUDE_AGENT_SDK_CLIENT_APP="software-factory-claude-adapter";

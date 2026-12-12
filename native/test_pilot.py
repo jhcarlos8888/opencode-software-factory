@@ -498,7 +498,7 @@ class Pilot(unittest.TestCase):
             self.assertEqual(cert2Body["verdict"],"BLOQUEADO")
             self.assertIn("modalidad_real_persistida",cert2Body["failedCriteria"])
             rem_sim=rpc("audit.mjs",[tool(1,"audit_remediation_real",{"auditRunId":sim_id,"fingerprint":"fp-1"})],ROOT,env)
-            self.assertTrue(body(rem_sim[0])["blocked"]); self.assertIn("Solo un run REAL",body(rem_sim[0])["reason"])
+            self.assertTrue(body(rem_sim[0])["blocked"]); self.assertIn("modalidad real/contract-test persistida",body(rem_sim[0])["reason"])
             # Negativa: run inexistente
             cert3=rpc("audit.mjs",[tool(1,"evaluate_certification",{"runId":"no-existe"})],ROOT,env)
             self.assertTrue(cert3[0]["result"]["isError"])
@@ -1075,7 +1075,7 @@ class Pilot(unittest.TestCase):
                 gw_env.pop("FACTORY_NATIVE_CLAUDE_QUERY_MODULE",None)
                 gw=subprocess.Popen(["node",str(PLUGIN/"runtime/gateway.mjs")],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=gw_env,cwd=str(ROOT))
                 info=json.loads(gw.stdout.readline())
-                real_env=dict(os.environ,FACTORY_STATE_DIR=str(state),FACTORY_NATIVE_CLAUDE_REAL="1",FACTORY_NATIVE_CLAUDE_GATEWAY_URL=f"http://127.0.0.1:{info['port']}",FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS="1000000",FACTORY_NATIVE_CLAUDE_TIMEOUT_MS="120000")
+                real_env=dict(os.environ,FACTORY_STATE_DIR=str(state),FACTORY_NATIVE_CLAUDE_REAL="1",FACTORY_NATIVE_CLAUDE_GATEWAY_URL=f"http://127.0.0.1:{info['port']}",FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS="1000000",FACTORY_NATIVE_CLAUDE_TIMEOUT_MS="120000",FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL="1")  # reconocimiento explícito del operador de pruebas (Fase I §I.4)
                 real_env.pop("FACTORY_NATIVE_CLAUDE_QUERY_MODULE",None);real_env.pop("FACTORY_NATIVE_CLAUDE_CONTRACT",None)
                 r=call("delegate.mjs","run_delegation",{"runId":rid,"agentId":"architect","instructions":"Reply exactly: OK synthetic"},real_env)
                 self.assertFalse(r["result"]["isError"],json.dumps(r)[:400])
@@ -1105,6 +1105,63 @@ class Pilot(unittest.TestCase):
                 except subprocess.TimeoutExpired: gw.kill();gw.wait()
                 if gw.stdout: gw.stdout.close()
                 if gw.stderr: gw.stderr.close()
+
+    def test_faseI_sandbox_mandatory_and_bwrap_isolation(self):
+        # §I.4: sin sandbox (ni reconocimiento explícito) la ruta real bloquea;
+        # con bwrap: decoy externo inaccesible, escritura denegada, credencial
+        # fuera de argv y binds al estado administrativo rechazados.
+        if not pathlib.Path("/usr/bin/bwrap").exists(): self.skipTest("bwrap ausente en el host")
+        with tempfile.TemporaryDirectory() as d:
+            state,project,db,rid,call=self._seed_claude_run(d,exact="openrouter/synthetic-claude",agents=("architect",))
+            env=dict(os.environ,FACTORY_STATE_DIR=str(state),FACTORY_NATIVE_CLAUDE_REAL="1",FACTORY_NATIVE_CLAUDE_GATEWAY_URL="http://127.0.0.1:9",FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS="100000")
+            env.pop("FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL",None); env.pop("FACTORY_SANDBOX_BWRAP",None)
+            r=body(call("delegate.mjs","run_delegation",{"runId":rid,"agentId":"architect","instructions":"Read README"},env))
+            self.assertTrue(r.get("blocked"),json.dumps(r)[:300]); self.assertIn("sandbox",r.get("reason","").lower())
+            with _conn(db) as c: self.assertEqual(c.execute("SELECT status FROM execution_agents WHERE agent_id='architect'").fetchone()[0],"queued")
+            # --- aislamiento bwrap directo (helper Node sobre el artefacto) ---
+            proj=pathlib.Path(d,"proj"); proj.mkdir(exist_ok=True); _,project2=pathlib.Path(proj,"README.md"),proj/"README.md"
+            (proj/"README.md").write_text("public readme\n")
+            decoy=pathlib.Path(d,"decoy.txt"); decoy.write_text("SECRET-DECOY-OUTSIDE")
+            st=pathlib.Path(d,"state"); (st/"control-center").mkdir(parents=True,exist_ok=True); (st/"control-center"/"secret.txt").write_text("ADMIN-SECRET")
+            helper=pathlib.Path(d,"sbx.mjs")
+            helper.write_text('''
+import {buildSandboxCommand,prepareSandboxExecutorRoot} from %s;
+import {execFileSync,spawn} from "node:child_process";
+import {readFileSync,statSync,existsSync} from "node:fs";
+const [PROJ,STATE,DECOY]=process.argv.slice(2);
+const grant={id:"testgrant",projectPath:PROJ,access:"ro",network:"loopback-only",createdAt:"2026-01-01",expiresAt:"2999-01-01",revoked:false};
+const root=prepareSandboxExecutorRoot(STATE,"testgrant");
+const FORBIDDEN=[STATE+"/control-center"];
+const SECRET="fgw_SECRETVALUE123";
+function spec(binary,args,env={}){return buildSandboxCommand({binary,args,projectPath:PROJ,executorRoot:root.root,grant,env:{PATH:"/usr/bin:/bin",ANTHROPIC_API_KEY:SECRET,...env},forbiddenBindPrefixes:FORBIDDEN,envFileKeys:["ANTHROPIC_API_KEY"]});}
+function run(binary,args,env={}){const s=spec(binary,args,env);try{const out=execFileSync(s.file,s.args,{encoding:"utf8",timeout:15000});return {code:0,out:String(out)};}catch(e){return {code:e.status??-1,out:String(e.stdout??"")+String(e.stderr??"")};}}
+const res={};
+res.catDecoy=run("/usr/bin/cat",[DECOY]);
+res.catState=run("/usr/bin/cat",[STATE+"/control-center/secret.txt"]);
+res.touch=run("/usr/bin/touch",[PROJ+"/pwned.txt"]);
+res.envPresent=run("/bin/sh",["-c",'test -n "$ANTHROPIC_API_KEY" && echo PRESENT']);
+let forbiddenRejected=false;try{spec("/usr/bin/cat",[PROJ+"/README.md"],{});}catch{} // baseline ok
+try{buildSandboxCommand({binary:"/usr/bin/cat",args:[],projectPath:PROJ,executorRoot:root.root,grant,env:{},forbiddenBindPrefixes:FORBIDDEN,extraRoBinds:[STATE+"/control-center"]});}catch{forbiddenRejected=true;}
+res.forbiddenRejected=forbiddenRejected;
+let traversalRejected=false;try{prepareSandboxExecutorRoot(STATE,"../evil");}catch{traversalRejected=true;}
+res.traversalRejected=traversalRejected;
+const s=spec("/usr/bin/sleep",["3"]);const child=spawn(s.file,s.args);
+await new Promise(r=>setTimeout(r,400));
+let cmdline="";try{cmdline=readFileSync("/proc/"+child.pid+"/cmdline","utf8");}catch{}
+res.secretInArgv=cmdline.includes(SECRET);
+res.envFileMode=(statSync(s.envFilePath).mode&0o777).toString(8);
+child.kill("SIGKILL");await new Promise(r=>child.once("exit",r));
+console.log(JSON.stringify(res));
+''' % json.dumps(str(PLUGIN/"runtime"/"sandbox.mjs")))
+            r=subprocess.run(["node",str(helper),str(proj),str(st),str(decoy)],capture_output=True,text=True,timeout=120,cwd=ROOT)
+            self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+            res=json.loads(r.stdout.strip().splitlines()[-1])
+            self.assertNotEqual(res["catDecoy"]["code"],0,res); self.assertNotIn("SECRET-DECOY",res["catDecoy"]["out"])
+            self.assertNotEqual(res["catState"]["code"],0,res); self.assertNotIn("ADMIN-SECRET",res["catState"]["out"])
+            self.assertNotEqual(res["touch"]["code"],0,res); self.assertFalse((proj/"pwned.txt").exists())
+            self.assertIn("PRESENT",res["envPresent"]["out"],res)
+            self.assertTrue(res["forbiddenRejected"],res); self.assertTrue(res["traversalRejected"],res)
+            self.assertFalse(res["secretInArgv"],res); self.assertEqual(res["envFileMode"],"600",res)
 
     def test_famr_delegate_guard(self):
         mock=str(ROOT/"test"/"opencode-mock.mjs")

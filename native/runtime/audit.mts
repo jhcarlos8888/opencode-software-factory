@@ -8,8 +8,8 @@ import {spawn,type ChildProcess} from "node:child_process";
 import {createServer as netServer} from "node:net";
 import {request as httpRequest} from "node:http";
 import {fileURLToPath} from "node:url";
-import {routerGuard,routerReserve,routerSettle,listFamrCandidates,issueGatewayCredential,revokeGatewayCredential,gatewayCredentialUsage,type GuardResult} from "./router-guard.mjs";
-import {sandboxEnabledFromEnv,activeSandboxGrant,buildSandboxCommand,appendSandboxReceipt,prepareSandboxExecutorRoot,buildSandboxEnv,sandboxServerBlockReason} from "./sandbox.mjs";
+import {routerGuard,routerReserve,routerSettle,listFamrCandidates,issueGatewayCredential,revokeGatewayCredential,revokeGatewayCredentialsForRun,gatewayCredentialUsage,type GuardResult} from "./router-guard.mjs";
+import {sandboxEnabledFromEnv,activeSandboxGrant,buildSandboxCommand,appendSandboxReceipt,findBwrap,prepareSandboxExecutorRoot,buildSandboxEnv,sandboxServerBlockReason,sandboxGrantsPath,type SandboxGrant} from "./sandbox.mjs";
 import {runClaudeNative} from "./claude-adapter.mjs";
 import {runClaudeViaAdapter,validateLoopbackGatewayUrl,modelIdentityMatches} from "./claude-subprocess.mjs";
 
@@ -260,7 +260,7 @@ async function call(name:unknown,a:unknown){
   if(!realEnabled)return {blocked:true,reason:"Ruta real deshabilitada: requiere autorización humana explícita (FACTORY_NATIVE_AUDIT_REAL fijado por el operador) y presupuesto (FACTORY_NATIVE_AUDIT_BUDGET_TOKENS).",authorizesExecution:false};
   if(!auxEngineEnabled())return {blocked:true,reason:"Ruta real bloqueada: el perfil activo deshabilita el motor auxiliar (profiles.json).",authorizesExecution:false};
   const budgetTokens=Number(process.env.FACTORY_NATIVE_AUDIT_BUDGET_TOKENS??"0");
-  if(!(budgetTokens>0))return {blocked:true,reason:"Ruta real bloqueada: presupuesto efectivo exigido (FACTORY_NATIVE_AUDIT_BUDGET_TOKENS).",authorizesExecution:false};
+  if(!Number.isSafeInteger(budgetTokens)||budgetTokens<=0||budgetTokens>10000000)return {blocked:true,reason:"Ruta real bloqueada: presupuesto efectivo exigido (entero positivo finito ≤10M; FACTORY_NATIVE_AUDIT_BUDGET_TOKENS).",authorizesExecution:false};
   const binary=process.env.FACTORY_NATIVE_AUDIT_REAL_BINARY??[join(homedir(),".opencode","bin","opencode"),...(process.env.PATH??"").split(":").map(d=>join(d,"opencode"))].find(c=>{try{readFileSync(c);return true;}catch{return false;}})??null;
   if(!binary)return {blocked:true,reason:"Ruta real bloqueada: binario OpenCode no disponible.",authorizesExecution:false};
   // A1: binario de contrato (override explícito del operador de pruebas) =>
@@ -277,6 +277,7 @@ async function call(name:unknown,a:unknown){
   let unknownReservedTokens=0; // C: consumo desconocido jamás es 0: se conserva el máximo reservado
   let unknownUsageTurns=0;
   const usageLog:{agent:string;model:string;turnTokens:number|null;total:number}[]=[];
+  let auditFinalStatus="failed";let auditGwId="";
   try{
    const runId=(contractBinary?"contract-":"real-")+randomUUID();
    // Fase B (auditor Claude): la ruta SDK en proceso HEREDABA las credenciales
@@ -290,9 +291,19 @@ async function call(name:unknown,a:unknown){
    // Claude no se envuelve en esta ruta (no hay servidor): fail-closed.
    const auditGatewayUrl=validateLoopbackGatewayUrl(process.env.FACTORY_NATIVE_CLAUDE_GATEWAY_URL);
    const auditClaudeQueryModule=process.env.FACTORY_NATIVE_CLAUDE_QUERY_MODULE;
-   const auditGatewayExecId="auditgw-"+runId;
+   const auditGatewayExecId="auditgw-"+runId;auditGwId=auditGatewayExecId;
    let auditGatewayReady=false;
-   if(!contractBinary&&!auditClaudeQueryModule&&auditGatewayUrl&&!sandboxEnabledFromEnv()&&roster.some(r=>r.engine==="claude")){
+   // Fase I §I.4/I.7: paridad de sandbox con el delegador — la ruta Claude de
+   // auditoría exige grant bwrap ro vigente o el reconocimiento explícito
+   // del operador (FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL=1) cuando
+   // bwrap no está activado. Sin sandbox jamás es productiva.
+   let auditSandboxGrant:SandboxGrant|null=null;
+   if(sandboxEnabledFromEnv()&&findBwrap()){
+    const gc=activeSandboxGrant(explicitReal,projectPath);
+    if(gc.grant&&gc.grant.access==="ro"&&!sandboxServerBlockReason(gc.grant))auditSandboxGrant=gc.grant;
+   }
+   const auditSandboxSatisfied=auditSandboxGrant!==null||(!sandboxEnabledFromEnv()&&process.env.FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL==="1");
+   if(!contractBinary&&!auditClaudeQueryModule&&auditGatewayUrl&&auditSandboxSatisfied&&roster.some(r=>r.engine==="claude")){
     try{
      createExecutionRecords({id:auditGatewayExecId,threadId:auditGatewayExecId,roundNumber:1,configurationSnapshot:{securityAuditGateway:{auditRunId:runId}} as never,continuityContext:"",projectPath,instructions:"Identidad gateway FAMR para invocaciones Claude de auditoría "+runId,status:"queued",startedAt:new Date().toISOString()},
       roster.filter(r=>r.engine==="claude").map(r=>({id:auditGatewayExecId+"-"+r.agentId,agentId:r.agentId,engine:r.engine,modelId:r.modelId,permissionProfile:"read-only" as const,status:"queued" as const})));
@@ -348,11 +359,25 @@ async function call(name:unknown,a:unknown){
         const cred=issueGatewayCredential(famrDbPath,{agentId:request.agentId,runId:auditGatewayExecId,threadId:auditGatewayExecId,ttlMs:invocationTimeoutMs+60000,policy:{maxTokens:remainingBudget,allowedModels:famrCandidates,modality:"audit-gateway"}});
         if(!cred)throw Error("claude_gateway_required: no se pudo emitir la credencial efímera del gateway para la auditoría.");
         gatewayCredentialPrefix=cred.prefix;invocationCredentialPrefix=cred.prefix;
-        const scratch=prepareSandboxExecutorRoot(explicitReal,"audit-claude-gateway");
+        const scratch=prepareSandboxExecutorRoot(explicitReal,auditSandboxGrant?auditSandboxGrant.id:"audit-claude-gateway");
         const childEnvGw=buildSandboxEnv({executor:scratch,sourceEnv:{LANG:process.env.LANG},extra:{PATH:process.env.PATH??"/usr/bin:/bin",ANTHROPIC_BASE_URL:auditGatewayUrl!,ANTHROPIC_API_KEY:cred.token,CLAUDE_CONFIG_DIR:join(scratch.home,".claude")}});
+        // Fase I §I.7: la cancelación de la auditoría se transmite a la
+        // invocación Claude en curso (poll del run + AbortSignal al adaptador).
+        const invAc=new AbortController();
+        const invPoll=setInterval(()=>{try{const row=getSecurityAuditRun(getFactoryDatabase(),runId);if(row?.runStatus==="incomplete"&&row.incompleteReason==="cancelled_by_user")invAc.abort();}catch{invAc.abort();}},200);
         try{
-         r=await runClaudeViaAdapter({adapterPath:fileURLToPath(new URL("./claude-adapter.mjs",import.meta.url)),env:childEnvGw,request:{prompt:request.prompt+"\n[MODELO EFECTIVO AUTORIZADO FAMR: "+effectiveModelId+(effectiveModelId!==request.modelId?" — contingencia §2; snapshot histórico intacto":"")+"]",modelId:effectiveModelId,cwd:projectPath,permissionProfile:"read-only",timeoutMs:invocationTimeoutMs}});
-        }finally{revokeGatewayCredential(famrDbPath,gatewayCredentialPrefix);gatewayCredentialPrefix="";}
+         let gwCommand:{file:string;args:string[]}|undefined;let gwEnv:Record<string,string>=childEnvGw;
+         if(auditSandboxGrant){
+          const adapterPathGw=fileURLToPath(new URL("./claude-adapter.mjs",import.meta.url));
+          const localClaude=join(homedir(),".local","bin","claude");
+          const extraBinds=[dirname(adapterPathGw),...(existsSync(localClaude)?[join(homedir(),".local","bin")]:[])];
+          const specEnv={...childEnvGw,...(existsSync(localClaude)&&process.env.FACTORY_CLAUDE_CODE_EXECUTABLE===undefined?{FACTORY_CLAUDE_CODE_EXECUTABLE:realpathSync(localClaude)}:{})};
+          const spec=buildSandboxCommand({binary:process.execPath,args:[adapterPathGw],projectPath,executorRoot:scratch.root,grant:auditSandboxGrant,env:specEnv,extraRoBinds:extraBinds,forbiddenBindPrefixes:[join(explicitReal,"control-center"),sandboxGrantsPath(explicitReal),join(explicitReal,"sandbox-receipts.jsonl")],envFileKeys:["ANTHROPIC_API_KEY"]});
+          gwCommand={file:spec.file,args:spec.args};gwEnv={};
+          appendSandboxReceipt(explicitReal,{kind:"audit-claude-gateway",agentId:request.agentId,model:effectiveModelId,projectPath,access:auditSandboxGrant.access,network:auditSandboxGrant.network,unshareNet:spec.unshareNet,envKeys:spec.envKeys,binary:process.execPath,grantId:auditSandboxGrant.id,executorRoot:spec.executorRoot});
+         }
+         r=await runClaudeViaAdapter({adapterPath:fileURLToPath(new URL("./claude-adapter.mjs",import.meta.url)),env:gwEnv,signal:invAc.signal,command:gwCommand,request:{prompt:request.prompt+"\n[MODELO EFECTIVO AUTORIZADO FAMR: "+effectiveModelId+(effectiveModelId!==request.modelId?" — contingencia §2; snapshot histórico intacto":"")+"]",modelId:effectiveModelId,cwd:projectPath,permissionProfile:"read-only",timeoutMs:invocationTimeoutMs}});
+        }finally{clearInterval(invPoll);revokeGatewayCredential(famrDbPath,gatewayCredentialPrefix,"audit-invocation-finished");gatewayCredentialPrefix="";try{rmSync(join(scratch.root,".factory-env"),{force:true});rmSync(scratch.root,{recursive:true,force:true});}catch{}}
         if(!Array.isArray(r.toolsUsed)||r.toolsUsed.some(t=>!["Read","Grep","Glob","LS"].includes(String(t))))throw Error("tool_not_authorized: herramienta fuera del contrato read-only de auditoría.");
        }else{
         throw Error("claude_gateway_required: sin módulo de contrato ni gateway FAMR loopback con identidad de ejecución para esta auditoría; ruta SDK directa con credenciales generales bloqueada (Fase B).");
@@ -425,13 +450,18 @@ async function call(name:unknown,a:unknown){
     {db,invoker,log:e=>{logs.push({area:e.area,kind:e.kind,message:e.message});},isCancelled:cancelled},
     {runId,projectPath,profile,intent:"full_audit",scope:{kind:"directory",scopePaths},budget:{maxInvocations:budget.maxInvocations,maxConcurrency:1,maxDurationMs:budget.maxDurationMs},sourceRef:null,sourceDirty:false,roster,priorRuns:[]}
    );
-   // A1: modalidad persistida por el runtime junto al run; contract-test jamás
-   // es evidencia productiva y el certificador lo rechaza siempre.
-   const mode:ExecutionModeArtifact={kind:contractBinary?"contract-test":"real",recordedAt:new Date().toISOString(),contractBinary,budgetTokens,tokensUsed:tokensUsed+unknownReservedTokens,unknownUsageTurns,runId:outcome.runId};
+   auditFinalStatus=outcome.status==="complete"?"succeeded":"failed";
+   // A1/Fase I §I.7: modalidad persistida por el runtime; CUALQUIER componente
+   // de contrato (binario OpenCode O módulo Claude) contamina la ejecución:
+   // jamás se reetiqueta como real y el certificador la rechaza siempre.
+   const mode:ExecutionModeArtifact={kind:contractBinary||auditClaudeQueryModule?"contract-test":"real",recordedAt:new Date().toISOString(),contractBinary,budgetTokens,tokensUsed:tokensUsed+unknownReservedTokens,unknownUsageTurns,runId:outcome.runId};
    try{persistExecutionMode(outcome.runId,projectPath,mode);}catch{/* sin artefacto => el certificador bloquea (fail-closed) */}
    return {executionMode:mode.kind,runId:outcome.runId,status:outcome.status,incompleteReason:outcome.incompleteReason,phasesComplete:outcome.phasesComplete,pendingUnits:outcome.pendingUnits,unvalidatedFingerprints:outcome.unvalidatedFingerprints,ledgerValidator:outcome.ledgerValidator,findingsValidator:outcome.findingsValidator,invocations:usageLog.length,budgetTokens,tokensUsed:tokensUsed+unknownReservedTokens,unknownUsageTurns,usageTail:usageLog.slice(-10),provenance:mode.kind,note:mode.kind==="real"?"Auditoría ejecutada por la ruta productiva contra el motor OpenCode real bajo gates (autorización humana, perfil, presupuesto). Los hallazgos provienen del motor; usa evaluate_certification.":"PRUEBA DE CONTRATO: ruta productiva ejercida contra binario de contrato del operador de pruebas; demuestra el cableado, NO evidencia productiva. El certificador la rechazará siempre.",logsTail:logs.slice(-10)};
   }finally{
    server?.kill();
+   // Fase I §I.7: cierre de la ejecución de identidad del gateway (éxito,
+   // fallo o cancelación) + revocación de TODAS sus credenciales vivas.
+   try{if(auditGwId){updateExecutionRun(auditGwId,auditFinalStatus as never,true);revokeGatewayCredentialsForRun(famrDbPath,auditGwId,"audit-finished");}}catch{}
   }
  }
  if(name==="evaluate_certification"){
@@ -481,13 +511,16 @@ async function call(name:unknown,a:unknown){
   if(!realEnabled)return {blocked:true,reason:"Ruta real de remediación deshabilitada: requiere autorización humana explícita (FACTORY_NATIVE_AUDIT_REAL) y presupuesto (FACTORY_NATIVE_AUDIT_BUDGET_TOKENS).",authorizesExecution:false};
   if(!auxEngineEnabled())return {blocked:true,reason:"Ruta real bloqueada: el perfil activo deshabilita el motor auxiliar (profiles.json).",authorizesExecution:false};
   const budgetTokens=Number(process.env.FACTORY_NATIVE_AUDIT_BUDGET_TOKENS??"0");
-  if(!(budgetTokens>0))return {blocked:true,reason:"Ruta real bloqueada: presupuesto efectivo exigido.",authorizesExecution:false};
+  if(!Number.isSafeInteger(budgetTokens)||budgetTokens<=0||budgetTokens>10000000)return {blocked:true,reason:"Ruta real bloqueada: presupuesto efectivo exigido (entero positivo finito ≤10M).",authorizesExecution:false};
   const binary=process.env.FACTORY_NATIVE_AUDIT_REAL_BINARY??[join(homedir(),".opencode","bin","opencode"),...(process.env.PATH??"").split(":").map(d=>join(d,"opencode"))].find(c=>{try{readFileSync(c);return true;}catch{return false;}})??null;
   if(!binary)return {blocked:true,reason:"Ruta real bloqueada: binario OpenCode no disponible.",authorizesExecution:false};
   // Solo auditorías REALES completas con validadores aprobados; una simulación
-  // jamás sirve de base para remediación productiva.
-  const auditMode=auditRunId.startsWith("real-")?"real":(auditRunId.startsWith("contract-")?"contract-test":null);
-  if(auditMode===null)return {blocked:true,reason:"Solo un run REAL (o de contrato, prefijos real-/contract-) admite remediación por esta ruta; las simulaciones (sim-) no son reetiquetables ni base productiva.",authorizesExecution:false};
+  // jamás sirve de base para remediación productiva. Fase I §I.7: la modalidad
+  // sale del ARTEFACTO del runtime (nunca del prefijo del runId): sin artefacto
+  // o con modalidad simulation ⇒ bloqueado; contract-test ⇒ jamás productiva.
+  const modeArtifact=readExecutionMode(auditRunId);
+  const auditMode=modeArtifact&&(modeArtifact.kind==="real"||modeArtifact.kind==="contract-test")?modeArtifact.kind:null;
+  if(auditMode===null)return {blocked:true,reason:"Solo un run con modalidad real/contract-test persistida en artefacto admite remediación por esta ruta; las simulaciones no son reetiquetables ni base productiva (sin artefacto: bloqueado fail-closed).",authorizesExecution:false};
   const db=getFactoryDatabase();
   const original=getSecurityAuditRun(db,auditRunId);
   if(!original||original.runStatus!=="complete"||original.ledgerValidator!=="pass"||original.findingsValidator!=="pass")return {blocked:true,reason:"La auditoría real debe estar completa con ambos validadores aprobados.",authorizesExecution:false};
@@ -544,6 +577,11 @@ async function call(name:unknown,a:unknown){
       recordFocusedEngineResult(db,focusedExecutionRunId,blockedResult);
       return blockedResult;
      }
+     // Fase I §I.7: la revalidación focalizada con verificadores Claude sigue
+     // EXPLÍCITAMENTE BLOQUEADA fuera del contrato (liquidación conservadora
+     // settled_unknown ya aplicada; jamás se invoca sin identidad de gateway
+     // por intento equivalente a la del delegador). Con binario de contrato,
+     // el verificador Claude se ejerce contra el doble etiquetado contrato.
      if(request.verifier.engine==="claude"&&!CONTRACT_BINARY){
       if(remDecisionId!=null)routerSettle(famrDbPath,remDecisionId,null);
       appendExecutionAgent({id:request.instanceId,runId:focusedExecutionRunId,agentId:request.verifier.agentId,engine:request.verifier.engine,modelId:request.verifier.modelId,permissionProfile:"read-only",status:"queued"});

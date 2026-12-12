@@ -1,14 +1,24 @@
 import {createInterface} from "node:readline";
 import {homedir} from "node:os";
 import {dirname,join,resolve} from "node:path";
-import {accessSync,constants,mkdirSync,readFileSync,realpathSync} from "node:fs";
+import {accessSync,constants,mkdirSync,readFileSync,realpathSync,rmSync,statSync} from "node:fs";
 import {spawn,execFile,type ChildProcess} from "node:child_process";
 import {fileURLToPath} from "node:url";
 import {createServer as netServer} from "node:net";
 import {request as httpRequest} from "node:http";
 import {routerGuard,routerReserve,routerSettle,routerRelease,listFamrCandidates,setProviderCooldown,issueGatewayCredential,revokeGatewayCredential,gatewayCredentialUsage} from "./router-guard.mjs";
-import {sandboxEnabledFromEnv,activeSandboxGrant,buildSandboxCommand,appendSandboxReceipt,findBwrap,prepareSandboxExecutorRoot,buildSandboxEnv,sandboxServerBlockReason,type SandboxGrant,type SandboxExecutorRoot} from "./sandbox.mjs";
+import {sandboxEnabledFromEnv,activeSandboxGrant,buildSandboxCommand,appendSandboxReceipt,findBwrap,prepareSandboxExecutorRoot,buildSandboxEnv,sandboxServerBlockReason,sandboxGrantsPath,type SandboxGrant,type SandboxExecutorRoot} from "./sandbox.mjs";
 import {runClaudeViaAdapter,validateLoopbackGatewayUrl,modelIdentityMatches} from "./claude-subprocess.mjs";
+/** Fase I §I.4: ejecutable Claude del sistema para enlazarlo RO en el sandbox
+ * (misma resolución que el adaptador: env del operador → PATH → ~/.local/bin). */
+function resolveClaudeExecutableForDelegate():string|null{
+ const isExec=(p:string):boolean=>{try{accessSync(p,constants.X_OK);return statSync(p).isFile();}catch{return false;}};
+ const override=process.env.FACTORY_CLAUDE_CODE_EXECUTABLE;
+ if(override&&override.startsWith("/")&&isExec(override))return override;
+ for(const dir of (process.env.PATH??"").split(":").filter(Boolean)){const c=join(dir,"claude");if(isExec(c))return c;}
+ const homeBin=join(homedir(),".local","bin","claude");
+ return isExec(homeBin)?homeBin:null;
+}
 
 // Fase 5 — OpenCode como motor auxiliar (slice 1: preparación validada).
 // Contrato: la delegación se PREPARA con validación determinista completa
@@ -216,13 +226,18 @@ async function runClaudeReal(runId:string,agentId:string,args:Record<string,unkn
  const prefMax=guard.prefMaxTokensPerRun;
  if(typeof prefMax!=="number"||!Number.isSafeInteger(prefMax)||prefMax<=0)return blocked("Claude real: el pref persistido no declara un presupuesto por run positivo; sin tope verificable no se ejecuta.");
  if(budget>prefMax)return blocked("Claude real: el presupuesto efectivo ("+budget+") supera el tope persistido del pref ("+prefMax+"); no se eleva por entorno del ejecutor.");
- // Sandbox bwrap (si el operador lo exige): grant humano vigente, acceso
- // ro para esta ruta read-only, network=none incompatible con gateway.
+ // Fase I §I.4: SANDBOX OBLIGATORIO para la ruta productiva. Solo cede si el
+ // operador fijó FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL=1 reconociendo
+ // expresamente el riesgo (HOME temporal + tools declarativas NO equivalen a
+ // aislamiento). network=none incompatible con gateway loopback del host;
+ // STRICT_NETWORK jamás se finge: bwrap no puede restringir a «solo gateway».
+ if(process.env.FACTORY_NATIVE_CLAUDE_SANDBOX_STRICT_NETWORK==="1")return blocked("Claude real (sandbox): aislamiento de red estricto (solo gateway) no garantizable con bwrap en este host (loopback-only conserva conectividad externa); perfil bloqueado por diseño, jamás se finge aislamiento.");
  let sandboxGrant:SandboxGrant|null=null;
- if(sandboxEnabledFromEnv()){
-  if(!findBwrap())return blocked("Claude real: FACTORY_SANDBOX_BWRAP=1 pero bwrap no está disponible; fail-closed.");
+ const allowUnsandboxed=process.env.FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL==="1";
+ if(sandboxEnabledFromEnv()||!allowUnsandboxed){
+  if(!findBwrap())return blocked("Claude real (sandbox): bwrap no disponible; la ruta productiva exige sandbox o el reconocimiento explícito FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL=1 del operador; fail-closed.");
   const gc=activeSandboxGrant(explicitReal,projectReal);
-  if(!gc.grant)return blocked("Claude real (sandbox): "+gc.reason+".");
+  if(!gc.grant)return blocked("Claude real (sandbox): "+gc.reason+". Sin grant vigente solo cabe FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL=1 del operador, reconociendo el riesgo.");
   if(gc.grant.access!=="ro")return blocked("Claude real (sandbox): esta ruta es read-only y exige grant de solo lectura.");
   const netBlock=sandboxServerBlockReason(gc.grant);
   if(netBlock)return blocked("Claude real (sandbox): "+netBlock+".");
@@ -234,7 +249,7 @@ async function runClaudeReal(runId:string,agentId:string,args:Record<string,unkn
  if(Number(claim.changes)!==1)return blocked("Claude real: especialista o ronda ya reclamados/cerrados.");
  const ac=new AbortController();
  const poll=setInterval(()=>{try{const r=getExecutionSnapshot(runId);if(!r||!["queued","running","waiting"].includes(r.run.status))ac.abort();}catch{ac.abort();}},150);
- let credentialPrefix="";
+ let credentialPrefix="";let scratchRoot="";
  try{
   // Fase I §I.3: conjunto EXPLÍCITO de contingencias autorizadas = candidatos
   // FAMR que la guardia admite (record:false); el primario manda. La credencial
@@ -248,7 +263,7 @@ async function runClaudeReal(runId:string,agentId:string,args:Record<string,unkn
   const cred=issueGatewayCredential(dbPath,{agentId,runId,threadId,ttlMs:timeoutMs+60000,policy:{maxTokens:budget,allowedModels:authorizedModels,modality:"delegate-real"}});
   if(!cred)throw Error("Claude real: no se pudo emitir la credencial efímera de ejecución del gateway.");
   credentialPrefix=cred.prefix;
-  const scratch=prepareSandboxExecutorRoot(explicitReal,sandboxGrant?sandboxGrant.id:"claude-real");
+  const scratch=prepareSandboxExecutorRoot(explicitReal,sandboxGrant?sandboxGrant.id:"claude-real");scratchRoot=scratch.root;
   const adapterPath=fileURLToPath(new URL("./claude-adapter.mjs",import.meta.url));
   const extraEnv:Record<string,string>={PATH:process.env.PATH??"/usr/bin:/bin",ANTHROPIC_BASE_URL:gatewayUrl,ANTHROPIC_API_KEY:cred.token,CLAUDE_CONFIG_DIR:join(scratch.home,".claude")};
   const childEnv=buildSandboxEnv({executor:scratch,sourceEnv:{LANG:process.env.LANG},extra:extraEnv});
@@ -256,9 +271,13 @@ async function runClaudeReal(runId:string,agentId:string,args:Record<string,unkn
   let command:{file:string;args:string[]}|undefined;
   let spawnEnv:Record<string,string>=childEnv;
   if(sandboxGrant){
-   // Hijo confinado: bwrap con proyecto RO, raíz ejecutora RW y binds RO del
-   // adaptador y del ejecutable Claude del SDK si vivieran fuera.
-   const spec=buildSandboxCommand({binary:process.execPath,args:[adapterPath],projectPath:projectReal,executorRoot:scratch.root,grant:sandboxGrant,env:childEnv,extraRoBinds:[adapterDir]});
+   // Hijo confinado: proyecto RO, raíz ejecutora RW, binds RO validados
+   // (adaptador + ejecutable Claude del SDK), estado administrativo jamás
+   // enlazado y credencial efímera FUERA de argv (archivo 0600 interno).
+   const claudeExe=resolveClaudeExecutableForDelegate();
+   const extraBinds=[adapterDir,...(claudeExe?[dirname(realpathSync(claudeExe))]:[])];
+   const specEnv={...childEnv,...(claudeExe?{FACTORY_CLAUDE_CODE_EXECUTABLE:realpathSync(claudeExe)}:{})};
+   const spec=buildSandboxCommand({binary:process.execPath,args:[adapterPath],projectPath:projectReal,executorRoot:scratch.root,grant:sandboxGrant,env:specEnv,extraRoBinds:extraBinds,forbiddenBindPrefixes:[join(explicitReal,"control-center"),sandboxGrantsPath(explicitReal),join(explicitReal,"sandbox-receipts.jsonl")],envFileKeys:["ANTHROPIC_API_KEY"]});
    command={file:spec.file,args:spec.args};spawnEnv={};
    appendSandboxReceipt(explicitReal,{kind:"delegate-claude-real",agentId,model:agent.modelId,projectPath:projectReal,access:sandboxGrant.access,network:sandboxGrant.network,unshareNet:spec.unshareNet,envKeys:spec.envKeys,binary:process.execPath,grantId:sandboxGrant.id,executorRoot:spec.executorRoot});
   }
@@ -296,7 +315,7 @@ async function runClaudeReal(runId:string,agentId:string,args:Record<string,unkn
   try{updateExecutionAgent(agent.id,{status:ac.signal.aborted?"cancelled":"failed",error:reason,finishedAt:new Date().toISOString()});}catch{}
   try{addExecutionEvent(runId,"delegate","delegation-failed","Claude real: "+reason);}catch{}
   throw Error(reason);
- }finally{clearInterval(poll);if(credentialPrefix)revokeGatewayCredential(dbPath,credentialPrefix);}
+ }finally{clearInterval(poll);if(credentialPrefix)revokeGatewayCredential(dbPath,credentialPrefix,"delegate-finished");if(scratchRoot){try{rmSync(join(scratchRoot,".factory-env"),{force:true});}catch{}try{rmSync(scratchRoot,{recursive:true,force:true});}catch{}}}
 }
 
 const defs=[

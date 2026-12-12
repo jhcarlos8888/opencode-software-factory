@@ -1,4 +1,4 @@
-import {existsSync,readFileSync,appendFileSync,mkdirSync} from "node:fs";
+import {existsSync,readFileSync,appendFileSync,mkdirSync,realpathSync,writeFileSync,chmodSync} from "node:fs";
 import {randomUUID} from "node:crypto";
 import {join,resolve,dirname} from "node:path";
 import {createHash} from "node:crypto";
@@ -24,6 +24,10 @@ import {createHash} from "node:crypto";
 //   garantiza que el servidor escucha en 127.0.0.1 (contraseña efímera).
 // · Recibos append-only con hash encadenado en <estado>/sandbox-receipts.jsonl.
 export interface SandboxGrant{id:string;projectPath:string;access:"ro"|"rw";network:"loopback-only"|"none";createdAt:string;expiresAt:string;revoked:boolean;revokedAt?:string}
+/** Fase I §I.4: el id del grant se usa como segmento de ruta (raíz ejecutora);
+ * fuera de esta forma estricta jamás se compone una ruta con él. */
+export const SANDBOX_GRANT_ID_RE=/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+export function validSandboxGrantId(id:unknown):boolean{return typeof id==="string"&&SANDBOX_GRANT_ID_RE.test(id);}
 export function sandboxGrantsPath(stateDir:string):string{return join(stateDir,"sandbox-grants.json");}
 export function readSandboxGrants(stateDir:string):{grants:SandboxGrant[];error:string|null}{
  try{
@@ -31,7 +35,7 @@ export function readSandboxGrants(stateDir:string):{grants:SandboxGrant[];error:
   if(parsed.version!==1||!Array.isArray(parsed.grants))return {grants:[],error:"formato de grants inválido"};
   const grants:SandboxGrant[]=[];
   for(const g of parsed.grants as Array<Record<string,unknown>>){
-   if(typeof g.id!=="string"||typeof g.projectPath!=="string"||(g.access!=="ro"&&g.access!=="rw")||typeof g.expiresAt!=="string"||typeof g.createdAt!=="string"||typeof g.revoked!=="boolean")return {grants:[],error:"grant malformado en archivo"};
+   if(!validSandboxGrantId(g.id)||typeof g.projectPath!=="string"||(g.access!=="ro"&&g.access!=="rw")||typeof g.expiresAt!=="string"||typeof g.createdAt!=="string"||typeof g.revoked!=="boolean")return {grants:[],error:"grant malformado en archivo (id fuera de la forma estricta o campos inválidos)"};
    grants.push({id:g.id,projectPath:g.projectPath,access:g.access,network:g.network==="none"?"none":"loopback-only",createdAt:g.createdAt,expiresAt:g.expiresAt,revoked:g.revoked,...(typeof g.revokedAt==="string"?{revokedAt:g.revokedAt}:{})});
   }
   return {grants,error:null};
@@ -51,6 +55,7 @@ export function activeSandboxGrant(stateDir:string,projectPath:string,at=new Dat
 export interface SandboxExecutorRoot{root:string;home:string;data:string;state:string;cache:string}
 /** Raíz ejecutora efímera por invocación (scratch del ejecutor; NO es estado autoritativo). */
 export function prepareSandboxExecutorRoot(stateDir:string,grantId:string):SandboxExecutorRoot{
+ if(!validSandboxGrantId(grantId))throw Error("sandbox: grantId inválido para componer la raíz ejecutora; fail-closed.");
  const root=join(stateDir,".sandbox-runs",grantId,randomUUID());
  const dirs={home:join(root,"home"),data:join(root,"data"),state:join(root,"state"),cache:join(root,"cache")};
  for(const d of Object.values(dirs))mkdirSync(d,{recursive:true,mode:0o700});
@@ -83,10 +88,25 @@ export function findBwrap():string|null{
  for(const c of ["/usr/bin/bwrap","/bin/bwrap"]){if(existsSync(c))return c;}
  return null;
 }
-export interface SandboxSpec{file:string;args:string[];grant:SandboxGrant;unshareNet:boolean;executorRoot:string;envKeys:string[]}
-export function buildSandboxCommand(opts:{binary:string;args:string[];projectPath:string;executorRoot:string;grant:SandboxGrant;env:Record<string,string>;serverMode?:boolean;unshareNet?:boolean;extraRoBinds?:string[]}):SandboxSpec{
+export interface SandboxSpec{file:string;args:string[];grant:SandboxGrant;unshareNet:boolean;executorRoot:string;envKeys:string[];envFilePath:string|null}
+function canonicalDir(p:string):string{try{return realpathSync(p);}catch{return resolve(p);}}
+function isUnderOrEqual(dir:string,prefix:string):boolean{return dir===prefix||dir.startsWith(prefix+"/");}
+/** Fase I §I.4: validación canónica de binds. Ningún bind puede ser "/", apuntar
+ * al estado administrativo (prefijos prohibidos del llamador) ni solapar
+ * proyecto↔raíz ejecutora. Los symlinks se resuelven ANTES de componer argv. */
+function validateBind(dir:string,forbidden:string[],what:string):string{
+ const canon=canonicalDir(dir);
+ if(canon==="/")throw Error(`sandbox: bind ${what} canónico es "/"; rechazado.`);
+ for(const f of forbidden){const fc=canonicalDir(f);if(isUnderOrEqual(canon,fc))throw Error(`sandbox: bind ${what} (${canon}) cae dentro del estado administrativo prohibido (${fc}); rechazado.`);}
+ return canon;
+}
+export function buildSandboxCommand(opts:{binary:string;args:string[];projectPath:string;executorRoot:string;grant:SandboxGrant;env:Record<string,string>;serverMode?:boolean;unshareNet?:boolean;extraRoBinds?:string[];forbiddenBindPrefixes?:string[];envFileKeys?:string[]}):SandboxSpec{
  const bwrap=findBwrap();
  if(!bwrap)throw Error("bwrap no disponible en el host (se esperaba /usr/bin/bwrap); sandbox fail-closed.");
+ const forbidden=opts.forbiddenBindPrefixes??[];
+ const projectCanon=validateBind(opts.projectPath,forbidden,"proyecto");
+ const executorCanon=validateBind(opts.executorRoot,forbidden,"raíz ejecutora");
+ if(isUnderOrEqual(projectCanon,executorCanon)||isUnderOrEqual(executorCanon,projectCanon))throw Error("sandbox: proyecto y raíz ejecutora se solapan; rechazado.");
  // network=none ⇒ SIEMPRE --unshare-net (un grant "none" jamás deja red);
  // en modo servidor es incompatible y debe bloquearse antes (defensa en profundidad).
  const effectiveUnshareNet=opts.grant.network==="none"?true:Boolean(opts.unshareNet);
@@ -96,30 +116,48 @@ export function buildSandboxCommand(opts:{binary:string;args:string[];projectPat
  for(const dir of ["/usr","/bin","/lib","/lib64"]){if(existsSync(dir))a.push("--ro-bind",dir,dir);}
  a.push("--proc","/proc","--dev","/dev","--tmpfs","/tmp");
  const bindMode=opts.grant.access==="rw"?"--bind":"--ro-bind";
- a.push(bindMode,opts.projectPath,opts.projectPath);
+ a.push(bindMode,projectCanon,projectCanon);
  // ÚNICO bind escribible: la raíz ejecutora efímera. El estado administrativo
  // autoritativo (SQLite/grants/políticas/recibos) no se enlaza jamás.
- a.push("--bind",opts.executorRoot,opts.executorRoot);
+ a.push("--bind",executorCanon,executorCanon);
  // El intérprete actual (node del ejecutor) y su directorio: los shebangs
  // `#!/usr/bin/env node` deben resolver node DENTRO del sandbox.
  const nodeDir=dirname(process.execPath);
- const covered=(dir:string)=>dir.startsWith("/usr")||dir.startsWith("/bin")||dir===opts.projectPath||dir===opts.executorRoot||dir.startsWith(opts.executorRoot+"/")||dir.startsWith(opts.projectPath+"/");
- if(!covered(nodeDir))a.push("--ro-bind",nodeDir,nodeDir);
+ const covered=(dir:string)=>dir.startsWith("/usr")||dir.startsWith("/bin")||isUnderOrEqual(dir,projectCanon)||isUnderOrEqual(dir,executorCanon);
+ if(!covered(nodeDir)){const nd=validateBind(nodeDir,forbidden,"node");a.push("--ro-bind",nd,nd);}
  const env={...opts.env};
  if(!env.PATH)env.PATH=nodeDir+":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+ // Fase I §I.4: las claves declaradas secretas JAMÁS viajan en argv (--setenv
+ // es visible en /proc/<pid>/cmdline). Se escriben en un archivo 0600 dentro
+ // de la raíz ejecutora (bind RW ya presente) y el comando interno las carga.
+ const envFileKeys=(opts.envFileKeys??[]).filter(k=>k in env);
+ let envFilePath:string|null=null;
+ if(envFileKeys.length){
+  envFilePath=join(executorCanon,".factory-env");
+  const body=envFileKeys.sort().map(k=>`export ${k}='${String(env[k]).replace(/'/g,"'\\''")}'`).join("\n")+"\n";
+  writeFileSync(envFilePath,body,{mode:0o600,flag:"w"});
+  chmodSync(envFilePath,0o600);
+  for(const k of envFileKeys)delete env[k];
+  env.FACTORY_ENV_FILE=envFilePath;
+ }
  for(const k of Object.keys(env).sort())a.push("--setenv",k,env[k]!);
  // El binario puede vivir fuera de los binds anteriores (p. ej. script de contrato).
  const binDir=resolve(opts.binary,"..");
- if(!opts.binary.startsWith("/usr")&&!opts.binary.startsWith("/bin")&&!covered(binDir))a.push("--ro-bind",binDir,binDir);
+ if(!opts.binary.startsWith("/usr")&&!opts.binary.startsWith("/bin")&&!covered(binDir)){const bd=validateBind(binDir,forbidden,"binario");a.push("--ro-bind",bd,bd);}
  // Binds RO adicionales explícitos (p. ej. directorio del adaptador Claude):
- // cada uno se valida contra el estado administrativo (jamás se enlaza).
+ // cada uno validado canónicamente contra el estado administrativo.
  for(const extra of opts.extraRoBinds??[]){
-  const dir=resolve(extra);
+  const dir=canonicalDir(extra);
   if(dir==="/"||covered(dir))continue;
-  a.push("--ro-bind",dir,dir);
+  const vd=validateBind(dir,forbidden,"extra");
+  a.push("--ro-bind",vd,vd);
  }
- a.push("--chdir",opts.projectPath,"--",opts.binary,...opts.args);
- return {file:bwrap,args:a,grant:opts.grant,unshareNet:effectiveUnshareNet,executorRoot:opts.executorRoot,envKeys:Object.keys(env).sort()};
+ if(envFilePath){
+  a.push("--chdir",projectCanon,"--","/bin/sh","-c",'set -a; . "$1"; shift; exec "$@"',"sh",envFilePath,opts.binary,...opts.args);
+ }else{
+  a.push("--chdir",projectCanon,"--",opts.binary,...opts.args);
+ }
+ return {file:bwrap,args:a,grant:opts.grant,unshareNet:effectiveUnshareNet,executorRoot:executorCanon,envKeys:Object.keys({...opts.env,...env}).sort(),envFilePath};
 }
 export function sandboxEnabledFromEnv(env:Record<string,string|undefined>=process.env):boolean{return env.FACTORY_SANDBOX_BWRAP==="1";}
 export function appendSandboxReceipt(stateDir:string,entry:Record<string,unknown>):string{
