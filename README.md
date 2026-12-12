@@ -245,7 +245,9 @@ Se consultan como referencia; no conceden permisos adicionales ni garantizan que
 
 El manifiesto MCP es `native/plugin/.mcp.json`. Los servidores se empaquetan en `native/dist/factory/runtime/`; el estado ledger/delegate/audit/router de sesión se configura en `${CLAUDE_PLUGIN_DATA}/ledger-state`. Usa el directorio efectivo reportado por doctor, no el del panel anterior.
 
-**Paridad MCP (Misión III adicional, 2026-12-12):** Context7 y Playwright están integrados y certificados con evidencia en sesión real (coordinador y subagentes; ver coste de esquemas y límites en [17-mision-iii-paridad-mcp.md](docs/claude-native-factory/17-mision-iii-paridad-mcp.md)). REA se integra por su CLI oficial + skill preservada (reverse/architect): su MCP de 170 herramientas mide ~489k tokens de esquemas (inviable como base) y la vía por-agente no despachó en sesión real; el Auditor ya clasifica sus 170 herramientas si el operador lo registra en su scope. Playwright usa perfil aislado y binario fijado del caché local; el Auditor determinista clasifica cada herramienta externa (allow/ask/deny explícitos, fail-closed ante desconocidas; `browser_run_code_unsafe` denegado siempre). Dentro de hijos delegados en sandbox, Context7 va adjunto pero su despacho por el modelo hijo **no** está certificado (frontera documentada).
+**Paridad MCP (Misión III adicional, 2026-12-12):** Context7 y Playwright están integrados y certificados con evidencia en sesión real (coordinador y subagentes; ver coste de esquemas y límites en [17-mision-iii-paridad-mcp.md](docs/claude-native-factory/17-mision-iii-paridad-mcp.md)). REA se integra por su CLI oficial + skill preservada (reverse/architect): su MCP de 170 herramientas mide ~489k tokens de esquemas (inviable como base) y la vía por-agente no despachó en sesión real; el Auditor ya clasifica sus 170 herramientas si el operador lo registra en su scope. Playwright usa perfil aislado y binario fijado del caché local; el Auditor determinista clasifica cada herramienta externa (allow/ask/deny explícitos, fail-closed ante desconocidas; `browser_run_code_unsafe` denegado siempre).
+
+**Misión IV (2026-12-12, ver [18-mision-iv.md](docs/claude-native-factory/18-mision-iv.md)):** (1) **REA-lite** propio sobre la CLI de REA (5 herramientas estáticas confinadas al proyecto, con evidencia; el dinámico queda fuera de lite bajo `ask`); (2) el Auditor **valida argumentos** (decoy fuera del proyecto, secretos en consultas Context7, URLs/subidas/capturas Playwright) y el sandbox enlaza solo `/etc` mínimo; (3) Playwright se lanza vía detector portable que **jamás descarga**; (4) Context7 **sí despacha** en hijos delegados sandbox (verificado en real); (5) `plan_task` gana modos **Quick/Adaptive/Deep** y el benchmark justo mismo-cliente no mostró ventaja adaptativa en entregas pequeñas (directo: mitad de invocaciones, mismos aciertos 6/8); (6) `models.py routes` expone la matriz de rutas por especialista y los perfiles `balanced` (canónico) y `premium` (preparado, **sin habilitar pago**) quedan guardados sin aplicar; (7) contingencia **LM Studio** preparada y deshabilitada en el registro (servidor apagado; acción exacta del operador en doctor/doc 18); (8) la auditoría Claude real por fin ejecuta (cuatro defectos corregidos: FK de identidad, ruta del adaptador por `argv[1]`, bind real del ejecutable, raíz por invocación) con fases 1–6 y validadores `pass`, pero el hunter de Ember trunca su JSON: la unidad de cobertura queda pendiente y la certificación sigue **`BLOQUEADO`**.
 
 ## Flujo de trabajo
 
@@ -364,6 +366,7 @@ Guarda propuestas y exportaciones fuera del repositorio público. Para aplicar u
 - La certificación distingue declared, runtime, observed, simulación y contrato. El evaluador rechaza evidencia insuficiente; un resultado CERTIFICABLE no sustituye aceptación humana.
 - No desactivar controles de permisos ni aprobar herramientas de forma global. No presentar capacidades pendientes como funcionales.
 - **Certificación por componentes (Misión III, 2026-12-12):** A núcleo funcional con un proveedor = PASS funcional (E2E real con OpenRouter gratuito); B contingencia multipro-proveedor = BLOQUEADO (un solo proveedor elegible); C auditoría/remediación = NO certificado (`audit_run_real` incomplete/provider_unavailable; certificador `BLOQUEADO`). La certificación integral **no** se declara y ASE sigue bloqueado hasta cumplir B y C.
+- **Actualización Misión IV:** C sigue NO certificado, pero por causa distinta y ya diagnosticada: `audit_run_real` ejecuta de verdad (fases 1–6, `ledger/findings=pass`, presupuesto reconciliado) y queda `incomplete` solo por la salida JSON truncada del hunter de Ember (sin fingerprint no hay remediación posible); el certificador responde `BLOQUEADO` (`identidad_invocaciones`, `estado_terminal_completo`). B sigue bloqueado (un solo proveedor elegible; LM Studio preparado pero apagado/deshabilitado).
 
 ## Validación y desarrollo
 
@@ -378,7 +381,7 @@ claude plugin validate native/dist --strict
 git diff --check
 ```
 
-Revisión de referencia (2026-12-12): **56/56** pruebas nativas (incl. regresiones de Misión III y corrida con `-W error::ResourceWarning`), **8/8** de aprovisionamiento y dos validaciones estrictas PASS. El backend completo (`npm run verify`) es evidencia de la modalidad anterior, no aceptación productiva de la edición nativa. Actualiza estos números únicamente tras ejecutar la suite sobre el HEAD que se documenta. El README debe reflejar el estado real, no objetivos futuros.
+Revisión de referencia (2026-12-12, Misión IV): **57/57** pruebas nativas, **8/8** de aprovisionamiento, dos validaciones estrictas PASS y `npm run verify` del backend en PASS. El backend completo (`npm run verify`) es evidencia de la modalidad anterior, no aceptación productiva de la edición nativa. Actualiza estos números únicamente tras ejecutar la suite sobre el HEAD que se documenta. El README debe reflejar el estado real, no objetivos futuros.
 
 Estructura: `native/` (plugin, runtime, builder y tests), `control-center/` (backend y UI histórica), `scripts/` (administración, provisioner e instalador clásico), `.opencode/` (agentes, skills y comandos clásicos), `docs/` (manuales, arquitectura y evidencia).
 
@@ -400,6 +403,7 @@ No es necesario desplegar, desinstalar ni migrar la base de datos del Control Ce
 - [Fases III–VII: contingencia, benchmark, E2E, instalación, ASE](docs/claude-native-factory/15-mision-ii-fases-iii-vii.md)
 - [Misión III: estado unificado, instalación, especialistas, certificación por componentes](docs/claude-native-factory/16-mision-iii.md)
 - [Misión III adicional: paridad MCP Context7/Playwright/REA](docs/claude-native-factory/17-mision-iii-paridad-mcp.md)
+- [Misión IV: REA-lite, validación del Auditor, benchmark justo, rutas efectivas, contingencia LM Studio y auditoría real ejecutable](docs/claude-native-factory/18-mision-iv.md)
 - [Backlog de ingeniería adaptativa ASE](docs/claude-native-factory/06-backlog-ase.md)
 - [Licencia](LICENSE)
 
