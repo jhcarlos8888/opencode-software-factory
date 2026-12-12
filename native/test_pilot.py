@@ -1510,6 +1510,120 @@ console.log(JSON.stringify(out));
                 except Exception: gw2.kill()
                 if gw2.stdout: gw2.stdout.close()
                 upa.shutdown(); upa.server_close(); upb.shutdown(); upb.server_close()
+    def test_phaseIII_contingency_matrix(self):
+        # Fase III: 401/403/404/429 ⇒ contingencia; 5xx/timeout/stream parcial
+        # ⇒ SIN segundo proveedor; 429 siembra cooldown; cadena agotada registra
+        # todos los intentos. Contadores de hits prueban la ausencia de reintentos.
+        import socket,urllib.request,urllib.error,threading
+        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        class QuietSrv(ThreadingHTTPServer):
+            def handle_error(self,request,client_address): pass
+        hits={"a":0,"b":0}
+        def make_up(name):
+            class Up(BaseHTTPRequestHandler):
+                def log_message(self,*a): pass
+                def do_POST(self):
+                    hits[name]+=1
+                    body=json.loads(self.rfile.read(int(self.headers.get("content-length",0))))
+                    model=str(body.get("model",""))
+                    ok=json.dumps({"model":model,"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3}}).encode()
+                    if name=="a":
+                        for code,tag in ((401,"401"),(403,"403"),(404,"404"),(429,"429"),(500,"500")):
+                            if model.endswith("m"+tag):
+                                self.send_response(code)
+                                if code==429: self.send_header("retry-after","30")
+                                self.end_headers(); self.wfile.write(b'{"error":{"message":"x","code":"x"}}'); return
+                        if model.endswith("mpartial"):
+                            self.send_response(200); self.send_header("content-type","text/event-stream"); self.end_headers()
+                            self.wfile.write(b'data: {"model":"'+model.encode()+b'","choices":[{"delta":{"content":"he"}}]}\n\n')
+                            self.wfile.flush(); self.close_connection=True; return
+                        if model.endswith("m404both"):
+                            self.send_response(404); self.end_headers(); self.wfile.write(b'{"error":{"message":"nf"}}'); return
+                    else:
+                        if model.endswith("m404both"):
+                            self.send_response(404); self.end_headers(); self.wfile.write(b'{"error":{"message":"nf"}}'); return
+                    self.send_response(200); self.send_header("content-type","application/json"); self.end_headers(); self.wfile.write(ok)
+            return Up
+        with tempfile.TemporaryDirectory() as d:
+            elig={"toolsVerified":True,"priceVerifiedAt":"2026-12-01","quotaVerifiedAt":"2026-12-01","additionalBillingBlocked":True}
+            upa=QuietSrv(("127.0.0.1",0),make_up("a")); upb=QuietSrv(("127.0.0.1",0),make_up("b"))
+            threading.Thread(target=upa.serve_forever,daemon=True).start(); threading.Thread(target=upb.serve_forever,daemon=True).start()
+            dbp=os.path.join(d,"control-center","control-center.sqlite")
+            os.makedirs(os.path.dirname(dbp),exist_ok=True)
+            models=[("groq","m401","free","enabled",elig),("groq","m403","free","enabled",elig),("groq","m404","free","enabled",elig),("groq","m429","free","enabled",elig),("groq","m500","free","enabled",elig),("groq","mpartial","free","enabled",elig),("groq","m404both","free","enabled",elig),("groq","mok","free","enabled",elig),("nvidia","ok-model","subscription","enabled",elig),("nvidia","m404both","subscription","enabled",elig)]
+            self._seed_registry(dbp,models)
+            c=sqlite3.connect(dbp)
+            c.execute("UPDATE router_models SET quota_kind='known' WHERE provider_id='nvidia'")
+            c.execute("INSERT INTO router_agent_prefs VALUES ('gateway',?,?)",(json.dumps({"preferredEngine":"claude","providerPolicy":"subscription+free","budget":{"maxTokensPerRun":1000000}}),"2026-01-01"))
+            RUNS=["r401","r403","r404","r429","r500","rpart","rboth","rafter"]
+            for rid in RUNS:
+                c.execute("INSERT INTO execution_runs VALUES (?,?,'active')",(rid,rid)); c.execute("INSERT INTO execution_agents VALUES (?,?,?)",(f"ag-{rid}",rid,"gateway"))
+                tok=f"cred-{rid}"; h=hashlib.sha256(tok.encode()).hexdigest()
+                c.execute("INSERT INTO gateway_credentials VALUES (?,?,?,?,?,?,?,0)",(h,h[:12],"gateway",rid,rid,"2026-01-01","2999-01-01T00:00:00Z"))
+            c.commit(); c.close()
+            s=socket.socket(); s.bind(("127.0.0.1",0)); gport=s.getsockname()[1]; s.close()
+            ALL=",".join(f"{p}/{m}" for p,m,_,_,_ in models)
+            env=dict(os.environ,FACTORY_GATEWAY_PORT=str(gport),FACTORY_GATEWAY_TOKEN="gw-test-token",FACTORY_GATEWAY_STATE_DIR=d,FACTORY_GATEWAY_REQUIRE_REGISTRY="1",FACTORY_GATEWAY_TIMEOUT_MS="8000",
+                FACTORY_GATEWAY_UPSTREAM_GROQ=f"http://127.0.0.1:{upa.server_address[1]}/v1",FACTORY_GATEWAY_KEYENV_GROQ="FAKE_GROQ",FAKE_GROQ="x",
+                FACTORY_GATEWAY_UPSTREAM_NVIDIA=f"http://127.0.0.1:{upb.server_address[1]}/v1",FACTORY_GATEWAY_KEYENV_NVIDIA="FAKE_NV",FAKE_NV="y",
+                FACTORY_GATEWAY_MODELS=ALL,
+                FACTORY_GATEWAY_FALLBACKS="groq/m401=nvidia/ok-model,groq/m403=nvidia/ok-model,groq/m404=nvidia/ok-model,groq/m429=nvidia/ok-model,groq/m500=nvidia/ok-model,groq/mpartial=nvidia/ok-model,groq/m404both=nvidia/m404both")
+            gw=subprocess.Popen(["node",str(PLUGIN/"runtime"/"gateway.mjs")],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,env=env,cwd=ROOT)
+            def req(model,run,stream=False):
+                payload={"model":"groq/"+model,"max_tokens":50,"messages":[{"role":"user","content":"hola"}]}
+                if stream: payload["stream"]=True
+                rq=urllib.request.Request(f"http://127.0.0.1:{gport}/v1/messages",data=json.dumps(payload).encode(),method="POST",headers={"content-type":"application/json","authorization":f"Bearer cred-{run}","x-factory-agent":"gateway","x-factory-run-id":run})
+                try:
+                    with urllib.request.urlopen(rq,timeout=15) as resp: return resp.status,resp.read().decode()
+                except urllib.error.HTTPError as e:
+                    try: return e.code,e.read().decode()
+                    finally: e.close()
+            try:
+                for _ in range(60):
+                    try:
+                        rq=urllib.request.Request(f"http://127.0.0.1:{gport}/healthz")
+                        with urllib.request.urlopen(rq,timeout=3) as resp:
+                            if resp.status==200: break
+                    except Exception: time.sleep(0.1)
+                import time as _t
+                for tag,run in (("401","r401"),("403","r403"),("404","r404"),("429","r429")):
+                    ha,hb=hits["a"],hits["b"]
+                    code,body=req("m"+tag,run)
+                    self.assertEqual(code,200,f"{tag}: {body[:200]}")
+                    self.assertEqual((hits["a"],hits["b"]),(ha+1,hb+1),tag)
+                # 429 sembró cooldown de proveedor: el siguiente request a groq no invoca upstream A
+                ha=hits["a"]
+                code,body=req("mok","rafter")
+                self.assertEqual(code,403,body); self.assertEqual(hits["a"],ha)
+                c=sqlite3.connect(dbp); cd=c.execute("SELECT cooldown_until FROM router_provider_cooldowns WHERE provider_id='groq'").fetchone(); c.close()
+                self.assertIsNotNone(cd); self.assertGreater(cd[0],"2026-01-01")
+                c=sqlite3.connect(dbp); c.execute("UPDATE router_provider_cooldowns SET cooldown_until='2020-01-01T00:00:00Z'"); c.commit(); c.close()
+                # 5xx = ambiguo (pudo consumir): error al cliente, SIN contingencia
+                # ni reintento del mismo proveedor (igual que timeout/stream parcial)
+                ha,hb=hits["a"],hits["b"]
+                code,body=req("m500","r500")
+                self.assertEqual(code,502,body[:200]); self.assertEqual((hits["a"],hits["b"]),(ha+1,hb))
+                # Stream parcial truncado: sin segundo proveedor, error registrado
+                ha,hb=hits["a"],hits["b"]
+                code,body=req("mpartial","rpart",stream=True)
+                self.assertNotEqual(code,200,body[:200]); self.assertEqual((hits["a"],hits["b"]),(ha+1,hb))
+                # Cadena agotada (ambos 404): error + intentos de ambos proveedores
+                ha,hb=hits["a"],hits["b"]
+                code,body=req("m404both","rboth")
+                self.assertNotEqual(code,200,body[:200]); self.assertEqual((hits["a"],hits["b"]),(ha+1,hb+1))
+                c=sqlite3.connect(dbp)
+                def kinds(run):
+                    return [r[0] for r in c.execute("SELECT a.error_kind FROM router_attempts a JOIN router_decisions dd ON a.decision_id=dd.id WHERE dd.thread_id=? ORDER BY a.id",(run,)).fetchall()]
+                self.assertIn("http_401",kinds("r401")); self.assertIn("http_429",kinds("r429")); self.assertIn("http_5xx",kinds("r500"))
+                self.assertIn("response-incomplete",kinds("rpart"))
+                self.assertEqual(len(kinds("rboth")),2)
+                c.close()
+            finally:
+                gw.terminate()
+                try: gw.wait(timeout=5)
+                except Exception: gw.kill()
+                if gw.stdout: gw.stdout.close()
+                upa.shutdown(); upa.server_close(); upb.shutdown(); upb.server_close()
     def test_gateway_full_response_deadline_and_stream_evidence(self):
         # Synthetic loopback providers only. Retain early identity/usage,
         # enforce the deadline after headers, and never retry ambiguous 5xx.
