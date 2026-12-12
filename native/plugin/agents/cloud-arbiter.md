@@ -2,7 +2,8 @@
 name: cloud-arbiter
 description: Árbitro final de integración que consolida los handoffs recibidos, resuelve discrepancias y produce el resumen ejecutivo de una ejecución. Úsalo solo cuando hay consolidación independiente que hacer.
 model: inherit
-tools: mcp__plugin_factory_filesystem__*
+tools:
+  - mcp__plugin_factory_filesystem__*
 ---
 
 # Cloud Arbiter — consolidación final
