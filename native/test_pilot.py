@@ -1042,6 +1042,79 @@ class Pilot(unittest.TestCase):
                 st=c.execute("SELECT status FROM execution_agents WHERE agent_id='reviewer'").fetchone()[0]
             self.assertEqual(st,"queued")  # jamás invocado en los bloqueos
 
+    def test_missionIII_cache_counts_in_budget_and_policy_shape(self):
+        # Misión III §3: tokens de caché Anthropic cuentan en el acumulado del
+        # presupuesto de la credencial; allowedModels mal formado (string)
+        # rechaza 403 sin invocar (antes quedaba sin restricción).
+        import urllib.request,urllib.error,threading,datetime
+        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        class QuietSrv(ThreadingHTTPServer):
+            def handle_error(self,*args): pass
+        hits={"ok":0}
+        class Up(BaseHTTPRequestHandler):
+            def log_message(self,*a): pass
+            def do_POST(self):
+                b=json.loads(self.rfile.read(int(self.headers["content-length"]))); hits["ok"]+=1
+                if b.get("stream"):
+                    # Misión III §3: quirk OpenRouter — sin usage en message_start;
+                    # input_tokens solo en message_delta.
+                    self.send_response(200);self.send_header("content-type","text/event-stream");self.end_headers()
+                    def ev(x): self.wfile.write(("data: "+json.dumps(x)+"\n\n").encode());self.wfile.flush()
+                    ev({"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"ok","content":[],"stop_reason":None}})
+                    ev({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})
+                    ev({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}})
+                    ev({"type":"content_block_stop","index":0})
+                    ev({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":77,"output_tokens":9}})
+                    ev({"type":"message_stop"});return
+                self.send_response(200);self.send_header("content-type","application/json");self.end_headers()
+                self.wfile.write(json.dumps({"id":"m","type":"message","role":"assistant","model":"ok","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":4000}}).encode())
+        su=QuietSrv(("127.0.0.1",0),Up); threading.Thread(target=su.serve_forever,daemon=True).start()
+        gw=None
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                dbdir=pathlib.Path(d,"control-center"); dbdir.mkdir(); db=pathlib.Path(dbdir,"control-center.sqlite")
+                now=datetime.datetime.now(datetime.timezone.utc).isoformat()
+                self._seed_registry(str(db),[("openrouter","ok","free","enabled",{"priceVerifiedAt":now,"toolsVerified":True})])
+                def mkcred(token,pol,run):
+                    h=hashlib.sha256(token.encode()).hexdigest()
+                    with _conn(db) as c:
+                        c.execute("INSERT OR IGNORE INTO execution_runs VALUES (?,?,'active')",(run,run))
+                        c.execute("INSERT OR IGNORE INTO execution_agents VALUES (?,?, 'tester')",(f"a-{run}",run))
+                        c.execute("INSERT INTO gateway_credentials (token_hash,token_prefix,agent_id,run_id,thread_id,created_at,expires_at,revoked,policy_json) VALUES (?,?,?,?,?,?,?,0,?)",(h,h[:12],"tester",run,run,now,"2999-01-01T00:00:00Z",pol))
+                with _conn(db) as c:
+                    c.execute("ALTER TABLE gateway_credentials ADD COLUMN policy_json TEXT")
+                    c.execute("INSERT INTO router_agent_prefs VALUES ('tester',?,?)",(json.dumps({"preferredEngine":"claude","providerPolicy":"free-only","budget":{"maxTokensPerRun":1000000}}),now))
+                mkcred("cred-cache",json.dumps({"maxTokens":1000,"allowedModels":["openrouter/ok"]}),"run-cache")
+                mkcred("cred-badpol",json.dumps({"maxTokens":100000,"allowedModels":"openrouter/ok"}),"run-badpol")
+                mkcred("cred-stream",json.dumps({"maxTokens":100000,"allowedModels":["openrouter/ok"]}),"run-stream")
+                env={**os.environ,"FACTORY_GATEWAY_PORT":"0","FACTORY_GATEWAY_TOKEN":"g","FACTORY_GATEWAY_STATE_DIR":d,"FACTORY_GATEWAY_REQUIRE_REGISTRY":"1","FACTORY_GATEWAY_PROVIDERS":"openrouter","FACTORY_GATEWAY_UPSTREAM_OPENROUTER":f"http://127.0.0.1:{su.server_address[1]}/v1","FACTORY_GATEWAY_PROTOCOL_OPENROUTER":"anthropic","FACTORY_GATEWAY_MODELS":"openrouter/ok","FACTORY_GATEWAY_TIMEOUT_MS":"10000"}
+                gw=subprocess.Popen(["node",str(PLUGIN/"runtime/gateway.mjs")],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,env=env,cwd=ROOT)
+                info=json.loads(gw.stdout.readline()); url=f"http://127.0.0.1:{info['port']}/v1/messages"
+                def req(token):
+                    r=urllib.request.Request(url,data=json.dumps({"model":"openrouter/ok","max_tokens":50,"messages":[{"role":"user","content":"x"}]}).encode(),headers={"content-type":"application/json","x-api-key":token})
+                    try:
+                        with urllib.request.urlopen(r,timeout=10) as resp: return resp.status,resp.read().decode()
+                    except urllib.error.HTTPError as e:
+                        try: return e.code,e.read().decode()
+                        finally: e.close()
+                code,_=req("cred-badpol"); self.assertEqual(code,403); self.assertEqual(hits["ok"],0)
+                code,body=req("cred-cache"); self.assertEqual(code,200,body[:200]); self.assertEqual(hits["ok"],1)
+                code,body=req("cred-cache"); self.assertEqual(code,429,body[:200]); self.assertEqual(hits["ok"],1)
+                with _conn(db) as c:
+                    cons=json.loads(c.execute("SELECT consumption_json FROM router_budget_reservations r JOIN router_decisions dd ON r.decision_id=dd.id WHERE dd.thread_id='run-cache'").fetchone()[0])
+                self.assertEqual(cons.get("cacheReadTokens"),4000)
+                r=urllib.request.Request(url,data=json.dumps({"model":"openrouter/ok","max_tokens":50,"stream":True,"messages":[{"role":"user","content":"x"}]}).encode(),headers={"content-type":"application/json","x-api-key":"cred-stream"})
+                with urllib.request.urlopen(r,timeout=10) as resp: self.assertEqual(resp.status,200); resp.read()
+                with _conn(db) as c:
+                    cons=json.loads(c.execute("SELECT consumption_json FROM router_budget_reservations r JOIN router_decisions dd ON r.decision_id=dd.id WHERE dd.thread_id='run-stream'").fetchone()[0])
+                self.assertEqual(cons.get("inputTokens"),77); self.assertEqual(cons.get("outputTokens"),9)
+        finally:
+            if gw:
+                gw.terminate()
+                try: gw.wait(timeout=5)
+                except subprocess.TimeoutExpired: gw.kill();gw.wait()
+                if gw.stdout: gw.stdout.close()
+            su.shutdown(); su.server_close()
     def test_missionIII_gateway_launcher_strict_secrets(self):
         # Misión III §2: el launcher PARSEA secretos como datos (sin source/eval):
         # lista cerrada, charset estricto, sin duplicados, solo inyecta proveedores
@@ -1947,6 +2020,7 @@ console.log(JSON.stringify(out));
                 gw.terminate()
                 try: gw.wait(timeout=5)
                 except subprocess.TimeoutExpired: gw.kill(); gw.wait()
+                if gw.stdout: gw.stdout.close()
             for s in (sa,so): s.shutdown(); s.server_close()
 
     def test_faseI_gateway_error_body_deadline_and_credential_policy(self):

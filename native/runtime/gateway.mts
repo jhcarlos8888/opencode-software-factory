@@ -213,9 +213,12 @@ function reservationUsed(rows:Array<{max_tokens:number;state:string;consumption_
  let used=0;
  for(const r of rows){
   if(r.state==="settled"){try{
-   const c=JSON.parse(r.consumption_json||"{}") as {inputTokens?:unknown;outputTokens?:unknown};
+   const c=JSON.parse(r.consumption_json||"{}") as {inputTokens?:unknown;outputTokens?:unknown;cacheReadTokens?:unknown;cacheCreationTokens?:unknown};
    const vt=validUsageNums(c.inputTokens,c.outputTokens);
-   used+=vt?vt.inputTokens+vt.outputTokens:Number(r.max_tokens);
+   // Misión III §3: caché Anthropic adicional a input_tokens ⇒ cuenta en presupuesto.
+   const cr=c.cacheReadTokens,cc=c.cacheCreationTokens;
+   const cacheOk=(cr===undefined||(typeof cr==="number"&&Number.isSafeInteger(cr)&&cr>=0))&&(cc===undefined||(typeof cc==="number"&&Number.isSafeInteger(cc)&&cc>=0));
+   used+=vt&&cacheOk?vt.inputTokens+vt.outputTokens+(typeof cr==="number"?cr:0)+(typeof cc==="number"?cc:0):Number(r.max_tokens);
   }catch{used+=Number(r.max_tokens);}}
   else used+=Number(r.max_tokens);
  }
@@ -389,6 +392,8 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
   if(credPol.dataClassification!==undefined&&clsRank[dataCls]>clsRank[String(credPol.dataClassification)]){anthropicError(res,403,"permission_error","La clasificación efectiva excede la autorizada para esta credencial de ejecución.");return;}
   if(credPol.privacyPolicy!==undefined&&credPol.privacyPolicy!=="local"&&credPol.privacyPolicy!=="cloud"){anthropicError(res,403,"permission_error","Política de credencial inválida (privacidad).");return;}
   if(credPol.privacyPolicy==="local"&&privacyEff!=="local"){anthropicError(res,403,"permission_error","La credencial exige tratamiento local y la ruta efectiva es cloud.");return;}
+  if(credPol.allowedModels!==undefined&&(!Array.isArray(credPol.allowedModels)||!credPol.allowedModels.length||credPol.allowedModels.some(m=>typeof m!=="string"||!m))){anthropicError(res,403,"permission_error","Política de credencial inválida (modelos autorizados).");return;}
+  if(credPol.modality!==undefined&&(typeof credPol.modality!=="string"||!/^[a-z0-9-]{1,32}$/.test(credPol.modality))){anthropicError(res,403,"permission_error","Política de credencial inválida (modalidad).");return;}
   if(Array.isArray(credPol.allowedModels)&&credPol.allowedModels.length&&!credPol.allowedModels.includes(requested)){anthropicError(res,403,"permission_error","Modelo fuera del conjunto autorizado para esta credencial de ejecución.");return;}
   if(credPol.maxTokens!==undefined&&(typeof credPol.maxTokens!=="number"||!Number.isSafeInteger(credPol.maxTokens)||credPol.maxTokens<0)){anthropicError(res,403,"permission_error","Política de credencial inválida (presupuesto).");return;}
  }
@@ -538,7 +543,12 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
       const msg=ev.message as Record<string,unknown>;if(typeof msg.model==="string"){observedModel=msg.model;observedModels.add(msg.model);}
       const u=(msg.usage??{}) as Record<string,unknown>;inputTokensRaw=u.input_tokens??inputTokensRaw;cacheExtra={...cacheExtra,...cacheNums(u)};
      }
-     if(ev.type==="message_delta"&&ev.usage&&typeof ev.usage==="object"){const u=ev.usage as Record<string,unknown>;outputTokensRaw=u.output_tokens??outputTokensRaw;cacheExtra={...cacheExtra,...cacheNums(u)};}
+     if(ev.type==="message_delta"&&ev.usage&&typeof ev.usage==="object"){const u=ev.usage as Record<string,unknown>;outputTokensRaw=u.output_tokens??outputTokensRaw;cacheExtra={...cacheExtra,...cacheNums(u)};
+      // Misión III §3 (verificado en vivo 2026-12-12): OpenRouter no envía
+      // usage en message_start; input_tokens llega solo en message_delta.
+      // Anthropic canónico lo manda en start: solo se toma el de delta si
+      // falta el de start o este es 0 (quirk del proveedor) y delta > 0.
+      const di=u.input_tokens;if(typeof di==="number"&&Number.isSafeInteger(di)&&di>0&&(inputTokensRaw===null||inputTokensRaw===undefined||inputTokensRaw===0))inputTokensRaw=di;}
      if(ev.type==="message_stop")stopped=true;
     }
     if(!stopped)throw Error("upstream-stream-incomplete");

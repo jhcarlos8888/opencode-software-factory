@@ -99,9 +99,14 @@ export function routerReserve(dbPath:string,decisionId:number,threadId:string,ag
    let used=0;
    for(const r of rows){
     if(r.state==="settled"){try{
-     const c=JSON.parse(r.consumption_json||"{}") as {inputTokens?:unknown;outputTokens?:unknown;input?:unknown;output?:unknown};
+     const c=JSON.parse(r.consumption_json||"{}") as {inputTokens?:unknown;outputTokens?:unknown;input?:unknown;output?:unknown;cacheReadTokens?:unknown;cacheCreationTokens?:unknown};
      const i=c.inputTokens??c.input,o=c.outputTokens??c.output;
-     used+=typeof i==="number"&&typeof o==="number"&&Number.isSafeInteger(i)&&Number.isSafeInteger(o)&&i>=0&&o>=0&&Number.isSafeInteger(i+o)?i+o:Number(r.max_tokens);
+     // Misión III §3: la caché de tipo Anthropic (cache_read/creation_*) es
+     // ADICIONAL a input_tokens (no subconjunto como en OpenAI, cuyos campos
+     // de caché no se extraen aquí): cuenta en el presupuesto acumulado.
+     const cr=c.cacheReadTokens,cc=c.cacheCreationTokens;
+     const cacheOk=(cr===undefined||(typeof cr==="number"&&Number.isSafeInteger(cr)&&cr>=0))&&(cc===undefined||(typeof cc==="number"&&Number.isSafeInteger(cc)&&cc>=0));
+     used+=cacheOk&&typeof i==="number"&&typeof o==="number"&&Number.isSafeInteger(i)&&Number.isSafeInteger(o)&&i>=0&&o>=0&&Number.isSafeInteger(i+o)?i+o+(typeof cr==="number"?cr:0)+(typeof cc==="number"?cc:0):Number(r.max_tokens);
     }catch{used+=Number(r.max_tokens);}}
     else used+=Number(r.max_tokens); // reserved y settled_unknown conservan su máximo (conservador)
    }
@@ -171,9 +176,14 @@ function ensureGwCredPolicyColumn(db:DatabaseSync):void{
 export interface GatewayCredentialPolicyInput{maxTokens?:number;allowedModels?:string[];dataClassification?:"public"|"internal"|"confidential";privacyPolicy?:"local"|"cloud";modality?:string}
 function sanitizeCredentialPolicy(p:GatewayCredentialPolicyInput|undefined):Record<string,unknown>|null{
  if(!p)return null;
+ // Misión III §3: política incompleta = inválida. En la ruta productiva una
+ // política presente DEBE fijar techo (maxTokens) y conjunto (allowedModels);
+ // {} o parciales no se emiten jamás como "sin restricción".
+ if(p.maxTokens===undefined||!Number.isSafeInteger(p.maxTokens)||p.maxTokens<0)return null;
+ if(!Array.isArray(p.allowedModels)||!p.allowedModels.length||p.allowedModels.some(m=>typeof m!=="string"||!m||m.length>200))return null;
  const out:Record<string,unknown>={};
- if(p.maxTokens!==undefined){if(!Number.isSafeInteger(p.maxTokens)||p.maxTokens<0)return null;out.maxTokens=p.maxTokens;}
- if(p.allowedModels!==undefined){if(!Array.isArray(p.allowedModels)||!p.allowedModels.length||p.allowedModels.some(m=>typeof m!=="string"||!m||m.length>200))return null;out.allowedModels=[...new Set(p.allowedModels)];}
+ out.maxTokens=p.maxTokens;
+ out.allowedModels=[...new Set(p.allowedModels)];
  if(p.dataClassification!==undefined){if(!["public","internal","confidential"].includes(p.dataClassification))return null;out.dataClassification=p.dataClassification;}
  if(p.privacyPolicy!==undefined){if(p.privacyPolicy!=="local"&&p.privacyPolicy!=="cloud")return null;out.privacyPolicy=p.privacyPolicy;}
  if(p.modality!==undefined){if(typeof p.modality!=="string"||!/^[a-z0-9-]{1,32}$/.test(p.modality))return null;out.modality=p.modality;}
