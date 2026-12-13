@@ -573,8 +573,84 @@ class Pilot(unittest.TestCase):
             # desconocidos Y el detalle reconcilia 0 settled_unknown del hilo.
             artifact=json.loads(pathlib.Path(d,"security-audits",run_id,"native-execution-mode.json").read_text())
             detail=[c["detail"] for c in certBody["checks"] if c["criterion"]=="consumo_conocido_completo"][0]
-            expected=(artifact.get("unknownUsageTurns")==0 and "reservas settled_unknown=0" in detail)
+            expected=(artifact.get("unknownUsageTurns")==0 and "reservas settled_unknown=0" in detail and "reservas pendientes=0" in detail and "inconsistente=false" in detail)
             self.assertEqual(checks["consumo_conocido_completo"],expected,detail)
+
+    def test_audit_segments_reconciliation_provenance_lock_preflight(self):
+        # Misión VIII §1/§2/§3/§4: reconciliación POR SEGMENTO (thread=execId,
+        # no runId), procedencia anti-ascenso contrato→real, locks con
+        # propietario verificable y diagnóstico previo.
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        with tempfile.TemporaryDirectory() as d:
+            fixture=os.path.join(d,"proj")
+            os.makedirs(os.path.join(fixture,"src","api")); os.makedirs(os.path.join(fixture,"src","lib"))
+            pathlib.Path(fixture,"src","api","handler.ts").write_text("export const handle = () => 1;\n")
+            pathlib.Path(fixture,"src","api","util.ts").write_text("export const util = () => 2;\n")
+            pathlib.Path(fixture,"src","lib","index.ts").write_text("export const lib = () => 3;\n")
+            pathlib.Path(fixture,"README.md").write_text("readme\n")
+            env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_AUDIT_REAL="1",FACTORY_NATIVE_AUDIT_BUDGET_TOKENS="1000000",FACTORY_NATIVE_AUDIT_REAL_BINARY=mock,FACTORY_NATIVE_AUDIT_INVOCATION_TIMEOUT_MS="30000")
+            rpc("audit.mjs",[tool(1,"audit_status",{})],fixture,env)
+            dbp=os.path.join(d,"control-center","control-center.sqlite")
+            db=sqlite3.connect(dbp)
+            db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES ('reviewer','claude','anthropic/claude-sonnet-4-5','read-only','manual',1,datetime('now'))")
+            for agent in ("architect","build","implementer","tester","reverse","cloud-arbiter"):
+                db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES (?,'opencode','opencode-go/deepseek-v4.1-flash','read-only','manual',1,datetime('now'))",(agent,))
+            db.commit(); db.close()
+            # Diagnóstico previo (§4): roster elegible y ventana por defecto
+            pre=rpc("audit.mjs",[tool(1,"audit_preflight",{"profile":"quick"})],fixture,env)
+            preBody=body(pre[0]); self.assertTrue(preBody["allSpecialistsEligible"],str(preBody)[:400])
+            self.assertEqual(preBody["window"]["maxDurationMs"],600000); self.assertEqual(preBody["window"]["maxInvocations"],12)
+            # Segmento 1 contrato con presupuesto mínimo → incomplete
+            env_tiny=dict(env,FACTORY_NATIVE_AUDIT_BUDGET_TOKENS="10")
+            r1=rpc("audit.mjs",[tool(1,"audit_run_real",{"profile":"quick","scopePaths":["src/api","src/lib"]})],fixture,env_tiny)
+            run_id=body(r1[0])["runId"]; self.assertEqual(body(r1[0])["status"],"incomplete")
+            run_dir=pathlib.Path(d,"security-audits",run_id)
+            ledger=json.loads((run_dir/"native-segments.json").read_text())
+            self.assertEqual(len(ledger["records"]),1); self.assertEqual(ledger["records"][0]["kind"],"contract-test")
+            # Fila de segmento gateway SINTÉTICA (thread=execId ≠ runId):
+            # settled conocido + settled_unknown (12345) + reserved pendiente (777)
+            seg_exec="auditgw-"+run_id+"-segfake1"
+            db=sqlite3.connect(dbp)
+            db.executescript("CREATE TABLE IF NOT EXISTS router_decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, harness TEXT NOT NULL, policy TEXT NOT NULL, selected_provider TEXT, selected_model TEXT, engine_fallback INTEGER NOT NULL DEFAULT 0, snapshot_json TEXT NOT NULL, created_at TEXT NOT NULL);CREATE TABLE IF NOT EXISTS router_budget_reservations (decision_id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, max_tokens INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'reserved', consumption_json TEXT, created_at TEXT NOT NULL, settled_at TEXT);")
+            cols={r[1] for r in db.execute("PRAGMA table_info(execution_runs)")}
+            vals={"id":seg_exec,"project_path":fixture,"instructions":"segmento sintético MVIII","status":"running","started_at":"2026-01-01T00:00:00.000Z","updated_at":"2026-01-01T00:00:00.000Z","thread_id":seg_exec,"round_number":1,"configuration_snapshot_json":json.dumps({"securityAuditGateway":{"auditRunId":run_id}}),"continuity_context":""}
+            use={k:v for k,v in vals.items() if k in cols}
+            db.execute("INSERT INTO execution_runs ("+",".join(use)+") VALUES ("+",".join("?"*len(use))+")",list(use.values()))
+            snap=json.dumps({"identity":{"credentialPrefix":"m8prefix01","agentId":"reviewer"}})
+            states=[("settled",1000,json.dumps({"inputTokens":100,"outputTokens":50})),("settled_unknown",12345,None),("reserved",777,None)]
+            for st,maxt,cons in states:
+                cur=db.execute("INSERT INTO router_decisions (thread_id,agent_id,harness,policy,snapshot_json,created_at) VALUES (?,?,?,?,?,datetime('now'))",(seg_exec,"reviewer","claude-sdk","{}" ,snap))
+                db.execute("INSERT INTO router_budget_reservations (decision_id,thread_id,agent_id,max_tokens,state,consumption_json,created_at) VALUES (?,?,?,?,?,?,datetime('now'))",(cur.lastrowid,seg_exec,"reviewer",maxt,st,cons))
+            db.commit(); db.close()
+            # El certificador reconcilia el SEGMENTO (la consulta vieja por runId daba 0)
+            cert=rpc("audit.mjs",[tool(1,"evaluate_certification",{"runId":run_id})],fixture,env)
+            certBody=body(cert[0]); checks={c["criterion"]:c for c in certBody["checks"]}
+            self.assertIn("procedencia_segmentos",checks)
+            det=checks["consumo_conocido_completo"]["detail"]
+            self.assertIn("reservas settled_unknown=1",det,det); self.assertIn("reservas pendientes=1",det,det)
+            self.assertFalse(checks["consumo_conocido_completo"]["pass"])
+            # §3: lock con propietario VIVO → rechazado sin invocar
+            lock=run_dir/"native-resume.lock"
+            lock.write_text(json.dumps({"token":"vivo","pid":os.getpid(),"at":"2026-01-01T00:00:00.000Z"})+"\n")
+            locked=rpc("audit.mjs",[tool(1,"audit_run_real",{"profile":"quick","resumeRunId":run_id})],fixture,env)
+            self.assertTrue(locked[0]["result"]["isError"]); self.assertIn("resume_locked",locked[0]["result"]["content"][0]["text"])
+            # §3+§2: lock con propietario MUERTO se aparta y el resume contrato→real se rechaza por procedencia
+            lock.write_text(json.dumps({"token":"muerto","pid":2147483647,"at":"2026-01-01T00:00:00.000Z"})+"\n")
+            env_real=dict(env); env_real.pop("FACTORY_NATIVE_AUDIT_REAL_BINARY",None)
+            mismatch=rpc("audit.mjs",[tool(1,"audit_run_real",{"profile":"quick","resumeRunId":run_id})],fixture,env_real)
+            self.assertTrue(mismatch[0]["result"]["isError"]); self.assertIn("resume_modality_mismatch",mismatch[0]["result"]["content"][0]["text"],str(mismatch)[:500])
+            self.assertTrue(list(run_dir.glob("native-resume.lock.stale-*")), "el lock del propietario muerto debió apartarse")
+            self.assertFalse(lock.exists(), "el lock robado no debe quedar tras el rechazo")
+            # Resume legítimo (contrato): completa; ledger con 2 segmentos contrato
+            r2=rpc("audit.mjs",[tool(1,"audit_run_real",{"profile":"quick","resumeRunId":run_id})],fixture,env)
+            second=body(r2[0]); self.assertEqual(second["status"],"complete",str(second)[:500]); self.assertEqual(second["runId"],run_id)
+            ledger2=json.loads((run_dir/"native-segments.json").read_text())
+            self.assertEqual([r["kind"] for r in ledger2["records"]],["contract-test","contract-test"])
+            # Y el consumo desconocido histórico SIGUE bloqueando tras completar
+            cert2=rpc("audit.mjs",[tool(1,"evaluate_certification",{"runId":run_id})],fixture,env)
+            checks2={c["criterion"]:c for c in body(cert2[0])["checks"]}
+            self.assertIn("reservas settled_unknown=1",checks2["consumo_conocido_completo"]["detail"])
+            self.assertFalse(checks2["consumo_conocido_completo"]["pass"])
 
     def test_remediation_cycle(self):
         with tempfile.TemporaryDirectory() as d:
@@ -2912,12 +2988,52 @@ console.log(JSON.stringify(out));
             self.assertTrue(ev["isError"] if "isError" in ev else ev.get("exitCode")!=0, str(ev)[:400])
             self.assertIn("FACTORY_NATIVE_STATE_DIR", ev.get("stderr") or "")
             self.assertFalse((proj/"marker-sandbox.txt").exists())
+            # 1b) Grant rw: el análisis estático exige ro (MVIII §5, fail-closed)
+            grants["grants"][0]["access"]="rw"; (state/"sandbox-grants.json").write_text(json.dumps(grants))
+            ev_rw=run_rea({"FACTORY_REA_SANDBOX":"1","FACTORY_NATIVE_STATE_DIR":str(state)})
+            self.assertIn("exige ro", ev_rw.get("stderr") or "")
+            grants["grants"][0]["access"]="ro"; (state/"sandbox-grants.json").write_text(json.dumps(grants))
             # 2) Con grant ro vigente: corre bajo bwrap; el proyecto es READ-ONLY dentro
             ev=run_rea({"FACTORY_REA_SANDBOX":"1","FACTORY_NATIVE_STATE_DIR":str(state)})
             self.assertTrue(ev.get("sandboxed"), str(ev)[:600])
             self.assertEqual(ev["exitCode"],0,str(ev)[:600])
             self.assertEqual(ev["output"].get("fake"),True)
             self.assertFalse(ev["output"].get("wrote"), "el bind ro debe impedir escribir el proyecto dentro del sandbox")
+            self.assertFalse((proj/"marker-sandbox.txt").exists())
+
+    def test_rea_lite_real_rea_under_bwrap(self):
+        # Misión VIII §5: el REA REAL instalado corre bajo bwrap con grant ro
+        # (el fake demuestra el mecanismo; este prueba las dependencias reales:
+        # symlink de nvm resuelto a lib/node_modules, paquetes enlazados).
+        rea=pathlib.Path.home()/".nvm"/"versions"/"node"/"v24.21.0"/"bin"/"rea"
+        ghidra=pathlib.Path("/home/jcherre/.ghidra/ghidra_12.1.4_PUBLIC")
+        if not (rea.is_file() or rea.is_symlink()) or not ghidra.is_dir():
+            self.skipTest("REA real o GHIDRA no presentes en este host")
+        rea_lite=PLUGIN/"runtime"/"rea-lite.mjs"
+        with tempfile.TemporaryDirectory() as td:
+            root=pathlib.Path(td); proj=root/"proj"; (proj/"app").mkdir(parents=True)
+            (proj/"app"/"app.js").write_text("function f(x){ return x+1; }\nmodule.exports={f};\n")
+            (proj/"app"/"package.json").write_text('{"name":"fixture","main":"app.js"}\n')
+            state=root/"state"; state.mkdir()
+            grants={"version":1,"grants":[{"id":"rea-real-1","projectPath":str(proj.resolve()),"access":"ro","network":"none","createdAt":"2026-01-01T00:00:00.000Z","expiresAt":"2099-01-01T00:00:00.000Z","revoked":False}]}
+            (state/"sandbox-grants.json").write_text(json.dumps(grants))
+            env=dict(os.environ); env.update(FACTORY_REA_PROJECT_ROOT=str(proj),FACTORY_REA_EXECUTABLE=str(rea),FACTORY_REA_SANDBOX="1",FACTORY_NATIVE_STATE_DIR=str(state),GHIDRA_INSTALL_DIR=str(ghidra))
+            env.setdefault("JAVA_HOME","/home/jcherre/.sdkman/candidates/java/21.0.12+1.1-tem")
+            proc=subprocess.Popen(["node",str(rea_lite)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=env,cwd=str(proj))
+            try:
+                proc.stdin.write(json.dumps({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})+"\n"); proc.stdin.flush(); proc.stdout.readline()
+                proc.stdin.write(json.dumps({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rea_analyze_javascript","arguments":{"input_path":"app"}}})+"\n"); proc.stdin.flush()
+                r=json.loads(proc.stdout.readline()); ev=json.loads(r["result"]["content"][0]["text"])
+            finally:
+                proc.terminate()
+                try: proc.wait(timeout=10)
+                except Exception: proc.kill(); proc.wait(timeout=10)
+                for _f in (proc.stdin,proc.stdout,proc.stderr):
+                    try: _f.close()
+                    except Exception: pass
+            self.assertTrue(ev.get("sandboxed"),str(ev)[:400])
+            self.assertEqual(ev.get("exitCode"),0,str(ev)[:600])
+            self.assertEqual(ev["output"].get("predicate_type"),"rea.javascript-application-analysis")
             self.assertFalse((proj/"marker-sandbox.txt").exists())
 
     def test_lmstudio_probe_server_off(self):
