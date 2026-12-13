@@ -65,3 +65,15 @@ Nota de higiene de artefacto: el builder superpone sin borrar; al retirar el com
 - El hook `SessionStart` es fail-open: si el runtime del plugin no carga, Claude abre sin aviso de fábrica (se detecta con `/factory:doctor`/`status`).
 - Queda registrada, sin reproducir tras decenas de corridas, la aserción intermitente `ERR_ASSERTION 3≠2` de orquestación bajo carga (doc 24/25): transitorio no reproducido, sin debilitar aserciones; vigilar en aceptación.
 - En el repo quedan artefactos ajenos a esta misión sin versionar (`.playwright-mcp/`, dos PNG con fecha 2026-11-27): no se tocaron ni se incluyen.
+
+## Fe de erratas (cierre RC8, 2026-12-13)
+
+Las instrucciones de LM Studio de este documento y del README de RC7 contenían errores, corregidos en el README de RC8 (sección «LM Studio local») y ensayados sobre una copia del estado:
+
+1. El estado correcto del modelo es `"status": "active"` (la BD solo admite `active|cooldown|disabled`), no `"enabled"`.
+2. La importación exige **ambos** hashes: `--apply --expect-hash <configHash> --expect-proposal-hash <proposalHash>`.
+3. El gateway exige `FACTORY_GATEWAY_TOKEN` (fail-closed); el camino corto es `factory-claude gateway start`, que lo lee de `$STATE/gateway-token`.
+4. `local-only` excluye proveedores cloud y no debe proponerse como política general de contingencia mixta: para mixto OpenRouter+LM Studio corresponde `subscription+free` (incluye `local`), y la evaluación por proyecto se apoya en la plantilla del perfil `custom` sin tocar asignaciones globales.
+5. `/factory:audit` no existe en el inventario (22 comandos); la auditoría se ejecuta con las herramientas MCP `audit_*` y la certificación con `/factory:certify`.
+
+El procedimiento corregido completo está en el README de RC8 y su ensayo (preview + apply con ambos hashes sobre copia, respaldo y revert disponibles, asignación global intacta) quedó registrado en el doc 27. El estado canónico real no se modificó.

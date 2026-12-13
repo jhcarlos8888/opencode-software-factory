@@ -2,7 +2,7 @@
 
 Software Factory convierte Claude Code en una fábrica de ingeniería multiagente y multiproveedor: planificación adaptativa, siete especialistas, auditor determinista por hooks, enrutador de modelos FAMR con gateway local, presupuestos vinculantes y una interfaz web de control. Claude Code sigue siendo el único coordinador; no hay un segundo orquestador ni otra interfaz web paralela.
 
-**Estado:** experimental **0.1.0-rc.7** (Misión final operativa). **No certificado integralmente**: la certificación por componentes deja B (contingencia multiproveedor) y C (auditoría/remediación) bloqueados, y **ASE permanece bloqueado** hasta satisfacer sus criterios de entrada. RC7 mejora la experiencia operativa (instalación, activación por proyecto, asistente guiado, LM Studio local); **el incremento de versión no es una certificación**.
+**Estado:** experimental **0.1.0-rc.8** (cierre de instalación y aceptación sobre RC7). **No certificado integralmente**: la certificación por componentes deja B (contingencia multiproveedor) y C (auditoría/remediación) bloqueados, y **ASE permanece bloqueado** hasta satisfacer sus criterios de entrada. RC8 corrige la experiencia operativa (enlace global del launcher, separación del Auditor por activación, perfil efectivo por proyecto y procedimiento LM Studio ejecutable); **el incremento de versión no es una certificación**.
 
 | Identidad | Valor |
 | --- | --- |
@@ -24,6 +24,8 @@ Software Factory convierte Claude Code en una fábrica de ingeniería multiagent
 - [Especialistas](#especialistas)
 - [Gateway FAMR, presupuestos y créditos](#gateway-famr-presupuestos-y-créditos)
 - [Proveedores y modelos](#proveedores-y-modelos)
+- [Manual rápido (10 pasos)](#manual-rápido-10-pasos)
+- [Sesión normal (`claude`) frente a `factory-claude start`](#sesión-normal-claude-frente-a-factory-claude-start)
 - [LM Studio local](#lm-studio-local-contingencia-sin-coste)
 - [Auditoría y certificación](#auditoría-y-certificación)
 - [Seguridad](#seguridad)
@@ -51,7 +53,7 @@ scripts/install-factory.sh
 cd /ruta/a/tu/proyecto && claude
 ```
 
-Dentro de Claude Code, `/factory:doctor` verifica la instalación. Para revocar: `claude plugin uninstall factory@factory-local` y elimina el enlace `~/.local/bin/factory-claude` si ya no lo usas. Opciones del instalador: `--skip-plugin` (solo artefacto + enlace) y `--force-link` (reemplaza un enlace existente distinto).
+Dentro de Claude Code, `/factory:doctor` verifica la instalación. Para revocar conservando tus datos: `claude plugin uninstall factory@factory-local --keep-data` y elimina el enlace `~/.local/bin/factory-claude` si ya no lo usas (el estado en `~/.local/state/factory-gateway` no se borra). Opciones del instalador: `--skip-plugin` (solo artefacto + enlace) y `--force-link` (reemplaza un enlace existente distinto).
 
 > En la cuenta donde se desarrolló RC7, la instalación persistente en la cuenta real **no se ejecutó**: se verificó en un `HOME` aislado y quedó preparada para tu aprobación (ver [más abajo](#qué-requiere-tu-aprobación-expresa-en-esta-cuenta)).
 
@@ -62,11 +64,11 @@ La fábrica se activa **por proyecto**, en la BD persistente compartida (`factor
 ```bash
 cd /ruta/a/tu/proyecto && claude
 /factory:activate            # recorrido guiado (Etapas A–G)
-/factory:activate quality    # o directamente con un perfil
+/factory:activate premium    # o directamente con un perfil
 /factory:deactivate          # revierte conservando perfil y preferencias
 ```
 
-- `/factory:activate` descubre el proyecto (manifiesto, build, tests), propone un perfil (`economic` por defecto recomendado, `balanced`, `quality`, `custom`) y deja la activación registrada con la **raíz canónica** del repo: da igual lanzarlo desde un subdirectorio; los worktrees enlazados de Git comparten la activación de la raíz principal; los proyectos sin Git se activan por su propia ruta.
+- `/factory:activate` descubre el proyecto (manifiesto, build, tests), propone un perfil (`economic` por defecto recomendado, `balanced`, `premium`, `custom`; `quality` se acepta como alias de `premium`) y deja la activación registrada con la **raíz canónica** del repo: da igual lanzarlo desde un subdirectorio; los worktrees enlazados de Git comparten la activación de la raíz principal; los proyectos sin Git se activan por su propia ruta.
 - La activación es **idempotente** y reversible: desactivar conserva perfil y preferencias para reactivar después.
 - **Recuperación automática de sesión**: el hook `SessionStart` inyecta un contexto breve solo si el proyecto está activo («FÁBRICA ACTIVA · perfil … · raíz …»). Si el proyecto no está activo, o el hook falla, no dice nada y **nunca bloquea** el arranque (fail-open, a propósito: que la fábrica no impida abrir Claude).
 - Activar **no** cambia asignaciones de especialistas ni habilita proveedores: eso sigue siendo exclusivamente por el canal humano de terminal (`models.py`, ver [Proveedores y modelos](#proveedores-y-modelos)). El asistente conversacional *prepara* y explica; nunca aplica cambios de modelos/proveedores ni pide claves por el chat.
@@ -81,7 +83,7 @@ Estados guardados por el plugin: si `CLAUDE_PLUGIN_DATA` apunta a su ubicación 
 2. **Perfil** recomendado (editable) como plantilla de asignaciones.
 3. **Proveedores**: estado real de cada uno distinguido en *configurado / conectado / catálogo / elegible / bloqueado / cuota / cooldown / privacidad*, sin inventar telemetría que el servidor no proporcione.
 4. **Especialistas y contingencia**: motor/modelo por especialista, alternativas ordenadas autorizadas y presupuesto si existe. Orden de contingencia por defecto: Go (cuota incluida) → Free → OpenRouter-cero verificado → Groq/NVIDIA elegibles → LM Studio local.
-5. **Aplicación**: solo cuando **tú** ejecutas en tu terminal la CLI humana transaccional (`models.py export → editar → import --apply --expect-hash`). Sin tu gesto manual, ningún cambio de proveedor/modelo/asignación queda aplicado.
+5. **Aplicación**: solo cuando **tú** ejecutas en tu terminal la CLI humana transaccional (`models.py export → editar → import` (preview) `→ import --apply --expect-hash <configHash> --expect-proposal-hash <proposalHash>`). Sin tu gesto manual, ningún cambio de proveedor/modelo/asignación queda aplicado.
 
 ## Uso diario
 
@@ -90,7 +92,7 @@ Patrón habitual dentro de Claude Code, en un proyecto activado:
 1. Describe la tarea: la planificación adaptativa (Quick / Adaptive / Deep) propone equipo y alcance; la precedencia crítica (equipo completo o auditoría integral) siempre anula Quick.
 2. Los especialistas trabajan como subagentes consultivos; el coordinador (tú, en la sesión principal) decide.
 3. `/factory:status` (skill) resume estado: activación del proyecto, runs, consumo y cuellos conocidos.
-4. Para auditar: `/factory:audit` o el flujo de certificación (`/factory:certify`) solo cuando la evidencia lo sostenga (ver [Auditoría y certificación](#auditoría-y-certificación)).
+4. Para auditar: **no existe un comando `/factory:audit`** en el inventario; la auditoría se ejecuta con las herramientas MCP `audit_*` del servidor `factory_audit` (p. ej. `audit_preflight`, `audit_run_real`) invocadas desde la sesión con el flujo guiado por el coordinador, y la certificación por componentes con `/factory:certify` solo cuando la evidencia lo sostenga (ver [Auditoría y certificación](#auditoría-y-certificación)).
 5. Si una delegación queda en estado ambiguo (p. ej. un 429 tras posible consumo), **nunca se repite**: se reanuda creando instancias nuevas autorizadas, jamás reinterpretando la petición desconocida.
 
 ## Comandos
@@ -117,6 +119,8 @@ Patrón habitual dentro de Claude Code, en un proyecto activado:
 | `usage` | Consumo registrado por motor/proveedor, reconciliado |
 | `certify` | Certificación por componentes con evidencia (nunca por ausencia de filas) |
 | `reverse` | Ingeniería inversa asistida (REA-lite, fail-closed) |
+
+**Skills invocables por el usuario** (no son comandos; el modelo no puede invocarlas por sí mismo): `/factory:plan` (planificador adaptativo), `/factory:status` (estado efectivo: activación, perfil —aplicado o solo declarativo—, runs y consumo) y `/factory:workflow` (flujo completo de análisis sin doble orquestación).
 
 ## Especialistas
 
@@ -147,25 +151,65 @@ LM Studio puede actuar como proveedor local gratuito tras el gateway, sin clave 
 
 Verificado en RC7 sobre una **copia aislada** del estado (el canónico quedó intacto y sigue deshabilitado): identidad servida, streaming con usage liquidado, y llamadas a herramientas (`tool_use`) a través del gateway. El sondeo directo además confirmó que el modo JSON estricto tipo OpenAI devuelve HTTP 400 en ese servidor; el gateway no envía `response_format`, así que no bloquea la delegación.
 
-Para habilitarlo en **tu** máquina (paso humano, cuando tú lo apruebes):
+Para habilitarlo en **tu** máquina (paso humano, cuando tú lo apruebes). Este procedimiento se ensayó de punta a punta sobre una **copia** del estado canónico en RC8 (preview + apply con ambos hashes + respaldo/revert) sin tocar el canónico:
 
-1. Arranca LM Studio, carga el modelo y pulsa *Start Server* (puerto 1234 por defecto).
-2. Exporta la configuración y edítala: proveedor `lmstudio` → `enabled: true`; modelo → `status: enabled`, `capabilities: {tools: true, streaming: true}`, y en `eligibility` añade `"toolsVerified": true` (solo tras comprobar herramientas de verdad); en `agentPrefs` de los especialistas que lo usarán pon `"providerPolicy": "local-only"` (o `subscription+free`, que incluye `local`).
+1. Arranca LM Studio, carga `qwen3-coder-30b-a3b-instruct-q4km-autoround` y pulsa *Start Server* (puerto 1234). Verifica la evidencia de herramientas **antes** de marcar nada (un solo turno local, sin coste):
+
+   ```bash
+   curl -s http://127.0.0.1:1234/v1/chat/completions -H 'content-type: application/json' -d '{"model":"qwen3-coder-30b-a3b-instruct-q4km-autoround","max_tokens":64,"messages":[{"role":"user","content":"Call ping with no arguments."}],"tools":[{"type":"function","function":{"name":"ping","description":"ping","parameters":{"type":"object","properties":{}}}}],"tool_choice":"required"}'
+   # Debe devolver choices[0].message.tool_calls con name "ping". Sin eso, NO marques toolsVerified.
+   ```
+
+2. Exporta y edita el JSON: proveedor `lmstudio` → `"enabled": true`; modelo → `"status": "active"` (**no** `"enabled"`: el registro solo admite `active|cooldown|disabled`), `"capabilities": {"tools": true, "streaming": true}`, y en `eligibility` añade `"toolsVerified": true` únicamente tras el paso 1. Para contingencia **mixta** (conservar OpenRouter y usar LM Studio como alternativa) **no** uses `local-only` (excluye todo lo cloud): en `agentPrefs` de los especialistas elegidos pon `"providerPolicy": "subscription+free"` (incluye `local`). Para evaluación por proyecto sin tocar asignaciones globales, añade en `profiles.custom.assignments` el ID exacto `lmstudio/qwen3-coder-30b-a3b-instruct-q4km-autoround` para esos especialistas y activa ese proyecto con el perfil `custom`: la plantilla se aplica como configuración efectiva solo en ese proyecto.
 
    ```bash
    python3 native/models.py export --state-dir ~/.local/state/factory-gateway --out /tmp/factory-models.json
    # edita los campos anteriores en /tmp/factory-models.json
    python3 native/models.py import --state-dir ~/.local/state/factory-gateway --file /tmp/factory-models.json
-   python3 native/models.py import --state-dir ~/.local/state/factory-gateway --file /tmp/factory-models.json --apply --expect-hash <HASH_DEL_PREVIEW>
+   # el preview imprime configHash=… y proposalHash=…; aplicar exige AMBOS:
+   python3 native/models.py import --state-dir ~/.local/state/factory-gateway --file /tmp/factory-models.json --apply --expect-hash <configHash> --expect-proposal-hash <proposalHash>
    ```
 
-3. Arranca el gateway (el lanzador detecta loopback y no exige clave para LM Studio):
+3. Arranca el gateway en modo mixto. El token del gateway es **obligatorio** (fail-closed); el launcher `factory-claude` lo genera/lee de `$STATE/gateway-token` (600) automáticamente, así que el camino corto es:
 
    ```bash
-   FACTORY_GATEWAY_PROVIDERS=lmstudio scripts/run-factory-gateway.sh
+   FACTORY_GATEWAY_PROVIDERS=openrouter,lmstudio \
+   FACTORY_GATEWAY_MODELS="openrouter/meta/muse-ember-1.1:free,lmstudio/qwen3-coder-30b-a3b-instruct-q4km-autoround" \
+     factory-claude gateway start
+   # Equivalente manual (token desde el fichero del launcher):
+   # FACTORY_GATEWAY_TOKEN="$(cat ~/.local/state/factory-gateway/gateway-token)" \
+   # FACTORY_GATEWAY_PROVIDERS=openrouter,lmstudio FACTORY_GATEWAY_MODELS="…" scripts/run-factory-gateway.sh
    ```
 
+   Revertir la importación si algo falla: `python3 native/models.py revert --state-dir ~/.local/state/factory-gateway --backup <backup-del-preview>`.
+
 Si el servidor está apagado o el modelo no está cargado, el gateway simplemente no lo ofrece: sin telemetría inventada.
+
+## Manual rápido (10 pasos)
+
+Terminal = tu shell. Dentro de Claude = sesión `claude` ya abierta en el proyecto.
+
+1. **Instalar una sola vez** (terminal): `scripts/install-factory.sh` (revisa antes con `--dry-run`).
+2. **Activar un proyecto** (dentro de Claude): `/factory:activate` — o en terminal: `factory-claude activate` / `cd proyecto && factory-claude start` (auto-activa en el primer uso si nunca tuvo fila).
+3. **Recuperar la activación**: nada que hacer — el hook `SessionStart` la anuncia en cada sesión nueva del proyecto activado; consúltala con `/factory:status`.
+4. **Configurar favoritos** (terminal, canal humano): `python3 native/models.py export --state-dir ~/.local/state/factory-gateway --out /tmp/f.json`, edita `favorites`, y aplica con `import --apply --expect-hash … --expect-proposal-hash …` (ambos hashes del preview).
+5. **Configurar contingencias**: en ese mismo JSON, `agentPrefs[<agente>].providerPolicy` (p. ej. `subscription+free` para mixto cloud+local; `free-only` solo gratuitos cloud; `local-only` solo local) y las alternativas autorizadas por especialista, sin tocar asignaciones si no quieres.
+6. **Cambiar perfiles**: por proyecto con `/factory:activate <economic|balanced|premium|custom>` (alias `quality` = `premium`) — la plantilla del perfil se aplica como efectiva en ese proyecto cuando tiene overrides; las asignaciones globales no se modifican. Cambiar la plantilla: paso 4 (`profiles.<nombre>.assignments`).
+7. **Arrancar el gateway** (terminal): `factory-claude gateway start` (o `factory-claude start` para sesión completa con gateway+entorno).
+8. **Utilizar LM Studio**: procedimiento completo en [LM Studio local](#lm-studio-local-contingencia-sin-coste) (verificar tools → importar con ambos hashes → gateway mixto).
+9. **Desactivar la fábrica** (dentro de Claude): `/factory:deactivate` — revierte la activación y conserva perfil/datos; en terminal: `factory-claude deactivate`.
+10. **Actualizar y revertir** (terminal): `factory-claude update` (respaldo + rebuild + validate) y, si el plugin está instalado oficialmente, `claude plugin marketplace update factory-local && claude plugin update factory@factory-local` + reiniciar la sesión. Revertir artefacto: `factory-claude rollback`. Revertir configuración de modelos: `models.py revert --backup <…>`.
+
+## Sesión normal (`claude`) frente a `factory-claude start`
+
+| | `claude` (normal) | `factory-claude start [proyecto]` |
+| --- | --- | --- |
+| Plugin, hooks y 9 servidores MCP | Sí (si el plugin está instalado oficialmente) | Sí (una sola copia: la instalada si existe; si no, `--plugin-dir` al artefacto) |
+| Recuperación de activación (`SessionStart`) | Sí, en proyectos activados | Sí; además auto-activa en el primer uso (respeta una desactivación previa) |
+| Auditor pleno por proyecto | Solo en proyectos activados (RC8 §2) | Igual; en `start` el proyecto queda activado en el primer uso |
+| Variables de gateway/sandbox/delegación | Solo las que tu shell ya exportara antes de abrir `claude` | Las fija el launcher para ese proceso: `FACTORY_NATIVE_CLAUDE_REAL=1`, URL del gateway levantado, `FACTORY_SANDBOX_BWRAP=1`, estado canónico |
+
+Consecuencia honesta: con `claude` a secas tienes plugin, MCP, hooks y activación, pero **las delegaciones reales completas** (gateway + sandbox + credenciales por ejecución) están pensadas para `factory-claude start`; las variables fijadas *después* de abrir Claude no reconfiguran sus servidores MCP ya arrancados. Los 9 servidores MCP del plugin son: `filesystem`, `planner`, `ledger`, `delegate`, `audit`, `router`, `context7`, `playwright` y `rea_lite` (compruébalo con `/factory:doctor`). Que el modelo local responda en LM Studio **no** certifica la fábrica: solo prueba ese servidor.
 
 ## Auditoría y certificación
 
@@ -176,7 +220,7 @@ Si el servidor está apagado o el modelo no está cargado, el gateway simplement
 
 ## Seguridad
 
-- Hooks del auditor: PreToolUse **fail-closed** (si el auditor no puede evaluar, bloquea) y recibos PostToolUse. Esto endurece la sesión; no equivale por sí solo a una sandbox.
+- Hooks del Auditor por activación (RC8 §2): en proyectos **activados**, PreToolUse es **fail-closed** (si no puede evaluar, bloquea) y PostToolUse emite recibos. En proyectos **no activados** esas decisiones no gobiernan: las herramientas ajenas siguen el flujo de permisos nativo de Claude Code, mientras que las operaciones propias de la fábrica (`mcp__plugin_factory_*` y `mcp__rea__`) conservan su clasificación completa y activar/desactivar exige aprobación humana (ask; jamás Bash irrestricto). Esto endurece las sesiones activadas; no equivale por sí solo a una sandbox.
 - Sandbox bwrap **obligatorio** en la ruta Claude real del gateway.
 - Secretos solo en `~/.config/software-factory/secrets/` (600), jamás en código, Git, documentación, logs, SQLite, prompts ni informes. Cualquier escaneo del diff de RC7 no encontró secretos (solo se *retiraron* rutas absolutas de un computador, p. ej. `JAVA_HOME`/`GHIDRA_INSTALL_DIR`, del `.mcp.json`: REA-lite ya no depende de rutas de una máquina concreta).
 - El plugin no expone herramientas MCP que escriban configuración global del usuario; `models.py` es un canal humano de terminal, fuera del alcance de los modelos.
@@ -200,8 +244,8 @@ Empieza siempre por `/factory:doctor` y `/factory:status` dentro de Claude Code.
 Comandos reales de esta versión (resultados registrados en el [doc 24](docs/claude-native-factory/24-mision-x.md), el [doc 25](docs/claude-native-factory/25-cierre-tecnico-rc6.md) y el [doc 26](docs/claude-native-factory/26-mision-final-operativa.md)):
 
 ```bash
-python3 -m pytest native/test_pilot.py -q                                   # 71/71
-python3 -W error::ResourceWarning -m unittest native.test_pilot              # 71/71 OK
+python3 -m pytest native/test_pilot.py -q                                   # 74/74
+python3 -W error::ResourceWarning -m unittest native.test_pilot              # 74/74 OK
 python3 scripts/provision-provider-secrets.test.py                           # 8/8 OK
 bash scripts/verify-factory.sh                                               # estricto, PASS (×2)
 (cd control-center && npm run verify)                                        # orquestación 687 ✔ + tipos + estricto
@@ -237,6 +281,6 @@ Estas dos acciones **no se ejecutaron** al desarrollar RC7 (se verificaron en en
 
 ## Documentación técnica y modalidades anteriores
 
-- `docs/claude-native-factory/` — registro por misiones: planificación, FAMR, auditoría, Misión X (§1–§5), cierre técnico RC6 (doc 25) y Misión final operativa (doc 26, con la matriz objetivo-vs-real).
+- `docs/claude-native-factory/` — registro por misiones: planificación, FAMR, auditoría, Misión X (§1–§5), cierre técnico RC6 (doc 25) y Misión final operativa (doc 26, con la matriz objetivo-vs-real) y el cierre de instalación RC8 (doc 27).
 - `README-legacy.md` — instalación clásica de OpenCode y Control Center web, conservados como modalidad separada y alternativa de continuidad. La edición nativa es el plugin de Claude Code descrito aquí; no introduces ni necesitas otro orquestador ni otra interfaz web.
 - `native/README.md` y `native/plugin/README.md` — resumen técnico del runtime y del plugin.

@@ -1,6 +1,6 @@
 # Software Factory — Claude Native Edition (`native/`)
 
-Plugin `factory` para Claude Code (marketplace local `factory-local`, instalación `factory@factory-local`) más su runtime, builder y suite. Claude Code es el único coordinador; no hay segundo orquestador. Estado (2026-12-13, Misión VIII): experimental **0.1.0-rc.7** (Misión final operativa: instalación guiada, activación por proyecto, LM Studio local; el incremento de versión **no** es certificación integral), **sin certificación integral** (B contingencia y C auditoría/remediación bloqueados; ASE bloqueado) — ver la matriz del [README principal](../README.md) y los docs `19-mision-v.md`, `20-mision-vi.md`, `21-mision-vii.md`, `22-mision-viii.md` `23-mision-ix.md`, `24-mision-x.md`, `25-cierre-tecnico-rc6.md` y `26-mision-final-operativa.md` en `../docs/claude-native-factory/`.
+Plugin `factory` para Claude Code (marketplace local `factory-local`, instalación `factory@factory-local`) más su runtime, builder y suite. Claude Code es el único coordinador; no hay segundo orquestador. Estado (2026-12-13, Misión VIII): experimental **0.1.0-rc.8** (cierre de instalación RC8: enlace global resuelto, Auditor por activación, perfil efectivo por proyecto; el incremento de versión **no** es certificación integral), **sin certificación integral** (B contingencia y C auditoría/remediación bloqueados; ASE bloqueado) — ver la matriz del [README principal](../README.md) y los docs `19-mision-v.md`, `20-mision-vi.md`, `21-mision-vii.md`, `22-mision-viii.md` `23-mision-ix.md`, `24-mision-x.md`, `25-cierre-tecnico-rc6.md` `26-mision-final-operativa.md` y `27-cierre-instalacion-rc8.md` en `../docs/claude-native-factory/`.
 
 ## Qué hay aquí
 
@@ -8,7 +8,7 @@ Plugin `factory` para Claude Code (marketplace local `factory-local`, instalaci�
 - `runtime/` — servidores MCP y gateway FAMR (TypeScript compilado por el builder): identidad upstream auténtica validada pre-entrega, consumo desconocido ⇒ error jamás 0/0, política vinculante por credencial con reserva atómica, sandbox bwrap obligatorio en ruta Claude real.
 - `build.py` — empaqueta `dist/factory` + marketplace (rechaza sobrescribir artefacto existente).
 - `models.py` — CLI **humana** de administración (export/import con doble hash, proveedores, cuotas, grants sandbox, tokens gateway). Ningún MCP la invoca.
-- `test_pilot.py` — suite de contrato/sintéticos: **71/71** (pytest y unittest, también con `-W error::ResourceWarning`), incluidos activación por proyecto, remapeo de estado plugin→canónico, gateway LM Studio loopback y el instalador de usuario en `HOME` aislado, incluidos eventos sintéticos del SDK para el adaptador Claude y fixtures fail-closed de REA-lite.
+- `test_pilot.py` — suite de contrato/sintéticos: **74/74** (pytest y unittest, también con `-W error::ResourceWarning`), incluidos activación por proyecto, remapeo de estado plugin→canónico, gateway LM Studio loopback y el instalador de usuario en `HOME` aislado, incluidos eventos sintéticos del SDK para el adaptador Claude y fixtures fail-closed de REA-lite.
 
 ## Rutas reales (todas bloqueadas por defecto; gates del operador)
 
@@ -22,7 +22,7 @@ Plugin `factory` para Claude Code (marketplace local `factory-local`, instalaci�
 ```bash
 rm -rf native/dist && python3 native/build.py            # reconstrucción limpia
 scripts/install-factory.sh --dry-run   # instalador de usuario: no escribe nada
-python3 -W error::ResourceWarning -m unittest native.test_pilot   # 71/71 sin ResourceWarning
+python3 -W error::ResourceWarning -m unittest native.test_pilot   # 74/74 sin ResourceWarning
 python3 scripts/provision-provider-secrets.test.py   # 8/8
 claude plugin validate native/dist/factory --strict
 claude plugin validate native/dist --strict
