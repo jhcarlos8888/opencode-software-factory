@@ -697,9 +697,15 @@ class Pilot(unittest.TestCase):
             db.execute("UPDATE agent_assignments SET model_id='noexistente/modelo-fantasma' WHERE agent_id='tester'"); db.commit()
             prefake=body(rpc("audit.mjs",[tool(1,"audit_preflight",{"profile":"quick"})],fixture,env)[0])
             t2=[x for x in prefake["specialists"] if x["agentId"]=="tester"][0]
-            self.assertTrue(t2["assigned"]); self.assertTrue(t2["enabled"]); self.assertFalse(t2["eligible"])
-            self.assertIn("no registrado",t2["blockReason"] or "")
-            self.assertFalse(prefake["allSpecialistsEligible"])
+            self.assertTrue(t2["assigned"]); self.assertTrue(t2["enabled"])
+            # Misión X §3: con el modelo asignado ficticio, la elegibilidad solo
+            # puede sostenerse por CONTINGENCIA autorizada listada (el exacto
+            # ficticio jamás figura como ruta); sin contingencia sería inelegible.
+            self.assertNotIn("noexistente/modelo-fantasma",t2["contingencyRoutes"])
+            if t2["eligible"]:
+                self.assertTrue(t2["contingencyRoutes"])
+            else:
+                self.assertIn("no registrado",t2["blockReason"] or "")
             db.execute("UPDATE agent_assignments SET model_id='opencode-go/deepseek-v4.1-flash' WHERE agent_id='tester'"); db.commit(); db.close()
             # Seg1: presupuesto para recon (4×1801) + un hunter; el segundo
             # cazador excede el tope tras liquidar consumo conocido: parcial
@@ -757,13 +763,249 @@ class Pilot(unittest.TestCase):
             self.assertIn("solicitudes gateway con consumo malformado desconocido=0",detail,detail)
             budget_det=[c["detail"] for c in cert["checks"] if c["criterion"]=="presupuesto_dentro_del_tope"][0]
             self.assertNotIn("presupuesto_dentro_del_tope",cert["failedCriteria"],budget_det)
-            # Remediar (sintético, doble de contrato) → revalidar: la
-            # recertificación conserva el mismo veredicto determinista
-            cycle=body(rpc("audit.mjs",[tool(1,"audit_remediation_cycle_simulated",{})],fixture,env)[0])
-            self.assertTrue(cycle["simulation"]); self.assertEqual(cycle["remediationState"],"verified_fixed")
+            # Remediar VINCULADO (Misión X §4): el ciclo opera sobre el run
+            # reanudado y su fingerprint confirmado — mismo linaje de
+            # evidencia, sin auditoría nueva separada — y la recertificación
+            # conserva el mismo veredicto determinista
+            db=sqlite3.connect(dbp)
+            fp=db.execute("SELECT fingerprint FROM security_audit_findings WHERE run_id=? AND verdict='confirmed' LIMIT 1",(run_id,)).fetchone()
+            self.assertIsNotNone(fp,"sin hallazgo confirmado que remediar")
+            db.close()
+            cycle=body(rpc("audit.mjs",[tool(1,"audit_remediation_cycle_simulated",{"auditRunId":run_id,"fingerprint":fp[0]})],fixture,env)[0])
+            self.assertTrue(cycle["simulation"]); self.assertTrue(cycle["linkedExistingRun"]); self.assertEqual(cycle["auditRunId"],run_id)
+            self.assertEqual(cycle["fingerprint"],fp[0]); self.assertEqual(cycle["remediationState"],"verified_fixed")
+            db=sqlite3.connect(dbp)
+            rem=db.execute("SELECT state FROM security_audit_remediations WHERE run_id=? AND fingerprint=?",(run_id,fp[0])).fetchone()
+            db.close()
+            self.assertIsNotNone(rem); self.assertEqual(rem[0],"verified_fixed")
             cert2=body(rpc("audit.mjs",[tool(1,"evaluate_certification",{"runId":run_id})],fixture,env)[0])
             self.assertEqual(cert2["verdict"],"BLOQUEADO")
             self.assertEqual(cert2["failedCriteria"],cert["failedCriteria"])
+
+    def test_missionX_gateway_consumption_classification(self):
+        # Misión X §2: la cadena agotada solo libera la reserva con prueba
+        # suficiente de ausencia de inferencia; toda duda conserva
+        # settled_unknown y jamás se repite una inferencia ambigua.
+        import threading,http.client,hashlib as _hl
+        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        behavior={"m-a":("status",401),"m-g":("status",404),"m-c":("status",401)}
+        calls=[]
+        class Up(BaseHTTPRequestHandler):
+            def log_message(self,*a): pass
+            def do_POST(self):
+                raw=self.rfile.read(int(self.headers.get("content-length",0)))
+                try: b=json.loads(raw)
+                except Exception: b={}
+                mid=b.get("model","m-a"); calls.append(mid)
+                kind=behavior.get(mid,("ok",))
+                if kind[0]=="status":
+                    self.send_response(kind[1]);self.send_header("content-type","application/json");self.end_headers()
+                    self.wfile.write(json.dumps({"type":"error","error":{"type":"authentication_error" if kind[1]==401 else "not_found_error","message":"rechazo sintético verificable"}}).encode());return
+                if kind[0]=="delay":
+                    time.sleep(kind[1])
+                if kind[0]=="partial":
+                    self.send_response(200);self.send_header("content-type","text/event-stream");self.end_headers()
+                    self.wfile.write(b'data: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","model":"'+mid.encode()+b'","content":[],"stop_reason":null,"usage":{"input_tokens":9,"output_tokens":0}}}\n\n');self.wfile.flush()
+                    try: self.connection.shutdown(2)
+                    except Exception: pass
+                    self.connection.close(); return
+                self.send_response(200);self.send_header("content-type","application/json");self.end_headers()
+                self.wfile.write(json.dumps({"id":"msg_x","type":"message","role":"assistant","model":mid,"content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}).encode())
+        stub=ThreadingHTTPServer(("127.0.0.1",0),Up); stub.daemon_threads=True
+        threading.Thread(target=stub.serve_forever,daemon=True).start()
+        with tempfile.TemporaryDirectory() as d:
+            state,project,db,rid,_call=self._seed_claude_run(d,exact="openrouter/m-a",agents=("architect",))
+            self._seed_registry(str(db),[("openrouter","m-b","free","enabled",{"priceVerifiedAt":"2026-12-01","toolsVerified":True}),("openrouter","m-c","free","enabled",{"priceVerifiedAt":"2026-12-01","toolsVerified":True}),("groq","m-g","free","enabled",{"priceVerifiedAt":"2026-12-01","toolsVerified":True})])
+            c=sqlite3.connect(db); c.execute("UPDATE router_models SET capabilities_json=?",(json.dumps({"tools":True,"streaming":True}),)); c.commit()
+            thread_id=c.execute("SELECT thread_id FROM execution_runs WHERE id=?",(rid,)).fetchone()[0]
+            token="fgw_"+"x"*43
+            import datetime as _dt
+            now=_dt.datetime.now(_dt.timezone.utc).isoformat(); exp=(_dt.datetime.now(_dt.timezone.utc)+_dt.timedelta(hours=2)).isoformat()
+            try: c.execute("ALTER TABLE gateway_credentials ADD COLUMN policy_json TEXT")
+            except Exception: pass
+            c.execute("INSERT INTO gateway_credentials (token_hash,token_prefix,agent_id,run_id,thread_id,created_at,expires_at,revoked,policy_json) VALUES (?,?,?,?,?,?,?,0,?)",(_hl.sha256(token.encode()).hexdigest(),_hl.sha256(token.encode()).hexdigest()[:12],"architect",rid,thread_id,now,exp,json.dumps({"maxTokens":1000000,"allowedModels":["openrouter/m-a","openrouter/m-b","openrouter/m-c","groq/m-g"],"modality":"audit-gateway"})))
+            c.commit(); c.close()
+            genv=dict(os.environ,FACTORY_NATIVE_STATE_DIR=str(state),
+                FACTORY_GATEWAY_TOKEN="global-test-token",FACTORY_GATEWAY_PORT="0",FACTORY_GATEWAY_REQUIRE_REGISTRY="1",
+                FACTORY_GATEWAY_PROVIDERS="openrouter,groq",FACTORY_GATEWAY_UPSTREAM_OPENROUTER=f"http://127.0.0.1:{stub.server_address[1]}/v1",FACTORY_GATEWAY_UPSTREAM_GROQ=f"http://127.0.0.1:{stub.server_address[1]}/v1",
+                FACTORY_GATEWAY_PROTOCOL_OPENROUTER="anthropic",FACTORY_GATEWAY_PROTOCOL_GROQ="anthropic",
+                FACTORY_GATEWAY_MODELS="openrouter/m-a,openrouter/m-b,openrouter/m-c,groq/m-g",
+                FACTORY_GATEWAY_FALLBACKS="openrouter/m-a=groq/m-g,groq/m-g=openrouter/m-c",
+                FACTORY_GATEWAY_TIMEOUT_MS="6000",FACTORY_GATEWAY_MAX_TOKENS_PER_REQUEST="200000")
+            for _k in ("FACTORY_STATE_DIR","FACTORY_GATEWAY_STATE_DIR","FACTORY_NATIVE_CLAUDE_QUERY_MODULE","FACTORY_NATIVE_CLAUDE_CONTRACT"): genv.pop(_k,None)
+            gw=subprocess.Popen(["node",str(PLUGIN/"runtime"/"gateway.mjs")],env=genv,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,cwd=str(project))
+            try:
+                port=None
+                for line in gw.stdout:
+                    try:
+                        j=json.loads(line)
+                        if j.get("gateway")=="factory-anthropic-messages": port=j["port"]; break
+                    except Exception: pass
+                self.assertTrue(port,"gateway sin puerto")
+                def gst(dt=5):
+                    cc=sqlite3.connect(db); rows=cc.execute("SELECT state,consumption_json FROM router_budget_reservations ORDER BY decision_id").fetchall(); cc.close(); return rows
+                def last_reservation(timeout=8):
+                    t0=time.time()
+                    while time.time()-t0<timeout:
+                        rows=gst()
+                        if rows and rows[-1][0]!="reserved": return rows[-1]
+                        time.sleep(0.15)
+                    return gst()[-1] if gst() else (None,None)
+                def call_gw(stream=False,abort_after=None):
+                    conn=http.client.HTTPConnection("127.0.0.1",port,timeout=15)
+                    payload=json.dumps({"model":"openrouter/m-a","max_tokens":50,"stream":stream,"messages":[{"role":"user","content":"hola"}]}).encode()
+                    conn.request("POST","/v1/messages",body=payload,headers={"content-type":"application/json","authorization":f"Bearer {token}","x-api-key":token,"anthropic-version":"2023-06-01"})
+                    if abort_after is not None:
+                        time.sleep(abort_after); conn.close(); return None
+                    resp=conn.getresponse(); data=resp.read(); conn.close(); return resp.status,data
+                def clear_cooldowns():
+                    cc=sqlite3.connect(db); cc.execute("DELETE FROM router_provider_cooldowns"); cc.commit(); cc.close()
+                # 1) Cadena completa de rechazos verificables (401/404/401):
+                #    prueba suficiente de ausencia de inferencia ⇒ liberada en cero conocido
+                calls.clear(); behavior.update({"m-a":("status",401),"m-g":("status",404),"m-c":("status",401)})
+                st,_=call_gw(); self.assertNotEqual(st,200)
+                state1,cons1=last_reservation()
+                self.assertEqual(calls,["m-a","m-g","m-c"],str(calls))
+                self.assertEqual(state1,"settled",str((state1,cons1)))
+                self.assertEqual(json.loads(cons1),{"inputTokens":0,"outputTokens":0})
+                # 2) Reanudación posterior: la liberación no envenena la credencial
+                behavior["m-a"]=("ok",); st,data=call_gw(); self.assertEqual(st,200)
+                state2,cons2=last_reservation(); self.assertEqual(state2,"settled"); self.assertEqual(json.loads(cons2)["inputTokens"]+json.loads(cons2)["outputTokens"],15)
+                # 3) 429 ambiguo → éxito en contingencia: liquidación conocida del éxito y cooldown registrado
+                behavior.update({"m-a":("status",429),"m-g":("ok",)}); calls.clear()
+                st,_=call_gw(); self.assertEqual(st,200); self.assertEqual(calls,["m-a","m-g"])
+                state3,cons3=last_reservation(); self.assertEqual(state3,"settled"); self.assertEqual(json.loads(cons3)["inputTokens"],10)
+                cc=sqlite3.connect(db); cd=cc.execute("SELECT COUNT(*) FROM router_provider_cooldowns WHERE provider_id='openrouter'").fetchone()[0]; cc.close()
+                self.assertGreater(cd,0); clear_cooldowns()
+                # 4) Error ambiguo (500): settled_unknown y SIN repetir en el fallback
+                behavior.update({"m-a":("status",500),"m-g":("ok",)}); calls.clear()
+                st,_=call_gw(); self.assertNotEqual(st,200); self.assertEqual(calls,["m-a"])
+                state4,_c=last_reservation(); self.assertEqual(state4,"settled_unknown")
+                # 5) Cadena 429 completa: el 429 NO se asume cero ⇒ settled_unknown
+                behavior.update({"m-a":("status",429),"m-g":("status",429),"m-c":("status",429)}); calls.clear()
+                st,_=call_gw(); self.assertIn(st,(429,403))
+                # m-c (openrouter) queda inelegible por el cooldown del 429 de
+                # m-a en esta misma cadena: jamás se invoca tras un 429ambiguo
+                self.assertEqual(calls,["m-a","m-g"],str(calls))
+                state5,_c=last_reservation(); self.assertEqual(state5,"settled_unknown"); clear_cooldowns()
+                # 6) Stream parcial cortado: inferencia iniciada sin consumo completo ⇒ desconocido
+                behavior.update({"m-a":("partial",)})
+                try: call_gw(stream=True)
+                except Exception: pass
+                state6,_c=last_reservation(); self.assertEqual(state6,"settled_unknown")
+                # 7) Cancelación del cliente con inferencia en vuelo: desconocido, jamás liberada
+                behavior.update({"m-a":("delay",3)})
+                call_gw(abort_after=0.4)
+                state7,_c=last_reservation(timeout=10); self.assertEqual(state7,"settled_unknown")
+            finally:
+                gw.terminate()
+                try: gw.wait(timeout=10)
+                except Exception: gw.kill()
+                stub.shutdown()
+
+    def test_missionX_tokens_by_engine_reconciliation(self):
+        # Misión X §1: readExecutionMode devuelve tokensByEngine validado y el
+        # subtotal Claude se siembra RECONCILIADO (max artefacto/gateway):
+        # artefacto 150 (50C+100O) con gateway 80 ⇒ total 180, jamás 150 ni
+        # re-sumado en cada reanudación. Métricas malformadas se descartan
+        # enteras y se derivan conservadoramente.
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        def build(d):
+            fixture=os.path.join(d,"proj")
+            os.makedirs(os.path.join(fixture,"src","api")); os.makedirs(os.path.join(fixture,"src","lib"))
+            pathlib.Path(fixture,"src","api","handler.ts").write_text("export const handle = () => 1;\n")
+            pathlib.Path(fixture,"src","api","util.ts").write_text("export const util = () => 2;\n")
+            pathlib.Path(fixture,"src","lib","index.ts").write_text("export const lib = () => 3;\n")
+            pathlib.Path(fixture,"README.md").write_text("readme\n")
+            env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_AUDIT_REAL="1",FACTORY_NATIVE_AUDIT_BUDGET_TOKENS="10000",FACTORY_NATIVE_AUDIT_REAL_BINARY=mock,FACTORY_NATIVE_AUDIT_INVOCATION_TIMEOUT_MS="30000")
+            rpc("audit.mjs",[tool(1,"audit_status",{})],fixture,env)
+            db=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
+            db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES ('reviewer','claude','anthropic/claude-sonnet-4-5','read-only','manual',1,datetime('now'))")
+            for agent in ("architect","build","implementer","tester","reverse","cloud-arbiter"):
+                db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES (?,'opencode','opencode-go/deepseek-v4.1-flash','read-only','manual',1,datetime('now'))",(agent,))
+            db.commit(); db.close()
+            r1=rpc("audit.mjs",[tool(1,"audit_run_real",{"profile":"quick","scopePaths":["src/api","src/lib"]})],fixture,env)
+            first=body(r1[0]); run_id=first["runId"]
+            self.assertEqual(first["status"],"incomplete",str(first)[:500])
+            return fixture,env,run_id,pathlib.Path(d,"security-audits",run_id,"native-execution-mode.json")
+        def rewrite_artifact(path,total,by_engine):
+            art=json.loads(path.read_text()); art["tokensUsed"]=total; art["unknownUsageTurns"]=0
+            if by_engine is None: art.pop("tokensByEngine",None)
+            else: art["tokensByEngine"]=by_engine
+            path.write_text(json.dumps(art)+"\n")
+        with tempfile.TemporaryDirectory() as d:
+            fixture,env,run_id,artp=build(d)
+            # Caso ChatGPT: 150 = 50 Claude + 100 OpenCode (gateway conocido 80
+            # se prueba vía el subtotal reconciliado al reanudar y completar)
+            rewrite_artifact(artp,150,{"claude":50,"opencode":100})
+            # Deadline vencido reportado por preflight (§3) sin tocar el run
+            dbx=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
+            ws=json.loads(dbx.execute("SELECT state_json FROM security_audit_work_state WHERE run_id=?",(run_id,)).fetchone()[0])
+            import datetime as _dtx
+            original_deadline=ws.get("deadlineAt")
+            ws["deadlineAt"]=(_dtx.datetime.now(_dtx.timezone.utc)-_dtx.timedelta(hours=1)).isoformat().replace("+00:00","Z")
+            dbx.execute("UPDATE security_audit_work_state SET state_json=? WHERE run_id=?",(json.dumps(ws),run_id)); dbx.commit(); dbx.close()
+            pre_dead=body(rpc("audit.mjs",[tool(1,"audit_preflight",{"profile":"quick","resumeRunId":run_id})],fixture,env)[0])
+            self.assertTrue(pre_dead["resume"]["expired"],str(pre_dead["resume"])[:300])
+            self.assertLess(pre_dead["resume"]["remainingMs"],0)
+            dbx=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
+            ws2=json.loads(dbx.execute("SELECT state_json FROM security_audit_work_state WHERE run_id=?",(run_id,)).fetchone()[0])
+            ws2["deadlineAt"]=original_deadline
+            dbx.execute("UPDATE security_audit_work_state SET state_json=? WHERE run_id=?",(json.dumps(ws2),run_id)); dbx.commit(); dbx.close()
+            env_full=dict(env,FACTORY_NATIVE_AUDIT_BUDGET_TOKENS="1000000")
+            r2=rpc("audit.mjs",[tool(1,"audit_run_real",{"profile":"quick","resumeRunId":run_id})],fixture,env_full)
+            second=body(r2[0]); self.assertEqual(second["status"],"complete",str(second)[:500])
+            art2=json.loads(artp.read_text())
+            self.assertGreaterEqual(art2["tokensByEngine"]["claude"],50,str(art2))
+            self.assertGreaterEqual(art2["tokensByEngine"]["opencode"],100,str(art2))
+            self.assertEqual(art2["tokensUsed"],art2["tokensByEngine"]["claude"]+art2["tokensByEngine"]["opencode"],str(art2)[:400])
+            # Lectura §1 sobre artefacto canónico 180 = 80C + 100O: el caso
+            # ChatGPT (gateway 80 > artefactoClaude histórico visible) debe
+            # acumular 180 — jamás el fallback 150 ni un re-suma 210+. Se
+            # verifica por la vía lectora (audit_get_run) y por la fórmula
+            # del certificador (sin gateway en contrato: max(0, 0-80)=0).
+            rewrite_artifact(artp,180,{"claude":80,"opencode":100})
+            got=body(rpc("audit.mjs",[tool(1,"audit_get_run",{"runId":run_id})],fixture,env_full)[0])
+            self.assertEqual(got.get("tokensByEngine"),{"claude":80,"opencode":100},str(got)[:400])
+            cert=body(rpc("audit.mjs",[tool(1,"evaluate_certification",{"runId":run_id})],fixture,env_full)[0])
+            det=[c["detail"] for c in cert["checks"] if c["criterion"]=="presupuesto_dentro_del_tope"][0]
+            self.assertIn("acumulado reconciliado 180",det,det)
+        with tempfile.TemporaryDirectory() as d:
+            fixture,env,run_id,artp=build(d)
+            rewrite_artifact(artp,150,{"claude":-5,"opencode":"mil"})
+            env_full=dict(env,FACTORY_NATIVE_AUDIT_BUDGET_TOKENS="1000000")
+            r2=rpc("audit.mjs",[tool(1,"audit_run_real",{"profile":"quick","resumeRunId":run_id})],fixture,env_full)
+            second=body(r2[0]); self.assertEqual(second["status"],"complete",str(second)[:500])
+            art2=json.loads(artp.read_text())
+            self.assertIsInstance(art2.get("tokensByEngine"),dict,str(art2)[:300])
+            self.assertEqual(art2["tokensUsed"],art2["tokensByEngine"]["claude"]+art2["tokensByEngine"]["opencode"],str(art2)[:400])
+
+    def test_missionX_preflight_empty_and_matrix(self):
+        # Misión X §3: estado vacío sin crash (enabled de asignación ausente),
+        # presupuesto inválido reportado, gateway inalcanzable no listo,
+        # grant ausente no listo, deadline vencido y contingencia autorizada.
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        with tempfile.TemporaryDirectory() as d:
+            fixture=os.path.join(d,"proj"); os.makedirs(fixture)
+            pathlib.Path(fixture,"README.md").write_text("x\n")
+            env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_AUDIT_REAL="1",FACTORY_NATIVE_AUDIT_BUDGET_TOKENS="1000000",FACTORY_NATIVE_AUDIT_REAL_BINARY=mock)
+            empty=body(rpc("audit.mjs",[tool(1,"audit_preflight",{"profile":"quick"})],fixture,env)[0])
+            self.assertFalse(empty["allSpecialistsEligible"]); self.assertFalse(empty["allSpecialistsReady"])
+            for sp in empty["specialists"]:
+                self.assertFalse(sp["assigned"]); self.assertFalse(sp["enabled"]); self.assertFalse(sp["eligible"]); self.assertFalse(sp["ready"])
+            # Presupuesto de ventana inválido: se reporta en window.error (la ejecución lo rechaza; el diagnóstico no inventa ventana)
+            env_bad=dict(env,FACTORY_NATIVE_AUDIT_MAX_DURATION_MS="10")
+            bad=body(rpc("audit.mjs",[tool(1,"audit_preflight",{"profile":"quick"})],fixture,env_bad)[0])
+            self.assertIn("error",bad["window"]); self.assertIsNotNone(bad["window"]["error"])
+            # Gateway configurado pero inalcanzable + sandbox exigido sin grant: nada listo
+            env_gw=dict(env,FACTORY_NATIVE_CLAUDE_GATEWAY_URL="http://127.0.0.1:1",FACTORY_SANDBOX_BWRAP="1")
+            gw=body(rpc("audit.mjs",[tool(1,"audit_preflight",{"profile":"quick"})],fixture,env_gw)[0])
+            self.assertFalse(gw["gates"]["gatewayReachable"]); self.assertFalse(gw["gates"]["sandboxGrantRo"])
+            self.assertFalse(gw["allSpecialistsReady"])
+            # Contrato de campos con run inexistente: sin deadline inventado
+            res=body(rpc("audit.mjs",[tool(1,"audit_preflight",{"profile":"quick","resumeRunId":"real-inexistente"})],fixture,env)[0])
+            self.assertEqual(res["resume"]["runId"],"real-inexistente")
+            self.assertFalse(res["resume"]["expired"]); self.assertIsNone(res["resume"]["remainingMs"]); self.assertIsNone(res["resume"]["deadlineAt"]); self.assertEqual(res["resume"]["segments"],0)
 
     def test_remediation_cycle(self):
         with tempfile.TemporaryDirectory() as d:
@@ -2100,7 +2342,9 @@ console.log(JSON.stringify(out));
                     return [r[0] for r in c.execute("SELECT a.error_kind FROM router_attempts a JOIN router_decisions dd ON a.decision_id=dd.id WHERE dd.thread_id=? ORDER BY a.id",(run,)).fetchall()]
                 self.assertIn("http_401",kinds("r401")); self.assertIn("http_429",kinds("r429")); self.assertIn("http_5xx",kinds("r500"))
                 self.assertIn("response-incomplete",kinds("rpart"))
-                self.assertEqual(len(kinds("rboth")),2)
+                # Misión X §2: la cadena 404/404 agota con prueba de ausencia de
+                # inferencia: 2 intentos upstream + registro de cierre probado
+                kb=kinds("rboth"); self.assertEqual(len(kb),3,kb); self.assertEqual(kb[:2],["http_404","http_404"],kb); self.assertEqual(kb[2],"proven-no-inference-chain",kb)
                 c.close()
             finally:
                 gw.terminate()
