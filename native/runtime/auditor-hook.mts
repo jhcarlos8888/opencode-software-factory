@@ -2,6 +2,7 @@ import {resolve as resolvePath,relative,isAbsolute,basename,dirname} from "node:
 import {realpath,stat} from "node:fs/promises";
 import {isSensitiveFilesystemPath} from "../../control-center/src/api/filesystem-guards.js";
 import {requestsSandboxBypass,assessAuditorTool} from "../../control-center/src/api/auditor-policy.js";
+import {projectStatus} from "./project-activation.mjs";
 
 // Fase 3 — Auditor determinista nativo (slice 3: cobertura total y canónica).
 // El hook se registra con matcher "*" en hooks.json: TODA herramienta pasa
@@ -302,6 +303,27 @@ async function decide(name:unknown,input:unknown,cwd:unknown):Promise<Verdict>{
  if(requestsSandboxBypass(input))return deny("El bypass de sandbox nunca es una aprobación ordinaria; se deniega.");
  const rootReal=await realpath(cwd).catch(()=>null);
  if(!rootReal)return deny("El directorio de la sesión no es canónico/legible; se deniega (fail-closed).");
+ // RC7 §2 — Separación por activación: el Auditor pleno solo rige en proyectos
+ // ACTIVADOS. En un proyecto no activado, las herramientas ajenas a la fábrica
+ // pasan al flujo de permisos NATIVO de Claude Code (allow aquí = sin decisión
+ // de la fábrica); las operaciones PROPIAS (MCP mcp__plugin_factory_*) conservan
+ // su clasificación completa aunque se invoquen desde un proyecto inactivo.
+ // El mecanismo de activación/desactivación exige aprobación humana (ask),
+ // jamás Bash irrestricto; status/resolve (solo lectura) se permite.
+ // Error al resolver el estado ⇒ se trata como activado (fail-closed).
+ let projectActivated=true;
+ try{ projectActivated=projectStatus(cwd).activated; }catch{ projectActivated=true; }
+ const isFactoryMcp=name.startsWith("mcp__plugin_factory_")||name.startsWith("mcp__rea__")||name.startsWith("mcp__rea_lite__");
+ if(!projectActivated&&!isFactoryMcp){
+  if(name==="Bash"){
+   const command=(input as Record<string,unknown>).command;
+   if(typeof command==="string"){
+    if(/(?:project-activation\.mjs\s+(?:activate|deactivate)|factory-claude(?:\.sh)?\s+(?:activate|deactivate)\b)/.test(command))return ask("Activación/desactivación de Software Factory en este proyecto; requiere aprobación humana (no se concede Bash irrestricto).");
+    if(/(?:project-activation\.mjs\s+(?:status|resolve)|factory-claude(?:\.sh)?\s+project-status\b)/.test(command))return allow();
+   }
+  }
+  return allow();
+ }
  // MCP: clasificación por servidor y herramienta, nunca por namespace completo.
  if(name.startsWith("mcp__")){
   if(PLUGIN_MCP_ALLOW.has(name))return allow();

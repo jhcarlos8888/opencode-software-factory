@@ -28,8 +28,10 @@ try{
   if(st.activated&&st.activation){
     const famr=st.enabledProviders===null?"registro FAMR no legible todavía":`${st.enabledProviders} proveedor(es) habilitado(s) en el registro`;
     const gateway=st.gatewayPort?"gateway registrado en el puerto "+st.gatewayPort+" (verifícalo con /factory:doctor; lo registrado no prueba disponibilidad)":"gateway sin registrar (factory-claude start lo levanta; sin gateway solo se bloquean las delegaciones, no las tareas directas)";
+    const eff=st.effectiveProfile;
+    const profileNote=eff?(eff.applied?`perfil efectivo ${eff.name} APLICADO (${Object.keys(eff.templateAssignments).length} override(s) de plantilla sobre las asignaciones globales)`:`perfil ${eff.name} solo DECLARATIVO (plantilla sin overrides; rigen las asignaciones globales)`):`perfil ${st.activation.profile} (plantilla no legible)`;
     const ctx=[
-      `Software Factory ESTÁ ACTIVA para este proyecto (raíz canónica ${st.canonicalRoot}, perfil ${st.activation.profile}).`,
+      `Software Factory ESTÁ ACTIVA para este proyecto (raíz canónica ${st.canonicalRoot}, ${profileNote}).`,
       `Usa /factory:status para el estado efectivo; reserva los especialistas para cuando la tarea los requiera (Quick directo si es sencilla).`,
       `FAMR: ${famr}; ${gateway}.`,
       `Asignaciones, modelos y presupuestos se leen de la BD autoritativa única del estado nativo; los permisos no se heredan de otros proyectos.`

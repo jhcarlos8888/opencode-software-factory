@@ -10,7 +10,14 @@
 # Uso: FACTORY_GATEWAY_TOKEN=<token> scripts/run-factory-gateway.sh [STATE_DIR]
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Resolver symlinks del propio launcher (mismo patrón que factory-claude.sh).
+REAL_SCRIPT="${BASH_SOURCE[0]}"
+while [[ -L "$REAL_SCRIPT" ]]; do
+  _link_dir="$(cd "$(dirname "$REAL_SCRIPT")" && pwd)"
+  REAL_SCRIPT="$(readlink "$REAL_SCRIPT")"
+  [[ "$REAL_SCRIPT" == /* ]] || REAL_SCRIPT="$_link_dir/$REAL_SCRIPT"
+done
+SCRIPT_DIR="$(cd "$(dirname "$REAL_SCRIPT")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 STATE_DIR="${1:-${FACTORY_NATIVE_STATE_DIR:-${FACTORY_GATEWAY_STATE_DIR:-$HOME/.local/state/factory-gateway}}}"
 SECRETS_FILE="${FACTORY_SECRETS_FILE:-$HOME/.config/software-factory/secrets/providers.env}"

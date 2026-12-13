@@ -14,7 +14,7 @@ Este comando prepara y explica cambios; NO los aplica. La aplicación de asignac
 Flujo según lo pedido ($ARGUMENTS) — si viene vacío, haz el recorrido completo Etapa A→G de `/factory:activate` en modo preparación:
 
 1. **Descubrimiento proporcional**: lee manifiesto/build/tests y convenciones del proyecto (acotado); resume lenguaje, framework, build y pruebas.
-2. **Perfil**: economic (recomendado por defecto, sin aplicar sin consentimiento) / balanced / quality / custom, como plantilla editable de asignaciones.
+2. **Perfil**: economic (recomendado por defecto, sin aplicar sin consentimiento) / balanced / premium (`quality` = alias) / custom, como plantilla editable de asignaciones; si la plantilla tiene overrides, se aplica como configuración EFECTIVA solo en este proyecto (las asignaciones globales no se tocan).
 3. **Proveedores**: estado por proveedor desde `router_status` distinguiendo configurado/conectado/catálogo/elegible/bloqueado/cuota/cooldown/privacidad; para cada cambio sugiere el comando humano exacto.
 4. **Favoritos por proveedor**: lista vigente (`get_model_config`); para favoritos nuevos usa solo IDs del catálogo/registro y distingue precio cero verificado, cuota incluida y coste desconocido.
 5. **Especialistas y contingencia**: por especialista (motor, modelo asignado, alternativas ordenadas autorizadas, presupuesto si existe); orden de contingencia por defecto Go-cuota → Free → OpenRouter-cero → Groq/NVIDIA elegibles → LM Studio, ajustable. Sin autorización no hay cambio silencioso de motor/proveedor, Use Balance jamás, y ninguna petición ambigua se repite.

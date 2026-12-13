@@ -54,6 +54,7 @@ function adapterPathFromArgv():string{
 // (sandbox_not_implemented) por diseño — no se elude.
 // Misión III §1: estado nativo unificado (FACTORY_NATIVE_STATE_DIR > FACTORY_STATE_DIR).
 import {resolveNativeStateDir} from "./state-dir.mjs";
+import {applyProjectProfileAssignments} from "./project-activation.mjs";
 const _nativeState=resolveNativeStateDir()!;
 const explicitStateDir=_nativeState.dir;
 const explicitReal=_nativeState.dir;
@@ -288,7 +289,9 @@ function resolveFreshProfileBudget(profile:"quick"|"standard"|"deep"):{maxInvoca
 }
 /** Roster productivo: motores y modelos AUTORITATIVOS de las asignaciones de la BD (nunca argumentos). */
 function rosterFromAssignments():SecurityAuditRosterEntry[]{
- const rows=listAssignments().filter(a=>(a.engine==="opencode"||a.engine==="claude")&&a.enabled&&SPECIALIST_IDS.has(a.agentId));
+ // RC7 §3: roster EFECTIVO del proyecto (perfil aplicado si el proyecto está
+ // activado; si no, asignaciones globales intactas).
+ const rows=applyProjectProfileAssignments(listAssignments().filter(a=>(a.engine==="opencode"||a.engine==="claude")&&a.enabled&&SPECIALIST_IDS.has(a.agentId)) as Array<{agentId:string;engine:string;modelId:string;[k:string]:unknown}>,process.cwd()).assignments;
  const byAgent=new Map(rows.map(a=>[a.agentId,{engine:a.engine as "opencode"|"claude",modelId:a.modelId}]));
  const missing=(["architect","build","implementer","reviewer","tester","reverse","cloud-arbiter"] as const).filter(id=>!byAgent.has(id));
  if(missing.length)throw Error("Asignaciones insuficientes para el roster de auditoría; faltan: "+missing.join(", ")+". Sin modelo autoritativo no se ejecuta.");
@@ -778,7 +781,7 @@ async function call(name:unknown,a:unknown){
   try{windowBudget=resolveFreshProfileBudget(profile);}catch(e){windowError=String(e).slice(0,300);}
   let rows:ReturnType<typeof listAssignments>=[];
   let assignmentsError:string|null=null;
-  try{rows=listAssignments().filter(a=>SPECIALIST_IDS.has(a.agentId));}catch(e){assignmentsError="asignaciones ilegibles: "+String(e).slice(0,200);}
+  try{rows=applyProjectProfileAssignments(listAssignments().filter(a=>SPECIALIST_IDS.has(a.agentId)) as Array<{agentId:string;engine:string;modelId:string;[k:string]:unknown}>,process.cwd()).assignments as typeof rows;}catch(e){assignmentsError="asignaciones/perfil efectivo ilegibles: "+String(e).slice(0,200);}
   const byAgent=new Map(rows.map(a=>[a.agentId,a]));
   const binaryPresent=Boolean(process.env.FACTORY_NATIVE_AUDIT_REAL_BINARY)||[join(homedir(),".opencode","bin","opencode"),...(process.env.PATH??"").split(":").map(d=>join(d,"opencode"))].some(c=>{try{readFileSync(c);return true;}catch{return false;}});
   const auxOk=auxEngineEnabled();

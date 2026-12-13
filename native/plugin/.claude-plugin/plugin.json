@@ -1,7 +1,7 @@
 {
   "name": "factory",
-  "version": "0.1.0-rc.7",
-  "description": "Software Factory — Claude Native Edition: multi-agent engineering plugin for Claude Code (FAMR router, gateway, deterministic auditor). Experimental RC7 (Misión final operativa); core not yet integrally certified (see repository README)",
+  "version": "0.1.0-rc.8",
+  "description": "Software Factory — Claude Native Edition: multi-agent engineering plugin for Claude Code (FAMR router, gateway, deterministic auditor). Experimental RC8 (cierre de instalación y aceptación sobre RC7); core not yet integrally certified (see repository README)",
   "author": {
     "name": "Software Factory"
   }

@@ -30,6 +30,7 @@ function resolveClaudeExecutableForDelegate():string|null{
 // gasto, sin cambio de proveedor.
 // Misión III §1: estado nativo unificado (FACTORY_NATIVE_STATE_DIR > FACTORY_STATE_DIR).
 import {resolveNativeStateDir,SEP} from "./state-dir.mjs";
+import {applyProjectProfileAssignments} from "./project-activation.mjs";
 const _nativeState=resolveNativeStateDir()!;
 const explicitStateDir=_nativeState.dir;
 const explicitReal=_nativeState.dir;
@@ -102,7 +103,10 @@ function waitForIdle(port:number,auth:string,sessionId:string,timeoutMs:number):
  });
 }
 function authoritativeModel(agentId:string,provided:unknown):string{
- const assignments=listAssignments().filter(a=>a.engine==="opencode"&&a.agentId===agentId&&a.enabled);
+ // RC7 §3: el modelo autoritativo es el EFECTIVO del proyecto (plantilla del
+ // perfil aplicado sobre la asignación global), resuelto en el cwd de sesión.
+ const effectiveAll=applyProjectProfileAssignments(listAssignments().filter(a=>a.agentId===agentId&&a.enabled) as Array<{agentId:string;engine:string;modelId:string;[k:string]:unknown}>,process.cwd());
+ const assignments=effectiveAll.assignments.filter(a=>a.engine==="opencode");
  if(!assignments.length)throw Error("No hay asignación OpenCode habilitada para el especialista "+agentId+"; no se delega sin modelo autoritativo.");
  const modelId=assignments[0]!.modelId;
  if(provided!==undefined&&text(provided,128)!==modelId)throw Error("El modelo solicitado no coincide con la asignación autoritativa ("+modelId+"); el modelo no lo elige un argumento.");

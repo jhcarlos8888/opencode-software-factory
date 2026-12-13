@@ -18,6 +18,7 @@ import {realpath,stat} from "node:fs/promises";
 // escritura, shell, cancelación de procesos ni certificación.
 // Misión III §1: estado nativo unificado (FACTORY_NATIVE_STATE_DIR > FACTORY_STATE_DIR).
 import {resolveNativeStateDir} from "./state-dir.mjs";
+import {applyProjectProfileAssignments,effectiveProjectProfile} from "./project-activation.mjs";
 const _nativeState=resolveNativeStateDir()!;
 const explicitStateDir=_nativeState.dir;
 const explicitReal=_nativeState.dir;
@@ -151,19 +152,22 @@ async function call(name:unknown,a:unknown){
   // alteran la identidad histórica de la ejecución. Sin asignación habilitada
   // para un especialista, la ronda NO se crea (fail-closed: sin identidad de
   // motor/modelo no existe configuración ficticia posible).
-  const assignments=listAssignments().filter(a=>(a.engine==="opencode"||a.engine==="claude")&&a.enabled&&SPECIALISTS.has(a.agentId));
-  const byAgent=new Map(assignments.map(a=>[a.agentId,a]));
+  const projectPath=await sessionProjectRoot();
+  // RC7 §3: perfil efectivo del PROYECTO (plantilla model_profiles leída, jamás
+  // escrita aquí) sobre las asignaciones globales. Sin activación o con
+  // plantilla vacía, rigen las globales (perfil meramente declarativo).
+  const overlay=applyProjectProfileAssignments(listAssignments().filter(a=>(a.engine==="opencode"||a.engine==="claude")&&a.enabled&&SPECIALISTS.has(a.agentId)) as Array<{agentId:string;engine:string;modelId:string;[k:string]:unknown}>,projectPath);
+  const byAgent=new Map(overlay.assignments.map(a=>[a.agentId,a]));
   const missing=roster.filter(agentId=>!byAgent.has(agentId));
   if(missing.length)throw Error("Sin asignación autoritativa habilitada para: "+missing.join(", ")+". La ronda no se crea sin identidad de motor y modelo (fail-closed; gestiona asignaciones con la CLI o importación aprobada).");
   const resolved=roster.map(agentId=>{
    const a=byAgent.get(agentId)!;
    return {agentId,engine:a.engine,modelId:a.modelId,permissionMode:a.permissionMode};
   });
-  const projectPath=await sessionProjectRoot();
   const instructions="instructions"in args?redactSecrets(text(args.instructions,MAX_INSTRUCTIONS)):redactSecrets(snapshot.thread.objective);
   const runId=randomUUID();
   const roundNumber=snapshot.rounds.length+1;
-  const configurationSnapshot={version:1,source:"agent_assignments",resolvedAt:new Date().toISOString(),assignments:resolved.map(r=>({agentId:r.agentId,engine:r.engine,modelId:r.modelId,permissionProfile:"read-only"}))};
+  const configurationSnapshot={version:1,source:overlay.applied.length?"agent_assignments+project_profile":"agent_assignments",projectProfile:overlay.profile,projectProfileApplied:overlay.applied,resolvedAt:new Date().toISOString(),assignments:resolved.map(r=>({agentId:r.agentId,engine:r.engine,modelId:r.modelId,permissionProfile:"read-only"}))};
   createExecutionRecords(
    {id:runId,threadId,roundNumber,configurationSnapshot,continuityContext:"",projectPath,instructions,status:"running",startedAt:new Date().toISOString()},
    resolved.map(r=>({id:randomUUID(),agentId:r.agentId,engine:r.engine,modelId:r.modelId,permissionProfile:"read-only" as const,status:"queued" as const}))
@@ -283,7 +287,8 @@ async function call(name:unknown,a:unknown){
   const favorites=listFavoriteModels();
   const assignments=listAssignments();
   return {favorites,assignments:assignments.map(a=>({agentId:a.agentId,engine:a.engine,modelId:a.modelId,permissionMode:a.permissionMode,permissionProfile:a.permissionProfile,enabled:a.enabled})),
-   effectiveModels:assignments.map(a=>({agentId:a.agentId,engine:a.engine,modelId:a.modelId,effective:a.engine==="opencode"?"delegación OpenCode ejecutará este modelo":a.engine==="claude"?"adaptador productivo claude pendiente; los subagentes nativos heredan el modelo de la sesión":"desconocido"})),
+   effectiveProjectProfile:(()=>{try{return effectiveProjectProfile(process.cwd());}catch{return null;}})(),
+   effectiveModels:(()=>{let eff=assignments;try{eff=applyProjectProfileAssignments(assignments as Array<{agentId:string;engine:string;modelId:string;[k:string]:unknown}>,process.cwd()).assignments as typeof assignments;}catch{eff=assignments;}return eff.map(a=>({agentId:a.agentId,engine:a.engine,modelId:a.modelId,effective:a.engine==="opencode"?"delegación OpenCode ejecutará este modelo":a.engine==="claude"?"adaptador productivo claude pendiente; los subagentes nativos heredan el modelo de la sesión":"desconocido"}));})(),
    profiles:(()=>{try{const r=getFactoryDatabase().prepare("SELECT name,payload_json,updated_at FROM model_profiles ORDER BY name").all() as Array<{name:string;payload_json:string;updated_at:string}>;return r.length?Object.fromEntries(r.map(x=>[x.name,{...JSON.parse(x.payload_json),updatedAt:x.updated_at}])):null;}catch{return null;}})(),
    router:(()=>{try{const db=getFactoryDatabase();const cnt=(q:string)=>{try{return Number((db.prepare(q).get() as {c:number}).c);}catch{return 0;}};return {providers:cnt("SELECT COUNT(*) c FROM router_providers"),models:cnt("SELECT COUNT(*) c FROM router_models"),agentPrefs:cnt("SELECT COUNT(*) c FROM router_agent_prefs"),note:"Registro FAMR (ver /factory:router y el servidor factory_router); la autorización sigue siendo solo CLI humana."};}catch{return null;}})(),
    administrationChannel:"Cambios de modelos/favoritos/perfiles/registro SOLO mediante la CLI humana empaquetada: ${CLAUDE_PLUGIN_ROOT}/scripts/models.py (export | import --apply --expect-hash --expect-proposal-hash | revert | migrate-from-original | catalog). Ninguna herramienta MCP modifica esta configuración.",

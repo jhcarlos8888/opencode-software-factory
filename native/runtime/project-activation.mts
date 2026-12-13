@@ -17,8 +17,16 @@ import {factoryStateDirLoose} from "./state-dir.mjs";
 //   5. valores seguros por defecto
 // Un repositorio jamás puede autorizar proveedores, costes o permisos: aquí
 // solo se registra que el OPERADOR activó la fábrica para una raíz canónica.
-export const PROJECT_PROFILES=["economic","balanced","quality","custom"] as const;
+// RC7 §3: nombres unificados con las plantillas de models.py/model_profiles
+// (economic|balanced|premium|custom). `quality` queda como ALIAS histórico de
+// `premium` (aceptado en entrada y normalizado en lectura; jamás se guarda).
+export const PROJECT_PROFILES=["economic","balanced","premium","custom"] as const;
 export type ProjectProfile=typeof PROJECT_PROFILES[number];
+export function normalizeProjectProfile(name:string):ProjectProfile{
+  const n=name==="quality"?"premium":name;
+  if(!(PROJECT_PROFILES as readonly string[]).includes(n))throw Error(`perfil inválido: ${name} (usa ${PROJECT_PROFILES.join("|")} o el alias quality)`);
+  return n as ProjectProfile;
+}
 export interface ProjectActivation{canonicalRoot:string;displayPath:string;profile:string;active:boolean;createdAt:string;updatedAt:string}
 const DDL=`CREATE TABLE IF NOT EXISTS factory_project_activations(
  canonical_root TEXT PRIMARY KEY,
@@ -67,11 +75,12 @@ function readRow(db:DatabaseSync,root:string):ProjectActivation|null{
     return {canonicalRoot:String(r.canonical_root),displayPath:String(r.display_path),profile:String(r.profile),active:Number(r.active)===1,createdAt:String(r.created_at),updatedAt:String(r.updated_at)};
   }catch{return null;}
 }
-export interface ProjectStatus{stateDir:string|null;stateSource:string|null;canonicalRoot:string;activated:boolean;activation:ProjectActivation|null;enabledProviders:number|null;gatewayPort:number|null}
+export interface EffectiveProjectProfile{name:string;templateAssignments:Record<string,string>;applied:boolean}
+export interface ProjectStatus{stateDir:string|null;stateSource:string|null;canonicalRoot:string;activated:boolean;activation:ProjectActivation|null;enabledProviders:number|null;gatewayPort:number|null;effectiveProfile:EffectiveProjectProfile|null}
 export function projectStatus(projectDir:string):ProjectStatus{
   const root=canonicalProjectRoot(projectDir);
   const sd=factoryStateDirLoose();
-  const base:ProjectStatus={stateDir:sd?.dir??null,stateSource:sd?.source??null,canonicalRoot:root,activated:false,activation:null,enabledProviders:null,gatewayPort:null};
+  const base:ProjectStatus={stateDir:sd?.dir??null,stateSource:sd?.source??null,canonicalRoot:root,activated:false,activation:null,enabledProviders:null,gatewayPort:null,effectiveProfile:null};
   if(sd){
     try{
       const raw=readFileSync(join(sd.dir,"gateway.port"),"utf8").trim();
@@ -82,7 +91,11 @@ export function projectStatus(projectDir:string):ProjectStatus{
   if(!db)return base;
   try{
     const row=readRow(db,root);
-    if(row){base.activation=row;base.activated=row.active;}
+    if(row){base.activation=row;base.activated=row.active;
+      if(row.active){
+        try{base.effectiveProfile=readEffectiveProfile(db,normalizeProjectProfile(row.profile));}catch{base.effectiveProfile=null;}
+      }
+    }
     try{
       const has=db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='router_providers'").get();
       if(has)base.enabledProviders=Number((db.prepare("SELECT COUNT(*) AS n FROM router_providers WHERE enabled=1").get() as {n:unknown}).n)||0;
@@ -90,8 +103,65 @@ export function projectStatus(projectDir:string):ProjectStatus{
   }finally{db.close();}
   return base;
 }
-export function activateProject(projectDir:string,profile:ProjectProfile):ProjectActivation{
-  if(!(PROJECT_PROFILES as readonly string[]).includes(profile))throw Error(`perfil inválido: ${profile} (usa ${PROJECT_PROFILES.join("|")})`);
+function readEffectiveProfile(db:DatabaseSync,profile:string):EffectiveProjectProfile|null{
+  try{
+    const has=db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='model_profiles'").get();
+    if(!has)return {name:profile,templateAssignments:{},applied:false};
+    const r=db.prepare("SELECT payload_json FROM model_profiles WHERE name=?").get(profile) as {payload_json:string}|undefined;
+    if(!r)return {name:profile,templateAssignments:{},applied:false};
+    const parsed=JSON.parse(r.payload_json) as {assignments?:unknown};
+    const raw=parsed.assignments&&typeof parsed.assignments==="object"&&!Array.isArray(parsed.assignments)?parsed.assignments as Record<string,unknown>:{}
+    const templateAssignments:Record<string,string>={};
+    for(const [agent,model] of Object.entries(raw))if(typeof model==="string"&&model.trim())templateAssignments[agent]=model;
+    return {name:profile,templateAssignments,applied:Object.keys(templateAssignments).length>0};
+  }catch{return null;}
+}
+/** Perfil EFECTIVO del proyecto: solo si la activación está activa. La plantilla
+ * vive en model_profiles (canal humano models.py); aquí solo se LEE. Sin
+ * activación ⇒ null (rigen las asignaciones globales, sin override). */
+export function effectiveProjectProfile(projectDir:string):EffectiveProjectProfile|null{
+  const sd=factoryStateDirLoose(); if(!sd)return null;
+  const db=openDb(sd.dir,false); if(!db)return null;
+  try{const row=readRow(db,canonicalProjectRoot(projectDir)); if(!row||!row.active)return null; return readEffectiveProfile(db,normalizeProjectProfile(row.profile));}
+  catch{return null;}finally{db.close();}
+}
+export interface AssignmentLike{agentId:string;engine:string;modelId:string;[key:string]:unknown}
+export interface ProfileOverlayResult<T>{assignments:T[];profile:string|null;templateAssignments:Record<string,string>;applied:Array<{agentId:string;fromEngine:string;toEngine:string;fromModelId:string;toModelId:string}>}
+/** Aplica la plantilla del perfil efectivo del proyecto sobre asignaciones
+ * globales SIN modificarlas (objetos nuevos). Motor efectivo: harness del
+ * proveedor registrado del modelo destino (claude/opencode; `any` o sin
+ * harness conserva el motor base). Modelo destino no registrado ⇒ fail-closed.
+ * Sin activación o con plantilla vacía ⇒ identidad (perfil solo declarativo). */
+export function applyProjectProfileAssignments<T extends AssignmentLike>(assignments:T[],projectDir:string):ProfileOverlayResult<T>{
+  const unchanged:ProfileOverlayResult<T>={assignments,profile:null,templateAssignments:{},applied:[]};
+  const sd=factoryStateDirLoose(); if(!sd)return unchanged;
+  const db=openDb(sd.dir,false); if(!db)return unchanged;
+  try{
+    const row=readRow(db,canonicalProjectRoot(projectDir));
+    if(!row||!row.active)return unchanged;
+    const profileName=normalizeProjectProfile(row.profile);
+    const eff=readEffectiveProfile(db,profileName);
+    const template=eff?.templateAssignments??{};
+    if(!Object.keys(template).length)return {...unchanged,profile:profileName,templateAssignments:template};
+    const applied:ProfileOverlayResult<T>["applied"]=[];
+    const out=assignments.map(a=>{
+      const target=template[a.agentId];
+      if(!target||target===a.modelId)return a;
+      let engine=a.engine;
+      try{
+        const m=db.prepare("SELECT provider_id FROM router_models WHERE exact_id=?").get(target) as {provider_id:string}|undefined;
+        if(!m)throw Error(`perfil efectivo "${profileName}" referencia un modelo no registrado para ${a.agentId}: ${target} (fail-closed: regístralo por models.py o corrige la plantilla del perfil)`);
+        const pv=db.prepare("SELECT harness FROM router_providers WHERE provider_id=?").get(m.provider_id) as {harness:string}|undefined;
+        if(pv?.harness==="claude")engine="claude"; else if(pv?.harness==="opencode")engine="opencode";
+      }catch(e){ if(e instanceof Error&&e.message.includes("no registrado"))throw e; throw Error(`perfil efectivo "${profileName}": no se pudo resolver el motor de ${target} para ${a.agentId} (fail-closed)`); }
+      applied.push({agentId:a.agentId,fromEngine:a.engine,toEngine:engine,fromModelId:a.modelId,toModelId:target});
+      return {...a,engine,modelId:target};
+    });
+    return {assignments:out,profile:profileName,templateAssignments:template,applied};
+  }finally{db.close();}
+}
+export function activateProject(projectDir:string,rawProfile:string):ProjectActivation{
+  const profile=normalizeProjectProfile(rawProfile);
   const sd=factoryStateDirLoose();
   if(!sd)throw Error("sin estado nativo resoluble (define FACTORY_NATIVE_STATE_DIR o inicializa con factory-claude init)");
   const root=canonicalProjectRoot(projectDir);
@@ -129,7 +199,7 @@ if(cmd&&isMain){
   const project=argVal("--project")??process.env.CLAUDE_PROJECT_DIR??process.cwd();
   try{
     if(cmd==="activate"){
-      const profile=(argVal("--profile")??"balanced") as ProjectProfile;
+      const profile=argVal("--profile")??"balanced";
       const a=activateProject(project,profile);
       console.log(JSON.stringify({ok:true,activated:true,canonicalRoot:a.canonicalRoot,profile:a.profile,note:"activación persistida (idempotente); preferencias conservadas al desactivar"}));
     }else if(cmd==="deactivate"){
@@ -140,7 +210,7 @@ if(cmd&&isMain){
     }else if(cmd==="resolve"){
       console.log(JSON.stringify({ok:true,canonicalRoot:canonicalProjectRoot(project)}));
     }else{
-      console.error(`uso: project-activation.mjs activate|deactivate|status|resolve [--project DIR] [--profile economic|balanced|quality|custom]`);
+      console.error(`uso: project-activation.mjs activate|deactivate|status|resolve [--project DIR] [--profile economic|balanced|premium|custom] (quality=alias de premium)`);
       process.exit(2);
     }
   }catch(e){

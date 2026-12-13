@@ -5,7 +5,7 @@ allowed-tools:
   - mcp__plugin_factory_router__router_status
   - mcp__plugin_factory_filesystem__*
   - Bash(node ${CLAUDE_PLUGIN_ROOT}/runtime/project-activation.mjs:*)
-argument-hint: "[perfil: economic|balanced|quality|custom]"
+argument-hint: "[perfil: economic|balanced|premium|custom]"
 ---
 
 # Activar la fábrica en este proyecto
@@ -16,7 +16,7 @@ La activación es **por proyecto**, idempotente y reversible. Este comando NO pu
 Con lectura acotada (raíz y manifiestos, nunca escaneo gigantesco): lenguaje/framework probable, sistema de build y pruebas, `CLAUDE.md`/convenciones existentes, si es repo Git (y su raíz). Resume en pocas líneas; si falta evidencia, dilo.
 
 ## Etapa B — Perfil operativo
-Presenta las opciones y tu recomendación: **economic** (modelos ligeros verificados; recomendación por defecto, jamás aplicada sin consentimiento), **balanced**, **quality**, **custom**. Si el argumento ya trae un perfil válido, úsalo y confírmalo.
+Presenta las opciones y tu recomendación: **economic** (modelos ligeros verificados; recomendación por defecto, jamás aplicada sin consentimiento), **balanced**, **premium** (`quality` es alias histórico aceptado), **custom**. Si el argumento ya trae un perfil válido, úsalo y confírmalo.
 
 ## Etapa C — Proveedores (estado real, sin secretos)
 Con `router_status` (y `get_model_config` si hace falta) clasifica cada proveedor: no configurado / configurado / conectado / catálogo disponible / elegible / bloqueado / cuota conocida o desconocida / cooldown / privacidad. Reutiliza las referencias seguras existentes; **jamás pidas una API key en la conversación** — conectar/revocar es por la CLI humana `models.py provider-connect|provider-revoke` en terminal (dile el comando exacto si hace falta).

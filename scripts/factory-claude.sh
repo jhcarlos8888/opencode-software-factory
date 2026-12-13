@@ -12,7 +12,7 @@
 #   factory-claude update                reconstruir artefacto (con respaldo) + validar
 #   factory-claude rollback              restaurar el último artefacto respaldado
 #   factory-claude install [--dry-run]   instalación de usuario (symlink + plugin oficial)
-#   factory-claude activate [PROYECTO] [--profile economic|balanced|quality|custom]
+#   factory-claude activate [PROYECTO] [--profile economic|balanced|premium|custom]  (quality = alias de premium)
 #   factory-claude deactivate [PROYECTO]
 #   factory-claude project-status [PROYECTO]
 #
@@ -21,7 +21,18 @@
 # FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL (si viene heredada, la retira y avisa).
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Resolver el destino REAL del script antes de derivar rutas: el instalador
+# crea ~/.local/bin/factory-claude como symlink a este archivo; sin resolverlo,
+# REPO_ROOT apuntaría al directorio del enlace (p. ej. ~/.local) y el plugin
+# resuelto sería inexistente o ajeno. Sigue la cadena de symlinks de forma
+# portable (readlink -f no existe en todos los sistemas).
+REAL_SCRIPT="${BASH_SOURCE[0]}"
+while [[ -L "$REAL_SCRIPT" ]]; do
+  _link_dir="$(cd "$(dirname "$REAL_SCRIPT")" && pwd)"
+  REAL_SCRIPT="$(readlink "$REAL_SCRIPT")"
+  [[ "$REAL_SCRIPT" == /* ]] || REAL_SCRIPT="$_link_dir/$REAL_SCRIPT"
+done
+SCRIPT_DIR="$(cd "$(dirname "$REAL_SCRIPT")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 DIST="$REPO_ROOT/native/dist"
 STATE_DEFAULT="${FACTORY_NATIVE_STATE_DIR:-$HOME/.local/state/factory-gateway}"
@@ -41,6 +52,11 @@ ensure_token() {
     chmod 600 "$tok_file"
     printf '%s' "$tok"
   fi
+}
+
+plugin_is_installed() {
+  command -v claude >/dev/null 2>&1 || return 1
+  claude plugin list 2>/dev/null | grep -q "factory@factory-local"
 }
 
 rpc_once() { # runtime.mjs toolName jsonArgs stateDir [cwd]
@@ -164,8 +180,22 @@ cmd_start() {
   export FACTORY_SANDBOX_BWRAP="${FACTORY_SANDBOX_BWRAP:-1}"
   export FACTORY_NATIVE_CLAUDE_GATEWAY_URL="http://127.0.0.1:$port"
   export FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS="${FACTORY_CLAUDE_BUDGET_TOKENS:-200000}"
+  # Auto-activación de primer uso (§5): si el proyecto jamás tuvo fila de
+  # activación, `start` (gesto expreso del operador) lo activa con el perfil
+  # FACTORY_ACTIVATION_PROFILE (def. balanced). Si fue DESACTIVADO antes, se
+  # respeta la desactivación: reactivar es un gesto separado (activate).
+  local _ast; _ast="$(FACTORY_NATIVE_STATE_DIR="$state" node "$DIST/factory/runtime/project-activation.mjs" status --project "$project" 2>/dev/null || true)"
+  if [[ "$(printf '%s' "$_ast" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("none" if d.get("activation") is None else ("active" if d.get("activated") else "inactive_declared"))' 2>/dev/null || echo none)" == "none" ]]; then
+    local _prof="${FACTORY_ACTIVATION_PROFILE:-balanced}"
+    FACTORY_NATIVE_STATE_DIR="$state" node "$DIST/factory/runtime/project-activation.mjs" activate --project "$project" --profile "$_prof" >/dev/null \
+      && info "proyecto activado por primera vez (perfil $_prof)" || info "AVISO: no se pudo auto-activar; usa factory-claude activate"
+  elif [[ "$(printf '%s' "$_ast" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("1" if d.get("activated") else "0")' 2>/dev/null || echo 0)" != "1" ]]; then
+    info "AVISO: el proyecto está DESACTIVADO (decisión previa conservada); la fábrica no regirá esta sesión salvo orden "/factory:activate"."
+  fi
   cd "$project"
-  if [[ "${FACTORY_CLAUDE_USE_INSTALLED:-}" == "1" ]]; then
+  # Nunca cargar dos copias del plugin: si está instalado oficialmente, la
+  # sesión lo usa a él (sin --plugin-dir); si no, se inyecta el artefacto.
+  if [[ "${FACTORY_CLAUDE_USE_INSTALLED:-}" == "1" ]] || plugin_is_installed; then
     exec claude
   else
     exec claude --plugin-dir "$DIST/factory"
@@ -197,7 +227,7 @@ cmd_activate() {
     case "$1" in
       --profile=*) profile="${1#--profile=}"; shift ;;
       --profile) [[ $# -ge 2 ]] || err "--profile necesita valor"; profile="$2"; shift 2 ;;
-      --*) err "opción desconocida: $1 (usa --profile=economic|balanced|quality|custom)" ;;
+      --*) err "opción desconocida: $1 (usa --profile=economic|balanced|premium|custom (quality = alias de premium))" ;;
       *) project="$1"; shift ;;
     esac
   done
@@ -261,7 +291,7 @@ main() {
     activate) cmd_activate "$@" ;;
     deactivate) cmd_deactivate "$@" ;;
     project-status) cmd_project_status "$@" ;;
-    -h|--help|help) sed -n '2,20p' "${BASH_SOURCE[0]}" ;;
+    -h|--help|help) sed -n '2,20p' "$REAL_SCRIPT" ;;
     *) err "comando desconocido: $cmd (usa --help)" ;;
   esac
 }

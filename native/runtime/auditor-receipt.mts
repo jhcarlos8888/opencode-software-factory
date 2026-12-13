@@ -3,6 +3,7 @@ import {join,resolve} from "node:path";
 import {chmodSync,existsSync,mkdirSync,openSync,readFileSync,readdirSync,closeSync,writeSync,statSync} from "node:fs";
 import {createHash} from "node:crypto";
 import {redactSecrets} from "../../control-center/src/api/redaction.js";
+import {projectStatus} from "./project-activation.mjs";
 
 // Fase 3 — recibos PostToolUse con detección de alteraciones y AISLAMIENTO
 // POR SESIÓN: cada sesión escribe su propio archivo JSONL (append atómico O_APPEND,
@@ -58,6 +59,16 @@ async function main(){
  }
  try{
   const parsed=JSON.parse(raw) as Record<string,unknown>;
+  // RC7 §2: en proyectos NO activados solo se emiten recibos de operaciones
+  // propias de la fábrica; el resto es actividad ajena a Software Factory.
+  // (Verificación FACTORY_RECEIPTS_VERIFY arriba queda intacta.) Error al
+  // resolver ⇒ se emite el recibo (sesgo seguro).
+  const toolName0=typeof parsed.tool_name==="string"?parsed.tool_name:"";
+  const cwd0=typeof parsed.cwd==="string"&&parsed.cwd?parsed.cwd:process.cwd();
+  if(!(toolName0.startsWith("mcp__plugin_factory_")||toolName0.startsWith("mcp__rea__")||toolName0.startsWith("mcp__rea_lite__"))){
+   let act=true; try{act=projectStatus(cwd0).activated;}catch{act=true;}
+   if(!act)process.exit(0);
+  }
   const sessionId=typeof parsed.session_id==="string"&&parsed.session_id.trim()?parsed.session_id.replace(/[^A-Za-z0-9_-]/g,"_").slice(0,120):"sin-sesion";
   const receiptsPath=join(receiptsDir,"sess-"+sessionId+".jsonl");
   const receipt={receivedAt:new Date().toISOString(),tool:typeof parsed.tool_name==="string"?parsed.tool_name:"desconocida",cwd:typeof parsed.cwd==="string"?parsed.cwd:"",sessionId:typeof parsed.session_id==="string"?parsed.session_id:null,provenance:"runtime",
