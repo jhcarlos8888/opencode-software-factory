@@ -102,7 +102,11 @@ export FACTORY_GATEWAY_PROTOCOL_OPENROUTER="${FACTORY_GATEWAY_PROTOCOL_OPENROUTE
 export FACTORY_GATEWAY_PROTOCOL_LMSTUDIO="${FACTORY_GATEWAY_PROTOCOL_LMSTUDIO:-openai}"
 export FACTORY_GATEWAY_KEYENV_OPENROUTER="${FACTORY_GATEWAY_KEYENV_OPENROUTER:-OPENROUTER_API_KEY}"
 if [[ -z "${FACTORY_GATEWAY_MODELS:-}" ]]; then
-  if [[ "$PROVIDERS_CSV" == *"lmstudio"* && "$PROVIDERS_CSV" != *"openrouter"* ]]; then
+  # Mixto por defecto cuando se piden ambos proveedores (sin esta rama, el
+  # conjunto mixto quedaba limitado en silencio al modelo de OpenRouter).
+  if [[ "$PROVIDERS_CSV" == *"lmstudio"* && "$PROVIDERS_CSV" == *"openrouter"* ]]; then
+    export FACTORY_GATEWAY_MODELS="openrouter/meta/muse-ember-1.1:free,lmstudio/qwen3-coder-30b-a3b-instruct-q4km-autoround"
+  elif [[ "$PROVIDERS_CSV" == *"lmstudio"* ]]; then
     export FACTORY_GATEWAY_MODELS="lmstudio/qwen3-coder-30b-a3b-instruct-q4km-autoround"
   else
     export FACTORY_GATEWAY_MODELS="openrouter/meta/muse-ember-1.1:free"

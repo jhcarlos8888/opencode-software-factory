@@ -7,6 +7,9 @@
 #   factory-claude doctor [STATE_DIR]    identidad del estado + salud MCP/gateway
 #   factory-claude gateway start|stop|status [STATE_DIR]
 #   factory-claude start [PROYECTO]      gateway + Claude Code con el plugin
+#   factory-claude coordinator [lmstudio] [PROYECTO] [-- args]
+#                                        Claude Code con el coordinador en LM Studio local
+#                                        (settings por proceso; config. global intacta)
 #   factory-claude config [STATE_DIR]    configuración efectiva (sin valores secretos)
 #   factory-claude recover [STATE_DIR]   recuperación de ejecuciones interrumpidas
 #   factory-claude update                reconstruir artefacto (con respaldo) + validar
@@ -57,6 +60,31 @@ ensure_token() {
 plugin_is_installed() {
   command -v claude >/dev/null 2>&1 || return 1
   claude plugin list 2>/dev/null | grep -q "factory@factory-local"
+}
+
+cmd_coordinator() { # coordinator [lmstudio] [PROYECTO] [-- args...]
+  local mode="${1:-lmstudio}"; shift || true
+  [[ "$mode" == "lmstudio" ]] || err "modalidad de coordinador no soportada: $mode (única hoy: lmstudio)"
+  local project="${1:-$PWD}"; shift || true
+  local extra_args=()
+  if [[ "${1:-}" == "--" ]]; then shift; extra_args=("$@"); fi
+  [[ -d "$project" ]] || err "proyecto inexistente: $project"
+  local state="${FACTORY_NATIVE_STATE_DIR:-$STATE_DEFAULT}"
+  mkdir -p "$state"
+  local model="${FACTORY_COORDINATOR_LMSTUDIO_MODEL:-qwen3-coder-30b-a3b-instruct-q4km-autoround}"
+  local base="${FACTORY_COORDINATOR_LMSTUDIO_URL:-http://127.0.0.1:1234}"
+  local f="$state/coordinator-lmstudio-settings.json"
+  FACTORY_COORD_FILE="$f" FACTORY_COORD_BASE="$base" FACTORY_COORD_MODEL="$model" python3 -c 'import json,os; m=os.environ["FACTORY_COORD_MODEL"]; json.dump({"env":{"ANTHROPIC_BASE_URL":os.environ["FACTORY_COORD_BASE"],"ANTHROPIC_AUTH_TOKEN":"lmstudio-local","ANTHROPIC_MODEL":m,"ANTHROPIC_DEFAULT_OPUS_MODEL":m,"ANTHROPIC_DEFAULT_SONNET_MODEL":m,"ANTHROPIC_DEFAULT_HAIKU_MODEL":m,"CLAUDE_CODE_SUBAGENT_MODEL":m}},open(os.environ["FACTORY_COORD_FILE"],"w"),indent=2)'
+  chmod 600 "$f"
+  info "coordinador LM Studio: $base (modelo $model) vía --settings por proceso ($f); la configuración global de Claude Code NO se toca."
+  info "capas: este coordinador es SOLO el modelo de la sesión principal (y el heredado por subagentes nativos); las asignaciones de especialistas y las contingencias FAMR del gateway no cambian."
+  cd "$project"
+  export FACTORY_NATIVE_STATE_DIR="$state" FACTORY_STATE_DIR="$state"
+  if [[ "${FACTORY_CLAUDE_USE_INSTALLED:-}" == "1" ]] || plugin_is_installed; then
+    exec claude --settings "$f" "${extra_args[@]}"
+  else
+    exec claude --settings "$f" --plugin-dir "$DIST/factory" "${extra_args[@]}"
+  fi
 }
 
 rpc_once() { # runtime.mjs toolName jsonArgs stateDir [cwd]
@@ -124,11 +152,41 @@ PY
   if [[ -n "${FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL:-}" ]]; then info "AVISO: FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL está heredada; el perfil operativo la ignora/retira."; fi
 }
 
+gw_default_models() { # espejo de run-factory-gateway.sh (defaults sin secretos)
+  local provs="${1:-openrouter}"
+  if [[ "$provs" == *"lmstudio"* && "$provs" == *"openrouter"* ]]; then echo "openrouter/meta/muse-ember-1.1:free,lmstudio/qwen3-coder-30b-a3b-instruct-q4km-autoround";
+  elif [[ "$provs" == *"lmstudio"* ]]; then echo "lmstudio/qwen3-coder-30b-a3b-instruct-q4km-autoround";
+  else echo "openrouter/meta/muse-ember-1.1:free"; fi
+}
+gw_config_fingerprint() { # huella de la configuración NO secreta solicitada (§3)
+  local provs="${FACTORY_GATEWAY_PROVIDERS:-openrouter}"
+  local models="${FACTORY_GATEWAY_MODELS:-$(gw_default_models "$provs")}"
+  local lmup="${FACTORY_GATEWAY_UPSTREAM_LMSTUDIO:-http://127.0.0.1:1234/v1}"
+  local orup="${FACTORY_GATEWAY_UPSTREAM_OPENROUTER:-https://openrouter.ai/api/v1}"
+  printf '%s|%s|%s|%s' "$provs" "$models" "$lmup" "$orup" | python3 -c 'import hashlib,sys;print(hashlib.sha256(sys.stdin.read().encode()).hexdigest())'
+}
+gw_write_fingerprint() { # $1=state $2=fingerprint
+  local provs="${FACTORY_GATEWAY_PROVIDERS:-openrouter}"
+  local models="${FACTORY_GATEWAY_MODELS:-$(gw_default_models "$provs")}"
+  FACTORY_GW_FP="$2" FACTORY_GW_PROVS="$provs" FACTORY_GW_MODELS="$models" FACTORY_GW_FILE="$1/gateway-config.json" python3 -c 'import json,os,datetime; json.dump({"fingerprint":os.environ["FACTORY_GW_FP"],"providers":os.environ["FACTORY_GW_PROVS"],"models":os.environ["FACTORY_GW_MODELS"],"updatedAt":datetime.datetime.now(datetime.timezone.utc).isoformat()},open(os.environ["FACTORY_GW_FILE"],"w"),indent=2)'
+}
 cmd_gateway_start() {
   local state="${1:-$STATE_DEFAULT}"
   [[ -f "$(db_path "$state")" ]] || err "estado no inicializado en $state (factory-claude init)"
+  local fp_now; fp_now="$(gw_config_fingerprint)"
   if [[ -f "$state/gateway.port" ]] && curl -fsS --max-time 2 "http://127.0.0.1:$(cat "$state/gateway.port")/healthz" >/dev/null 2>&1; then
-    info "gateway ya en marcha (puerto $(cat "$state/gateway.port"))"; return 0
+    # §3: jamás reutilizar en silencio una instancia con otra configuración.
+    local fp_old=""
+    if [[ -f "$state/gateway-config.json" ]]; then
+      fp_old="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("fingerprint",""))' "$state/gateway-config.json" 2>/dev/null || true)"
+    fi
+    if [[ "$fp_old" == "$fp_now" && -n "$fp_old" ]]; then
+      info "gateway ya en marcha con la MISMA configuración (puerto $(cat "$state/gateway.port"), huella ${fp_now:0:12}…)"; return 0
+    fi
+    if [[ -z "$fp_old" ]]; then
+      err "gateway en marcha SIN huella de configuración registrada (arranque anterior a esta comprobación o manual): no se puede garantizar que sea la configuración solicitada; deténlo y rearráncalo: factory-claude gateway stop && factory-claude gateway start"
+    fi
+    err "gateway en marcha con OTRA configuración (guardada ${fp_old:0:12}… ≠ solicitada ${fp_now:0:12}…): no se reutiliza en silencio; deténlo y rearranca: factory-claude gateway stop && factory-claude gateway start"
   fi
   local tok; tok="$(ensure_token "$state")"
   FACTORY_GATEWAY_TOKEN="$tok" nohup bash "$REPO_ROOT/scripts/run-factory-gateway.sh" "$state" >"$state/gateway.log" 2>&1 &
@@ -138,6 +196,7 @@ cmd_gateway_start() {
       local port; port="$(grep -o '"port":[0-9]*' "$state/gateway.log" | head -1 | cut -d: -f2)"
       if [[ -n "$port" ]] && curl -fsS --max-time 2 "http://127.0.0.1:$port/healthz" >/dev/null 2>&1; then
         printf '%s' "$port" > "$state/gateway.port"
+        gw_write_fingerprint "$state" "$fp_now"
         info "gateway en marcha: http://127.0.0.1:$port (log: $state/gateway.log)"
         curl -fsS --max-time 2 "http://127.0.0.1:$port/healthz"; echo
         return 0
@@ -155,7 +214,7 @@ cmd_gateway_stop() {
     kill "$pid" 2>/dev/null || true
     for _ in $(seq 1 25); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
     kill -9 "$pid" 2>/dev/null || true
-    rm -f "$state/gateway.pid" "$state/gateway.port"
+    rm -f "$state/gateway.pid" "$state/gateway.port" "$state/gateway-config.json"
     info "gateway detenido (pid $pid)."
   else
     info "gateway no estaba en marcha (sin pidfile)."
@@ -283,6 +342,7 @@ main() {
         *) err "uso: factory-claude gateway start|stop|status [STATE_DIR]" ;;
       esac ;;
     start) cmd_start "${1:-}" ;;
+    coordinator) cmd_coordinator "$@" ;;
     config) cmd_config "${1:-}" ;;
     recover) cmd_recover "${1:-}" ;;
     update) cmd_update ;;
