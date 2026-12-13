@@ -36,6 +36,17 @@ declare -A _INJECT=()
 IFS=',' read -ra _PROVS <<< "$PROVIDERS_CSV"
 for _p in "${_PROVS[@]}"; do
   _p="${_p//[[:space:]]/}"
+  if [[ "$_p" == "lmstudio" ]]; then
+    # Misión final §5: proveedor local SIN clave. Solo loopback; jamás un
+    # endpoint arbitrario ni una API key falsa. El upstream por defecto es
+    # el servidor local del operador (127.0.0.1:1234); FACTORY_GATEWAY_UPSTREAM_LMSTUDIO
+    # solo puede apuntar a loopback.
+    _LM_UP="${FACTORY_GATEWAY_UPSTREAM_LMSTUDIO:-http://127.0.0.1:1234/v1}"
+    [[ "$_LM_UP" =~ ^https?://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/[^[:space:]]*)?$ ]] || reject "FACTORY_GATEWAY_UPSTREAM_LMSTUDIO debe ser loopback (127.0.0.1/localhost/[::1]); recibido no-loopback: ${_LM_UP}"
+    export FACTORY_GATEWAY_UPSTREAM_LMSTUDIO="$_LM_UP"
+    LOADED_LMSTUDIO=1
+    continue
+  fi
   [[ -n "${_KEY_FOR_PROVIDER[$_p]:-}" ]] || reject "proveedor no reconocido en FACTORY_GATEWAY_PROVIDERS: ${_p} (sin mapeo de credencial cerrado)."
   _INJECT["${_KEY_FOR_PROVIDER[$_p]}"]=1
 done
@@ -71,7 +82,7 @@ else
 fi
 
 if [[ "${FACTORY_GATEWAY_DRY_RUN:-}" == "1" ]]; then
-  echo "DRY-RUN OK: variables inyectadas (solo nombres): ${LOADED_NAMES[*]:-(ninguna)}"
+  echo "DRY-RUN OK: variables inyectadas (solo nombres): ${LOADED_NAMES[*]:-(ninguna)}${LOADED_LMSTUDIO:+ FACTORY_GATEWAY_UPSTREAM_LMSTUDIO(loopback,sin-clave)}"
   exit 0
 fi
 
@@ -81,8 +92,15 @@ export FACTORY_GATEWAY_REQUIRE_REGISTRY="${FACTORY_GATEWAY_REQUIRE_REGISTRY:-1}"
 export FACTORY_GATEWAY_PROVIDERS="$PROVIDERS_CSV"
 export FACTORY_GATEWAY_UPSTREAM_OPENROUTER="${FACTORY_GATEWAY_UPSTREAM_OPENROUTER:-https://openrouter.ai/api/v1}"
 export FACTORY_GATEWAY_PROTOCOL_OPENROUTER="${FACTORY_GATEWAY_PROTOCOL_OPENROUTER:-anthropic}"
+export FACTORY_GATEWAY_PROTOCOL_LMSTUDIO="${FACTORY_GATEWAY_PROTOCOL_LMSTUDIO:-openai}"
 export FACTORY_GATEWAY_KEYENV_OPENROUTER="${FACTORY_GATEWAY_KEYENV_OPENROUTER:-OPENROUTER_API_KEY}"
-export FACTORY_GATEWAY_MODELS="${FACTORY_GATEWAY_MODELS:-openrouter/meta/muse-ember-1.1:free}"
+if [[ -z "${FACTORY_GATEWAY_MODELS:-}" ]]; then
+  if [[ "$PROVIDERS_CSV" == *"lmstudio"* && "$PROVIDERS_CSV" != *"openrouter"* ]]; then
+    export FACTORY_GATEWAY_MODELS="lmstudio/qwen3-coder-30b-a3b-instruct-q4km-autoround"
+  else
+    export FACTORY_GATEWAY_MODELS="openrouter/meta/muse-ember-1.1:free"
+  fi
+fi
 export FACTORY_GATEWAY_PORT="${FACTORY_GATEWAY_PORT:-0}"
 
 exec node "$REPO_ROOT/native/dist/factory/runtime/gateway.mjs"

@@ -11,6 +11,10 @@
 #   factory-claude recover [STATE_DIR]   recuperación de ejecuciones interrumpidas
 #   factory-claude update                reconstruir artefacto (con respaldo) + validar
 #   factory-claude rollback              restaurar el último artefacto respaldado
+#   factory-claude install [--dry-run]   instalación de usuario (symlink + plugin oficial)
+#   factory-claude activate [PROYECTO] [--profile economic|balanced|quality|custom]
+#   factory-claude deactivate [PROYECTO]
+#   factory-claude project-status [PROYECTO]
 #
 # Estado por defecto: ~/.local/state/factory-gateway (FACTORY_NATIVE_STATE_DIR lo sustituye).
 # El sandbox es obligatorio en la ruta Claude real: este launcher NUNCA fija
@@ -155,6 +159,9 @@ cmd_start() {
   export FACTORY_NATIVE_STATE_DIR="$state"
   export FACTORY_STATE_DIR="$state"
   export FACTORY_NATIVE_CLAUDE_REAL=1
+  # Misión final §8.5: sandbox bwrap EXPLÍCITO por defecto en la ruta real
+  # (documentado como obligatorio; jamais heredado en silencio a "off").
+  export FACTORY_SANDBOX_BWRAP="${FACTORY_SANDBOX_BWRAP:-1}"
   export FACTORY_NATIVE_CLAUDE_GATEWAY_URL="http://127.0.0.1:$port"
   export FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS="${FACTORY_CLAUDE_BUDGET_TOKENS:-200000}"
   cd "$project"
@@ -184,6 +191,33 @@ cmd_recover() {
   info "OK: recuperación de arranque ejecutada (las ejecuciones interrumpidas quedan marcadas; revísalas con /factory:resume)."
 }
 
+cmd_activate() {
+  local project="$PWD" profile="balanced"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --profile=*) profile="${1#--profile=}"; shift ;;
+      --profile) [[ $# -ge 2 ]] || err "--profile necesita valor"; profile="$2"; shift 2 ;;
+      --*) err "opción desconocida: $1 (usa --profile=economic|balanced|quality|custom)" ;;
+      *) project="$1"; shift ;;
+    esac
+  done
+  local state="${FACTORY_NATIVE_STATE_DIR:-$STATE_DEFAULT}"
+  [[ -f "$(db_path "$state")" ]] || cmd_init "$state" >/dev/null
+  FACTORY_NATIVE_STATE_DIR="$state" node "$DIST/factory/runtime/project-activation.mjs" activate --project "$project" --profile "$profile"
+}
+cmd_deactivate() {
+  local project="${1:-$PWD}" state="${FACTORY_NATIVE_STATE_DIR:-$STATE_DEFAULT}"
+  [[ -f "$(db_path "$state")" ]] || err "estado no inicializado en $state (factory-claude init)"
+  FACTORY_NATIVE_STATE_DIR="$state" node "$DIST/factory/runtime/project-activation.mjs" deactivate --project "$project"
+}
+cmd_project_status() {
+  local project="${1:-$PWD}" state="${FACTORY_NATIVE_STATE_DIR:-$STATE_DEFAULT}"
+  [[ -f "$(db_path "$state")" ]] || { info "sin estado en $state: ejecuta factory-claude init (proyecto NO activado)"; return 0; }
+  FACTORY_NATIVE_STATE_DIR="$state" node "$DIST/factory/runtime/project-activation.mjs" status --project "$project"
+}
+cmd_install() {
+  bash "$REPO_ROOT/scripts/install-factory.sh" "$@"
+}
 cmd_update() {
   [[ -d "$DIST/factory" ]] || err "no existe $DIST/factory; construye primero (python3 native/build.py)."
   local bk="$BACKUPS_DIR/pre-update-$(date +%Y%m%d%H%M%S)"
@@ -223,6 +257,10 @@ main() {
     recover) cmd_recover "${1:-}" ;;
     update) cmd_update ;;
     rollback) cmd_rollback ;;
+    install) cmd_install "$@" ;;
+    activate) cmd_activate "$@" ;;
+    deactivate) cmd_deactivate "$@" ;;
+    project-status) cmd_project_status "$@" ;;
     -h|--help|help) sed -n '2,20p' "${BASH_SOURCE[0]}" ;;
     *) err "comando desconocido: $cmd (usa --help)" ;;
   esac
