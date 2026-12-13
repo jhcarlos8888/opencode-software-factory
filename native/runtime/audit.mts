@@ -720,7 +720,8 @@ async function call(name:unknown,a:unknown){
      if(!server)server=await startOpenCodeServer(binary!,childEnv,invocationTimeoutMs);
      const slash=effectiveModelId.indexOf("/");
      if(slash<=0||slash===effectiveModelId.length-1)throw Error("Modelo sin formato proveedor/modelo: "+effectiveModelId);
-     const session=await server.req("POST","/api/session",{title:"Factory audit real · "+request.agentId,agent:request.agentId,model:{providerID:effectiveModelId.slice(0,slash),id:effectiveModelId.slice(slash+1)},location:{directory:projectPath},permissions:buildNativeReadOnlyPermissionRules()});
+     // Sin agent de especialista: el ejecutor v2 solo conoce builtin (build/plan).
+     const session=await server.req("POST","/api/session",{title:"Factory audit real · "+request.agentId,...(request.agentId==="build"?{agent:request.agentId}:{}),model:{providerID:effectiveModelId.slice(0,slash),id:effectiveModelId.slice(slash+1)},location:{directory:projectPath},permissions:buildNativeReadOnlyPermissionRules()});
      const sessionData=session&&typeof session==="object"&&(session as {data?:unknown}).data&&typeof (session as {data?:unknown}).data==="object"?(session as {data:Record<string,unknown>}).data:(session??{}) as Record<string,unknown>;
      const sessionId=String(sessionData.id??"");
      if(!sessionId)throw Error("OpenCode creó una sesión sin identificador.");
@@ -1067,7 +1068,8 @@ async function call(name:unknown,a:unknown){
      chargeFocusedVerificationAttempt(db,focusedExecutionRunId,request);
      if(!server)server=await startOpenCodeServer(binary!,childEnv,invocationTimeoutMs);
      const slash=remEffectiveModelId.indexOf("/");
-     const session=await server.req("POST","/api/session",{title:"Revalidación real · "+request.verifier.agentId,agent:request.verifier.agentId,model:{providerID:remEffectiveModelId.slice(0,slash),id:remEffectiveModelId.slice(slash+1)},location:{directory:projectPath},permissions:buildNativeReadOnlyPermissionRules()});
+     // Sin agent de especialista: el ejecutor v2 solo conoce builtin (build/plan).
+     const session=await server.req("POST","/api/session",{title:"Revalidación real · "+request.verifier.agentId,...(request.verifier.agentId==="build"?{agent:request.verifier.agentId}:{}),model:{providerID:remEffectiveModelId.slice(0,slash),id:remEffectiveModelId.slice(slash+1)},location:{directory:projectPath},permissions:buildNativeReadOnlyPermissionRules()});
      const sessionId=String(((session&&typeof session==="object"&&(session as {data?:unknown}).data)?(session as {data:Record<string,unknown>}).data:(session??{}) as Record<string,unknown>).id??"");
      if(!sessionId)throw Error("OpenCode creó una sesión sin identificador.");
      // §3: mismo criterio en remediación (estado antes de transmitir; desconocido ⇒ jamás repetir).

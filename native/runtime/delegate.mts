@@ -586,7 +586,9 @@ async function call(name:unknown,a:unknown){
    if(!infoOk)throw Error("El servidor OpenCode controlado no respondió /api/info: "+String(lastInfoError??"sin detalle"));
    const slash=modelId.indexOf("/");
    if(slash<=0||slash===modelId.length-1)throw Error("El identificador "+modelId+" no tiene formato proveedor/modelo.");
-   const session=await req("POST","/api/session",{title:"Factory native · "+agentId,agent:agentId,model:{providerID:modelId.slice(0,slash),id:modelId.slice(slash+1)},location:{directory:process.cwd()},permissions:buildNativeReadOnlyPermissionRules()});
+   // El ejecutor v2 solo conoce agentes builtin (build/plan): pasar ids de especialista
+   // provocaba «Agent not found» y turnos vacíos (aceptación completa RC8, reproducido).
+   const session=await req("POST","/api/session",{title:"Factory native · "+agentId,...(agentId==="build"?{agent:agentId}:{}),model:{providerID:modelId.slice(0,slash),id:modelId.slice(slash+1)},location:{directory:process.cwd()},permissions:buildNativeReadOnlyPermissionRules()});
    const sessionData=session&&typeof session==="object"&&(session as {data?:unknown}).data&&typeof (session as {data?:unknown}).data==="object"?(session as {data:Record<string,unknown>}).data:(session??{}) as Record<string,unknown>;
    sessionId=String(sessionData.id??"");
    if(!sessionId)throw Error("OpenCode creó una sesión sin identificador; no se persiste una ejecución sin identidad.");
