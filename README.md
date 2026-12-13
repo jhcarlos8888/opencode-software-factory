@@ -2,7 +2,7 @@
 
 Sistema local de ingeniería de software multiagente y multiproveedor que amplía Claude Code con planificación adaptativa, especialistas, herramientas MCP, permisos, persistencia, enrutamiento de modelos y verificación basada en evidencia.
 
-**Estado:** experimental **0.1.0-rc.4** (Misión VIII, 2026-12-13), **no certificado integralmente**: la certificación por componentes deja B (contingencia multiproveedor) y C (auditoría/remediación) bloqueados —ver la matriz— y ASE permanece bloqueado hasta certificar el núcleo. La edición nativa funciona como plugin de Claude Code; el Control Center web y la instalación clásica de OpenCode se conservan como modalidades separadas y alternativa de continuidad ([README-legacy.md](README-legacy.md)).
+**Estado:** experimental **0.1.0-rc.5** (Misión IX, 2026-12-13), **no certificado integralmente**: la certificación por componentes deja B (contingencia multiproveedor) y C (auditoría/remediación) bloqueados —ver la matriz— y ASE permanece bloqueado hasta certificar el núcleo. La edición nativa funciona como plugin de Claude Code; el Control Center web y la instalación clásica de OpenCode se conservan como modalidades separadas y alternativa de continuidad ([README-legacy.md](README-legacy.md)).
 
 | Identidad | Valor |
 | --- | --- |
@@ -38,7 +38,7 @@ Sistema local de ingeniería de software multiagente y multiproveedor que amplí
 
 La sesión principal de Claude Code conserva la coordinación. El plugin añade capacidades de ingeniería, no una segunda interfaz ni un coordinador redundante.
 
-Revisión del 13 de diciembre de 2026, tras la Misión VIII (suite nativa **63/63**, aprovisionamiento **8/8**, validación estricta del plugin ×2, `npm run verify` PASS). Cada capacidad distingue su nivel de evidencia; las correcciones posteriores deben actualizar esta matriz:
+Revisión del 13 de diciembre de 2026, tras la Misión IX (suite nativa **64/64**, aprovisionamiento **8/8**, validación estricta del plugin ×2, `npm run verify` PASS). Cada capacidad distingue su nivel de evidencia; las correcciones posteriores deben actualizar esta matriz:
 
 | Capacidad | Estado verificado |
 | --- | --- |
@@ -257,6 +257,8 @@ El manifiesto MCP es `native/plugin/.mcp.json`. Los servidores se empaquetan en 
 
 **Misión VIII — Reconciliación definitiva ([22-mision-viii.md](docs/claude-native-factory/22-mision-viii.md)):** (1) P0 corregido: la reconciliación usa la relación persistida auditoría→segmento (snapshot `securityAuditGateway` + ledger `native-segments.json`), no el `thread_id` principal —las reservas consultadas por runId jamás reconciliaban—; consumo conocido/caché, desconocidas históricas exactas y pendientes por segmento; (2) procedencia por segmento con anti-ascenso contrato/simulación→real y criterio `procedencia_segmentos`; (3) lock de reanudación adquirido antes de las comprobaciones autoritativas, con robo solo ante propietario muerto demostrado; (4) ventana duración/invocaciones configurable desde el primer segmento (persistida, jamás extendida en silencio) y herramienta `audit_preflight`; (5) REA-lite bajo bwrap por defecto en el perfil del plugin, grant `ro` exigido y REA real verificado bajo aislamiento; (6) intento real acotado: modalidad/consumo/procedencia/presupuesto PASS reconciliados en 3 segmentos, pero **certificación NO alcanzada** (cobertura incompleta al reanudar e identidad de invocaciones sin filas del orquestador); LM Studio apagado y OpenCode Go sin autorización nueva.
 
+**Misión IX — Cierre del orquestador y certificación funcional ([23-mision-ix.md](docs/claude-native-factory/23-mision-ix.md)):** (1) el invocador nativo persiste la identidad de **toda** invocación (registro inicial, sesión real y cierre en todo retorno terminal; ausencia de filas jamás es PASS); (2) la cobertura reanudable se completa: continuación opt-in de la ola quick entre segmentos del mismo run, resurrección de unidades diferidas por presupuesto/ola y barrido completo de owners frescos, sin ampliar presupuesto ni ventana persistidos; (3) `audit_preflight` autoritativo (asignado/habilitado/registrado/elegible/disponible/listo vía guard sin registrar, más ventana/deadline de reanudación); (4) reconciliación y certificación por motor (`tokensByEngine`, acumulado `artefacto + max(0, gateway − artefactoClaude)`) y `consumo_conocido_completo` también ante solicitudes gateway desconocidas; (5) aceptación sintética integral superada (preflight→parcial→negativas→reanudar→completar→certificar→remediar→recertificar) e intento real acotado con identidad/procedencia/presupuesto/validadores PASS pero **certificación NO alcanzada** (consumo desconocido histórico del upstream gratuito con 429 sostenido; cobertura real no completada); LM Studio apagado en un único chequeo y OpenCode Go sin autorización nueva.
+
 ## Flujo de trabajo
 
 Ejemplo de planificación y revisión (consultivo):
@@ -419,6 +421,7 @@ No es necesario desplegar, desinstalar ni migrar la base de datos del Control Ce
 - [Misión IV: REA-lite, validación del Auditor, benchmark justo, rutas efectivas, contingencia LM Studio y auditoría real ejecutable](docs/claude-native-factory/18-mision-iv.md)
 - [Misión V: estabilización RC, precedencia crítica, contención canónica, rutas efectivas y sondeo LM Studio](docs/claude-native-factory/19-mision-v.md)
 - [Misión VIII: reconciliación por segmento (P0 `thread_id`), ledger de procedencia, lock con propiedad verificable, ventana configurable + `audit_preflight`, REA real bajo bwrap y RC4](docs/claude-native-factory/22-mision-viii.md)
+- [Misión IX: persistencia de identidad de invocaciones, cobertura reanudable, `audit_preflight` autoritativo, reconciliación por motor, aceptación integral sintética/real acotada y RC5](docs/claude-native-factory/23-mision-ix.md)
 - [Misión VII: auditorías reanudables (`resumeRunId`), certificador con consumo conocido completo, REA-lite bajo bwrap opt-in, errata `structured_output` y RC3](docs/claude-native-factory/21-mision-vii.md)
 - [Misión VI: causa raíz del JSON (adaptador Claude), auditoría real acotada, REA-lite fail-closed y RC2](docs/claude-native-factory/20-mision-vi.md)
 - [Backlog de ingeniería adaptativa ASE](docs/claude-native-factory/06-backlog-ase.md)
