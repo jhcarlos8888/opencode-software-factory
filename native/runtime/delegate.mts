@@ -131,7 +131,7 @@ async function runClaudeContract(runId:string,agentId:string,args:Record<string,
  const dbPath=join(explicitReal,"control-center","control-center.sqlite");
  const threadId=snap.run.threadId;
  if(!threadId)return blocked("Claude: thread de ejecución ausente.");
- const guard=routerGuard({dbPath,threadId,agentId,engine:"claude",exactModelId:agent.modelId,provenance:"delegate-claude-contract"});
+ const guard=routerGuard({dbPath,threadId,agentId,engine:"claude",exactModelId:agent.modelId,provenance:"delegate-claude-contract",requireTools:true});
  if(!guard.allowed||guard.legacy||!guard.hasPref||guard.decisionId==null)return blocked("Claude: FAMR exige registro y política persistida: "+(guard.reason??"sin política"));
  const decisionId=guard.decisionId;
  if(!routerReserve(dbPath,decisionId,threadId,agentId,budget,Math.min(budget,guard.prefMaxTokensPerRun??budget)))return blocked("Claude: reserva presupuestaria rechazada.");
@@ -226,12 +226,12 @@ async function runClaudeReal(runId:string,agentId:string,args:Record<string,unkn
  // bloqueo con razones, sin reclamación (el agente sigue queued), sin
  // credencial y sin inferencia. authorizedModels = solo admitidos (semilla
  // primero si lo es); la credencial vincula ese conjunto explícito.
- const seedGuard=routerGuard({dbPath,threadId,agentId,engine:"claude",exactModelId:agent.modelId,provenance:"delegate-claude-real",record:false});
+ const seedGuard=routerGuard({dbPath,threadId,agentId,engine:"claude",exactModelId:agent.modelId,provenance:"delegate-claude-real",record:false,requireTools:true});
  const evalOrder=[agent.modelId];
  for(const cand of listFamrCandidates(dbPath,agentId,"claude",agent.modelId,"seed-first"))if(!evalOrder.includes(cand))evalOrder.push(cand);
  const admittedModels:string[]=[];const rejected:string[]=[];let seedRejectReason="";let prefMax:number|undefined;
  for(const cand of evalOrder){
-  const g=cand===agent.modelId?seedGuard:routerGuard({dbPath,threadId,agentId,engine:"claude",exactModelId:cand,provenance:"delegate-claude-real-candidate",record:false});
+  const g=cand===agent.modelId?seedGuard:routerGuard({dbPath,threadId,agentId,engine:"claude",exactModelId:cand,provenance:"delegate-claude-real-candidate",record:false,requireTools:true});
   if(g.allowed&&!g.legacy&&g.hasPref){admittedModels.push(cand);if(prefMax===undefined)prefMax=g.prefMaxTokensPerRun;}
   else{const why=g.reason??(g.legacy?"legacy":"sin política persistida");rejected.push(cand+" ("+why+")");if(cand===agent.modelId)seedRejectReason=why;}
  }
@@ -491,7 +491,7 @@ async function call(name:unknown,a:unknown){
    const rejectReasons:string[]=[];
    for(let ci=0;ci<candidates.length;ci++){
     const cand=candidates[ci]!;
-    const g=routerGuard({dbPath:famrDbPath,threadId:runId,agentId,engine:"opencode",exactModelId:cand,provenance:"delegate-runtime"});
+    const g=routerGuard({dbPath:famrDbPath,threadId:runId,agentId,engine:"opencode",exactModelId:cand,provenance:"delegate-runtime",requireTools:true});
     if(!g.allowed){rejectReasons.push(cand+": "+g.reason);addExecutionEvent(runId,"delegate","delegation-famr-rejected","Candidato rechazado por la guardia FAMR: "+cand+" — "+g.reason);continue;}
     if(realEnabled&&g.decisionId!=null&&!routerReserve(famrDbPath,g.decisionId,runId,agentId,realBudgetTokens,g.prefMaxTokensPerRun??realBudgetTokens)){
      rejectReasons.push(cand+": reserva presupuestaria rechazada");addExecutionEvent(runId,"delegate","delegation-famr-rejected","Reserva rechazada para el candidato "+cand+" (límite acumulado del especialista/thread); se prueba el siguiente.");continue;
@@ -673,7 +673,7 @@ async function call(name:unknown,a:unknown){
     let nextModel:string|null=null;let nextIdx=-1;let nextDecision:number|null=null;
     for(let ci=candAttempt+1;ci<candidates.length;ci++){
      const cand=candidates[ci]!;
-     const g=routerGuard({dbPath:famrDbPath,threadId:runId,agentId,engine:"opencode",exactModelId:cand,provenance:"delegate-runtime"});
+     const g=routerGuard({dbPath:famrDbPath,threadId:runId,agentId,engine:"opencode",exactModelId:cand,provenance:"delegate-runtime",requireTools:true});
      if(!g.allowed){addExecutionEvent(runId,"delegate","delegation-famr-rejected","Candidato rechazado por la guardia FAMR: "+cand+" — "+g.reason);continue;}
      if(realEnabled&&g.decisionId!=null&&!routerReserve(famrDbPath,g.decisionId,runId,agentId,realBudgetTokens,g.prefMaxTokensPerRun??realBudgetTokens)){addExecutionEvent(runId,"delegate","delegation-famr-rejected","Reserva rechazada para el candidato "+cand+"; se prueba el siguiente.");continue;}
      nextModel=cand;nextIdx=ci;nextDecision=g.decisionId;break;

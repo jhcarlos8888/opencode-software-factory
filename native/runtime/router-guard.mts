@@ -13,7 +13,7 @@ import {evaluateEligibility,mergeCaps,parseJsonObj,type ModelRow,type ProviderRo
 //   coste no desconocido y verificado, cuota/estado/cooldowns,
 //   compatibilidad de harness, capacidades, privacidad, política y ancla.
 //   Un candidato que el selector bloquearía jamás se ejecuta aquí.
-export interface GuardInput{dbPath:string;threadId:string;agentId:string;engine:string;exactModelId:string;record?:boolean;provenance?:string}
+export interface GuardInput{dbPath:string;threadId:string;agentId:string;engine:string;exactModelId:string;record?:boolean;provenance?:string;requireTools?:boolean}
 export interface GuardResult{allowed:boolean;reason?:string;decisionId?:number|null;hasPref:boolean;legacy?:boolean;prefMaxTokensPerRun?:number|null}
 const GUARD_DDL=`CREATE TABLE IF NOT EXISTS router_decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, harness TEXT NOT NULL, policy TEXT NOT NULL, selected_provider TEXT, selected_model TEXT, engine_fallback INTEGER NOT NULL DEFAULT 0, snapshot_json TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS router_budget_reservations (decision_id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, max_tokens INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'reserved' CHECK (state IN ('reserved','settled','settled_unknown','released')), consumption_json TEXT, created_at TEXT NOT NULL, settled_at TEXT);`;
@@ -59,7 +59,7 @@ export function routerGuard(input:GuardInput):GuardResult{
   let reason:string|undefined;
   if(!model)reason=`FAMR: modelo exacto ${input.exactModelId} no registrado en el registro FAMR`;
   else{
-   const requiredCaps=hasPref?mergeCaps((pref.minCapabilities&&typeof pref.minCapabilities==="object"?pref.minCapabilities:{}) as Record<string,unknown>,{}):{};
+   const requiredCaps=hasPref?mergeCaps((pref.minCapabilities&&typeof pref.minCapabilities==="object"?pref.minCapabilities:{}) as Record<string,unknown>,input.requireTools?{tools:true}:{}):(input.requireTools?{tools:true}:{});
    const privacyRequired=hasPref&&pref.privacyRequired==="local"?"local":"cloud";
    const rawCls=pref.dataClassification;
    const dataClassification=rawCls==="internal"||rawCls==="confidential"||rawCls==="public"?rawCls:"public";

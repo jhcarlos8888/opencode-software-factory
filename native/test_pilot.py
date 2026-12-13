@@ -1508,6 +1508,8 @@ class Pilot(unittest.TestCase):
                 for ag in ("architect","reviewer","tester","implementer"):
                     c.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES (?,'claude',?,'read-only','manual',1,?)",(ag,exact,now))
             self._seed_registry(str(db),[("openrouter","fixture-claude","free","enabled",{"priceVerifiedAt":now,"toolsVerified":True})])
+            with _conn(db) as _c:  # delegación real exige capacidad declarada + verificada (aceptación §1)
+                _c.execute("UPDATE router_models SET capabilities_json='{\"tools\":true}'")
             with _conn(db) as c:
                 c.execute("UPDATE router_providers SET harness='claude'")
                 for ag in ("architect","reviewer","tester","implementer"):
@@ -1939,7 +1941,7 @@ console.log(JSON.stringify(res));
             c=sqlite3.connect(dbp)
             c.executescript("CREATE TABLE IF NOT EXISTS router_providers (provider_id TEXT PRIMARY KEY, harness TEXT NOT NULL DEFAULT 'opencode', display_name TEXT, kind TEXT NOT NULL, privacy TEXT NOT NULL DEFAULT 'cloud', connection_ref TEXT, enabled INTEGER NOT NULL DEFAULT 0, notes TEXT, updated_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS router_agent_prefs (agent_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS router_models (provider_id TEXT NOT NULL, model_id TEXT NOT NULL, exact_id TEXT NOT NULL, capabilities_json TEXT NOT NULL DEFAULT '{}', eligibility_json TEXT NOT NULL DEFAULT '{}', cost_class TEXT NOT NULL DEFAULT 'free', quota_kind TEXT, status TEXT NOT NULL DEFAULT 'enabled', cooldown_until TEXT, cost_input_per_1m REAL, cost_output_per_1m REAL, updated_at TEXT NOT NULL, PRIMARY KEY (provider_id, model_id)); CREATE TABLE IF NOT EXISTS router_provider_cooldowns (provider_id TEXT NOT NULL, scope_key TEXT NOT NULL, cooldown_until TEXT NOT NULL, reason TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (provider_id, scope_key));")
             c.execute("INSERT INTO router_providers VALUES ('opencode-go','opencode',NULL,'free','cloud','env:FAKE',1,NULL,'2026-01-01')")
-            c.execute("INSERT INTO router_models (provider_id,model_id,exact_id,cost_class,eligibility_json,updated_at) VALUES ('opencode-go','deepseek-v4.1-flash','opencode-go/deepseek-v4.1-flash','free','{\"toolsVerified\":true,\"priceVerifiedAt\":\"2026-12-01\"}','2026-01-01')")
+            c.execute("INSERT INTO router_models (provider_id,model_id,exact_id,capabilities_json,cost_class,eligibility_json,updated_at) VALUES ('opencode-go','deepseek-v4.1-flash','opencode-go/deepseek-v4.1-flash','{\"tools\":true}','free','{\"toolsVerified\":true,\"priceVerifiedAt\":\"2026-12-01\"}','2026-01-01')")
             c.execute("INSERT INTO router_agent_prefs VALUES ('architect',?,?)",(json.dumps({"preferredEngine":"opencode","providerPolicy":"subscription-only"}),"2026-01-01"))
             c.commit(); c.close()
             blocked=body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":"x"})],ROOT,env)[0])
@@ -2027,7 +2029,7 @@ console.log(JSON.stringify(res));
             c=sqlite3.connect(dbp)
             c.executescript("CREATE TABLE IF NOT EXISTS router_providers (provider_id TEXT PRIMARY KEY, harness TEXT NOT NULL DEFAULT 'opencode', display_name TEXT, kind TEXT NOT NULL, privacy TEXT NOT NULL DEFAULT 'cloud', connection_ref TEXT, enabled INTEGER NOT NULL DEFAULT 0, notes TEXT, updated_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS router_agent_prefs (agent_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS router_models (provider_id TEXT NOT NULL, model_id TEXT NOT NULL, exact_id TEXT NOT NULL, capabilities_json TEXT NOT NULL DEFAULT '{}', eligibility_json TEXT NOT NULL DEFAULT '{}', cost_class TEXT NOT NULL DEFAULT 'free', quota_kind TEXT, status TEXT NOT NULL DEFAULT 'enabled', cooldown_until TEXT, cost_input_per_1m REAL, cost_output_per_1m REAL, updated_at TEXT NOT NULL, PRIMARY KEY (provider_id, model_id)); CREATE TABLE IF NOT EXISTS router_provider_cooldowns (provider_id TEXT NOT NULL, scope_key TEXT NOT NULL, cooldown_until TEXT NOT NULL, reason TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (provider_id, scope_key)); CREATE TABLE IF NOT EXISTS router_budget_reservations (decision_id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, max_tokens INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'reserved', consumption_json TEXT, created_at TEXT NOT NULL, settled_at TEXT);")
             c.execute("INSERT INTO router_providers VALUES ('opencode-go','opencode',NULL,'free','cloud','env:FAKE',1,NULL,'2026-01-01')")
-            c.execute("INSERT INTO router_models (provider_id,model_id,exact_id,cost_class,eligibility_json,updated_at) VALUES ('opencode-go','deepseek-v4.1-flash','opencode-go/deepseek-v4.1-flash','free','{\"toolsVerified\":true,\"priceVerifiedAt\":\"2026-12-01\"}','2026-01-01')")
+            c.execute("INSERT INTO router_models (provider_id,model_id,exact_id,capabilities_json,cost_class,eligibility_json,updated_at) VALUES ('opencode-go','deepseek-v4.1-flash','opencode-go/deepseek-v4.1-flash','{\"tools\":true}','free','{\"toolsVerified\":true,\"priceVerifiedAt\":\"2026-12-01\"}','2026-01-01')")
             c.execute("INSERT INTO router_agent_prefs VALUES ('architect',?,?)",(json.dumps({"preferredEngine":"opencode","providerPolicy":"subscription+free","budget":{"maxTokensPerRun":1000}}),"2026-01-01"))
             # Consumo ya liquidado 1800 > límite 1000 ⇒ la reserva nueva debe rechazarse ANTES de invocar
             c.execute("INSERT INTO router_budget_reservations VALUES (999999,?,'architect',1800,'settled',?,'2026-01-01','2026-01-01')",(rid,json.dumps({"inputTokens":900,"outputTokens":900})))
@@ -3062,7 +3064,7 @@ console.log(JSON.stringify(out));
             c.execute("UPDATE agent_assignments SET model_id='prov-a/model-a' WHERE agent_id='implementer'")
             for pv,mid in (("prov-a","model-a"),("prov-b","model-b")):
                 c.execute("INSERT INTO router_providers VALUES (?,'opencode',NULL,'free','cloud','env:FAKE',1,NULL,'2026-01-01')",(pv,))
-                c.execute("INSERT INTO router_models (provider_id,model_id,exact_id,cost_class,eligibility_json,updated_at) VALUES (?,?,?,'free',?,?)",(pv,mid,f"{pv}/{mid}",json.dumps({"toolsVerified":True,"priceVerifiedAt":"2026-12-01"}),"2026-01-01"))
+                c.execute("INSERT INTO router_models (provider_id,model_id,exact_id,capabilities_json,cost_class,eligibility_json,updated_at) VALUES (?,?,?,'{\"tools\":true}','free',?,?)",(pv,mid,f"{pv}/{mid}",json.dumps({"toolsVerified":True,"priceVerifiedAt":"2026-12-01"}),"2026-01-01"))
             c.execute("INSERT INTO router_agent_prefs VALUES ('implementer',?,?)",(json.dumps({"preferredEngine":"opencode","providerPolicy":"subscription+free","preferredModels":["prov-a/model-a","prov-b/model-b"]}),"2026-01-01"))
             c.commit(); c.close()
             ok=body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"implementer","instructions":"Analiza el alcance"})],ROOT,env)[0])
@@ -3100,7 +3102,7 @@ console.log(JSON.stringify(out));
             ]
             for pv,mid,kind,priv,en,elig in models:
                 c.execute("INSERT INTO router_providers VALUES (?,'opencode',NULL,?,?, 'env:FAKE',?,NULL,'2026-01-01')",(pv,kind,priv,en))
-                c.execute("INSERT INTO router_models (provider_id,model_id,exact_id,cost_class,eligibility_json,updated_at) VALUES (?,?,?,'free',?,?)",(pv,mid,f"{pv}/{mid}",json.dumps(elig),"2026-01-01"))
+                c.execute("INSERT INTO router_models (provider_id,model_id,exact_id,capabilities_json,cost_class,eligibility_json,updated_at) VALUES (?,?,?,'{\"tools\":true}','free',?,?)",(pv,mid,f"{pv}/{mid}",json.dumps(elig),"2026-01-01"))
             c.execute("UPDATE router_models SET quota_kind='known',cost_class='subscription' WHERE provider_id='oldquota'")
             c.commit(); c.close()
             def attempt(model,payload_extra):
@@ -3212,7 +3214,7 @@ console.log(JSON.stringify(out));
             c.execute("UPDATE agent_assignments SET model_id='prov-a/model-a' WHERE agent_id='implementer'")
             for pv,mid in (("prov-a","model-a"),("prov-b","model-b")):
                 c.execute("INSERT INTO router_providers VALUES (?,'opencode',NULL,'free','cloud','env:FAKE',1,NULL,'2026-01-01')",(pv,))
-                c.execute("INSERT INTO router_models (provider_id,model_id,exact_id,cost_class,eligibility_json,updated_at) VALUES (?,?,?,'free',?,?)",(pv,mid,f"{pv}/{mid}",json.dumps({"toolsVerified":True,"priceVerifiedAt":"2026-12-01"}),"2026-01-01"))
+                c.execute("INSERT INTO router_models (provider_id,model_id,exact_id,capabilities_json,cost_class,eligibility_json,updated_at) VALUES (?,?,?,'{\"tools\":true}','free',?,?)",(pv,mid,f"{pv}/{mid}",json.dumps({"toolsVerified":True,"priceVerifiedAt":"2026-12-01"}),"2026-01-01"))
             c.execute("INSERT INTO router_agent_prefs VALUES ('implementer',?,?)",(json.dumps({"preferredEngine":"opencode","providerPolicy":"subscription+free","preferredModels":["prov-a/model-a","prov-b/model-b"]}),"2026-01-01"))
             c.commit(); c.close()
             r=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"implementer","instructions":"Analiza el alcance"})],ROOT,env)[0]
@@ -4128,6 +4130,10 @@ console.log(JSON.stringify(out));
             home=pathlib.Path(d,"home"); (home/".local"/"share"/"opencode").mkdir(parents=True)
             (home/".local"/"share"/"opencode"/"auth.json").write_text(json.dumps({"opencode-go":{"type":"api","key":"fixture-go-key"},"openrouter":{"type":"api","key":"fixture-or-key"},"groq":{"type":"api","key":"fixture-groq-secret"}}))
             state=pathlib.Path(d,"state")
+            # perfil con credenciales PREVIA y de proveedor retirado: tras aprovisionar no deben quedar
+            _pa=state/"control-center"/"opencode-profile"/"data"/"opencode"; _pa.mkdir(parents=True)
+            (_pa/"auth.json").write_text(json.dumps({"groq":{"type":"api","key":"fixture-groq-secret"},"opencode-go":{"type":"api","key":"STALE-OLD-KEY"}}))
+            os.chmod(_pa/"auth.json",0o600)
             script=pathlib.Path(d,"prov.mts")
             script.write_text(f'import {{prepareFactoryOpenCodeEnvironment}} from {json.dumps(str(ROOT.parent/"control-center"/"src"/"api"/"opencode-environment.ts"))};\nawait prepareFactoryOpenCodeEnvironment({json.dumps(str(state))});\nconsole.log("PREPARED");\n')
             env=dict(os.environ,HOME=str(home)); env.pop("XDG_DATA_HOME",None); env.pop("FACTORY_OPENCODE_AUTH_PROVIDERS",None)
@@ -4140,7 +4146,23 @@ console.log(JSON.stringify(out));
             data=json.loads(authf.read_text())
             self.assertEqual(set(data.keys()),{"opencode-go","openrouter"})
             self.assertEqual(data["openrouter"]["key"],"fixture-or-key")
+            self.assertEqual(data["opencode-go"]["key"],"fixture-go-key")  # el valor vigente del anfitrión manda
             self.assertNotIn("fixture-groq-secret",authf.read_text())
+            self.assertNotIn("STALE-OLD-KEY",authf.read_text())  # credencial previa retirada jamás se conserva
+            # destino inseguro (symlink): fail-closed, el objetivo jamás se toca
+            state2=pathlib.Path(d,"state2"); _pa2=pathlib.Path(d,"profile2"); (_pa2/"data"/"opencode").mkdir(parents=True)
+            _target=pathlib.Path(d,"target-auth.json"); _target.write_text("ORIGINAL-SENTINEL")
+            (_pa2/"data"/"opencode"/"auth.json").symlink_to(_target)
+            script2=pathlib.Path(d,"prov2.mts")
+            script2.write_text(f'import {{prepareFactoryOpenCodeEnvironment}} from {json.dumps(str(ROOT.parent/"control-center"/"src"/"api"/"opencode-environment.ts"))};\nawait prepareFactoryOpenCodeEnvironment({json.dumps(str(state2))});\n')
+            # el perfil real se deriva de state2; para apuntar al symlink preparamos state2/control-center/opencode-profile -> _pa2
+            (_pa2/"data"/"opencode"/"auth.json").unlink()
+            _derived=state2/"control-center"/"opencode-profile"/"data"/"opencode"; _derived.mkdir(parents=True)
+            (_derived/"auth.json").symlink_to(_target)
+            r2=subprocess.run([str(tsx),str(script2)],env=env,capture_output=True,text=True,timeout=120,cwd=str(ROOT.parent/"control-center"))
+            self.assertNotEqual(r2.returncode,0)
+            self.assertEqual(_target.read_text(),"ORIGINAL-SENTINEL")
+            self.assertTrue((_derived/"auth.json").is_symlink())
 
     def test_coordinator_openrouter_temp_settings_and_none_available(self):
         # Cierre §3: selección OpenRouter con --settings TEMPORAL que contiene
@@ -4192,6 +4214,77 @@ console.log(JSON.stringify(out));
                 self.assertFalse(os.path.exists(log3))
         finally:
             srv.shutdown();srv.server_close()
+
+
+    def test_coordinator_go_quota_evidence_blocks_catalog(self):
+        # Aceptación §1: el catálogo (200) NO prueba cuota. Un 429 de sondeo de
+        # inferencia AUTORIZADO escribe evidencia vigente; sondeos posteriores
+        # por catálogo (sin inferencia) NO seleccionan Go pese al 200, hasta
+        # que un nuevo sondeo autorizado tenga éxito o la evidencia expire.
+        import threading
+        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        repo=ROOT.parent; launcher=str(repo/"scripts"/"factory-claude.sh")
+        counts={"get":0,"post":0}
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                counts["get"]+=1
+                self.send_response(200);self.send_header("content-type","application/json");self.end_headers()
+                self.wfile.write(b'{"data":[{"id":"deepseek-v4.1-flash"}]}')
+            def do_POST(self):
+                counts["post"]+=1
+                self.rfile.read(int(self.headers.get("Content-Length",0) or 0))
+                self.send_response(429);self.send_header("content-type","application/json");self.end_headers()
+                self.wfile.write(b'{"error":"quota exhausted (fixture)"}')
+            def log_message(self,*a): pass
+        srv=ThreadingHTTPServer(("127.0.0.1",0),H);threading.Thread(target=srv.serve_forever,daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                home=os.path.join(d,"home"); os.makedirs(os.path.join(home,".claude"))
+                pathlib.Path(home,".claude","settings.json").write_text(json.dumps({"env":{"ANTHROPIC_AUTH_TOKEN":"fixture-go-token","ANTHROPIC_BASE_URL":f"http://127.0.0.1:{srv.server_address[1]}"}}))
+                fbin=os.path.join(d,"fakebin"); os.makedirs(fbin); log=os.path.join(d,"claude.log")
+                fake=os.path.join(fbin,"claude"); pathlib.Path(fake).write_text("#!/usr/bin/env bash\necho ran >> \"$FAKE_CLAUDE_LOG\"\nexit 0\n"); os.chmod(fake,0o755)
+                state=os.path.join(d,"state"); os.makedirs(state); proj=os.path.join(d,"proj"); os.makedirs(proj)
+                base_env=dict(os.environ,HOME=home,PATH=fbin+":"+os.environ["PATH"],FACTORY_NATIVE_STATE_DIR=state,FAKE_CLAUDE_LOG=log,FACTORY_COORDINATOR_GO_URL=f"http://127.0.0.1:{srv.server_address[1]}",FACTORY_COORDINATOR_LMSTUDIO_URL="http://127.0.0.1:9",FACTORY_COORDINATOR_PROBE_TTL="0")
+                base_env.pop("FACTORY_STATE_DIR",None); base_env.pop("CLAUDE_PLUGIN_DATA",None); base_env.pop("OPENROUTER_API_KEY",None); base_env.pop("FACTORY_COORDINATOR_SKIP_PROBE",None)
+                # 1) sondeo autorizado con inferencia: 429 ⇒ evidencia + ninguna ruta
+                env1=dict(base_env,FACTORY_COORDINATOR_PROBE_INFERENCE="1")
+                r=subprocess.run([launcher,"coordinator","auto",proj,"--","-p","hola"],cwd="/",env=env1,capture_output=True,text=True,timeout=120)
+                self.assertNotEqual(r.returncode,0,(r.stdout+r.stderr)[-500:])
+                self.assertEqual(counts["post"],1)
+                ev=json.loads(pathlib.Path(state,"coordinator-quota-go.json").read_text())
+                self.assertEqual(str(ev["http"]),"429")
+                self.assertFalse(os.path.exists(log))
+                # 2) sin inferencia: catálogo 200 pero evidencia vigente ⇒ Go NO se selecciona ni se infiere
+                r=subprocess.run([launcher,"coordinator","auto",proj,"--","-p","hola"],cwd="/",env=base_env,capture_output=True,text=True,timeout=120)
+                self.assertNotEqual(r.returncode,0,(r.stdout+r.stderr)[-500:])
+                self.assertEqual(counts["post"],1)  # cero inferencia nueva
+                self.assertIn("cuota-agotada-evidencia-vigente",r.stdout+r.stderr)
+                self.assertFalse(os.path.exists(log))
+                # 3) sin evidencia (estado nuevo): catálogo OK selecciona Go distinguiendo cuota no verificada
+                state3=os.path.join(d,"state3"); os.makedirs(state3)
+                env3=dict(base_env,FACTORY_NATIVE_STATE_DIR=state3)
+                r=subprocess.run([launcher,"coordinator","auto",proj,"--","-p","hola"],cwd="/",env=env3,capture_output=True,text=True,timeout=120)
+                self.assertEqual(r.returncode,0,(r.stdout+r.stderr)[-500:])
+                self.assertIn("catalogo-ok-cuota-no-verificada",r.stdout)
+                self.assertTrue(os.path.exists(log))
+                self.assertEqual(counts["post"],1)
+        finally:
+            srv.shutdown();srv.server_close()
+
+    def test_tools_not_verified_blocks_delegation(self):
+        # Aceptación §1: una delegación real (contrato sintético aquí) exige
+        # herramientas ⇒ un modelo con toolsVerified=false jamás ejecuta,
+        # aunque el resto de su elegibilidad sea válida.
+        with tempfile.TemporaryDirectory() as d:
+            state,project,db,rid,_call=self._seed_claude_run(d,exact="openrouter/fixture-claude",agents=("architect",))
+            with _conn(db) as c:
+                row=c.execute("SELECT eligibility_json FROM router_models WHERE model_id='fixture-claude'").fetchone()
+                e=json.loads(row[0]); e["toolsVerified"]=False
+                c.execute("UPDATE router_models SET eligibility_json=? WHERE model_id='fixture-claude'",(json.dumps(e),))
+            env=dict(os.environ,FACTORY_STATE_DIR=str(state),FACTORY_NATIVE_CLAUDE_CONTRACT="1",FACTORY_NATIVE_CLAUDE_QUERY_MODULE="/synthetic/module-never-loaded.mjs",FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS="1000")  # la guardia FAMR precede a cargar el módulo
+            r=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":"Read README and summarize"})],project,env)[0]
+            txt=json.dumps(r)
+            self.assertIn("tools-not-verified",txt)
 
 
 DRIVER='import {collectSdkMessages, createSdkCollector} from ADAPTER_PATH;\nconst FINAL=\'{"candidates":[]}\';\nconst asst=(t)=>({type:"assistant",session_id:"s",message:{model:"m1",content:t?[{type:"text",text:t}]:[]}});\nconst ok=(extra={})=>({type:"result",subtype:"success",is_error:false,session_id:"s",result:FINAL,stop_reason:"end_turn",usage:{input_tokens:10,output_tokens:5},...extra});\nasync function* g(evts){for(const e of evts)yield e;}\nlet pass=0,fail=0;\nconst chk=(name,cond)=>{cond?pass++:fail++;console.log((cond?"PASS":"FAIL"),name);};\n// éxito con narración previa\nlet c=await collectSdkMessages(g([asst("narro"),asst(FINAL),ok()]));\nchk("éxito: text==result final",c.text===FINAL);\nchk("éxito: transcript conserva narración",c.transcriptText==="narro"+FINAL);\nchk("éxito: identidad observada",c.observedModelId==="m1"&&c.observedModelIds.includes("m1"));\n// sin terminal -> error\ntry{await collectSdkMessages(g([asst(FINAL)]));chk("sin terminal: throws",false);}catch(e){chk("sin terminal: throws sdk_terminal_missing",String(e.message).includes("sdk_terminal_missing"));}\n// truncado max_tokens (terminal con stop_reason)\ntry{await collectSdkMessages(g([asst(FINAL),ok({stop_reason:"max_tokens"})]));chk("truncado: throws",false);}catch(e){chk("truncado: throws sdk_truncated",String(e.message).includes("sdk_truncated"));}\n// error tipado\ntry{await collectSdkMessages(g([asst(FINAL),{type:"result",subtype:"error_during_execution",is_error:true,result:"boom"}]));chk("error: throws",false);}catch(e){chk("error: sdk_result_not_success",String(e.message).includes("sdk_result_not_success"));}\n// result no-string pese a success\ntry{await collectSdkMessages(g([asst(FINAL),{type:"result",subtype:"success",is_error:false,session_id:"s",result:123,usage:{}}]));chk("result no-string: throws",false);}catch(e){chk("result no-string: sdk_result_missing",String(e.message).includes("sdk_result_missing"));}\n// is_error true con subtype success\ntry{await collectSdkMessages(g([asst(FINAL),ok({is_error:true})]));chk("is_error: throws",false);}catch(e){chk("is_error: sdk_result_not_success",String(e.message).includes("sdk_result_not_success"));}\n// colector incremental: push parcial no entrega hasta finish\nconst col=createSdkCollector(); col.push(asst("x"));\ntry{col.finish();chk("finish prematuro: throws",false);}catch(e){chk("finish prematuro: throws",true);}\n// Misión VII §6: structured_output del terminal se expone tal cual, sin sustituir a text\nlet c2=await collectSdkMessages(g([asst("narro"),ok({structured_output:{candidates:[]}})]));\nchk("structured_output expuesto sin sustituir text", c2.text===FINAL && JSON.stringify(c2.structuredOutput)===\'{\"candidates\":[]}\');\nconsole.log(`TOTAL pass=${pass} fail=${fail}`);\nprocess.exit(fail?1:0);\n'

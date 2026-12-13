@@ -94,14 +94,63 @@ probe_cache_write() { # $1=file $2=ok:true|false $3=http $4=nota $5=kind
   FACTORY_PROBE_FILE="$1" FACTORY_PROBE_OK="$2" FACTORY_PROBE_CODE="${3:-}" FACTORY_PROBE_NOTE="${4:-}" FACTORY_PROBE_KIND="${5:-}" python3 -c 'import json,os,time; json.dump({"checkedAt":time.time(),"ok":os.environ["FACTORY_PROBE_OK"]=="true","http":os.environ.get("FACTORY_PROBE_CODE",""),"note":os.environ.get("FACTORY_PROBE_NOTE",""),"kind":os.environ.get("FACTORY_PROBE_KIND","")},open(os.environ["FACTORY_PROBE_FILE"],"w"),indent=2)' 2>/dev/null || true
 }
 
-coordinator_probe_go() { # $1=state → ok|ko. Cierre §3: por defecto SOLO catálogo
-  # (GET /v1/models, sin inferencia ni consumo de cuota). La inferencia de
-  # 1 token queda solo tras FACTORY_COORDINATOR_PROBE_INFERENCE=1 explícito
-  # del operador. Caché 1h sin secretos.
+coordinator_go_quota_exhausted() { # $1=state → 0 si hay EVIDENCIA VIGENTE de cuota Go agotada (aceptación §1)
+  # Fuentes (sin inferencia): (1) archivo de evidencia que escribe un sondeo
+  # de inferencia autorizado con HTTP 429 (vigencia FACTORY_COORDINATOR_GO_QUOTA_EVIDENCE_TTL, def. 12h);
+  # (2) cooldowns vigentes del registro para opencode-go-claude/opencode-go.
+  # Un catálogo OK jamás limpia la evidencia: solo otro sondeo de inferencia
+  # exitoso (opt-in expreso) o su expiración.
+  local state="$1" ev="$state/coordinator-quota-go.json" ttl="${FACTORY_COORDINATOR_GO_QUOTA_EVIDENCE_TTL:-43200}"
+  if [[ -f "$ev" ]]; then
+    if [[ "$(FACTORY_PROBE_FILE="$ev" FACTORY_PROBE_TTL="$ttl" python3 -c 'import json,os,time
+try:
+    d=json.load(open(os.environ["FACTORY_PROBE_FILE"]))
+    print("vigente" if str(d.get("http"))=="429" and time.time()-float(d.get("checkedAt",0))<int(os.environ["FACTORY_PROBE_TTL"]) else "")
+except Exception: print("")' 2>/dev/null)" == "vigente" ]]; then
+      return 0
+    fi
+  fi
+  local db="$state/control-center/control-center.sqlite"
+  if [[ -f "$db" ]]; then
+    local n=""
+    n="$(FACTORY_GW_DB="$db" python3 -c 'import sqlite3,os,datetime
+try:
+    c=sqlite3.connect("file:%s?mode=ro"%os.environ["FACTORY_GW_DB"],uri=True)
+    now=datetime.datetime.now(datetime.timezone.utc).isoformat()
+    r=c.execute("SELECT COUNT(*) FROM router_provider_cooldowns WHERE provider_id IN ('\''opencode-go-claude'\'','\''opencode-go'\'') AND cooldown_until>?",(now,)).fetchone()
+    print(r[0] if r else 0); c.close()
+except Exception: print(0)' 2>/dev/null || echo 0)"
+    [[ "$n" != "0" && -n "$n" ]] && return 0
+  fi
+  return 1
+}
+
+coordinator_probe_go() { # $1=state → ok|ko. Aceptación §1: catálogo ≠ cuota.
+  # Por defecto SOLO catálogo (GET /v1/models, sin inferencia ni consumo): un
+  # 200 prueba que el modelo está LISTADO, no que quede cuota. Si existe
+  # evidencia vigente de agotamiento (429 de un sondeo autorizado o cooldown
+  # del registro), Go NO se selecciona aunque el catálogo responda. La
+  # inferencia de 1 token sigue solo tras FACTORY_COORDINATOR_PROBE_INFERENCE=1:
+  # su 200 verifica cuota-estado al instante (y limpia la evidencia); su 429
+  # escribe evidencia vigente. Caché de catálogo 1h sin secretos; la evidencia
+  # de cuota se evalúa SIEMPRE antes que la caché de catálogo.
   local state="$1" cache="$state/coordinator-probe-go.json" cached=""
+  COORD_GO_NOTE="catalogo-ok-cuota-no-verificada"
+  if coordinator_go_quota_exhausted "$state"; then
+    COORD_GO_NOTE="cuota-agotada-evidencia-vigente"
+    probe_cache_write "$cache" false "429-evidence" "cuota-agotada-evidencia-vigente" "go-deepseek-flash"
+    echo ko; return 0
+  fi
   cached="$(probe_cache_read "$cache")"
-  [[ -n "$cached" ]] && { echo "$cached"; return 0; }
-  local base="${FACTORY_COORDINATOR_GO_URL:-https://opencode.ai/inference/go/anthropic}" tok="" code="" ok=false note="catalogo"
+  if [[ -n "$cached" ]]; then
+    if [[ "$cached" == "ok" ]]; then
+      COORD_GO_NOTE="$(FACTORY_PROBE_FILE="$cache" python3 -c 'import json,os
+try: print(json.load(open(os.environ["FACTORY_PROBE_FILE"])).get("note") or "catalogo-ok-cuota-no-verificada")
+except Exception: print("catalogo-ok-cuota-no-verificada")' 2>/dev/null || echo "catalogo-ok-cuota-no-verificada")"
+    fi
+    echo "$cached"; return 0
+  fi
+  local base="${FACTORY_COORDINATOR_GO_URL:-https://opencode.ai/inference/go/anthropic}" tok="" code="" ok=false note="catalogo-ok-cuota-no-verificada"
   tok="$(coordinator_go_token)"
   local bodyf=""
   if [[ -n "$tok" ]] && command -v curl >/dev/null 2>&1; then
@@ -109,16 +158,24 @@ coordinator_probe_go() { # $1=state → ok|ko. Cierre §3: por defecto SOLO cat�
     code="$(curl -s -o "$bodyf" -w '%{http_code}' -m 15 -A "Claude-Code/1.0" -H "Authorization: Bearer $tok" -H "anthropic-version: 2023-06-01" "${base%/}/v1/models" 2>/dev/null || true)"
     if [[ "$code" == "200" ]] && grep -q "${FACTORY_COORDINATOR_GO_MODEL:-deepseek-v4.1-flash}" "$bodyf" 2>/dev/null; then ok=true; fi
     if $ok && [[ "${FACTORY_COORDINATOR_PROBE_INFERENCE:-}" == "1" ]]; then
-      note="catalogo+inferencia-1tok"
       local icode
       icode="$(curl -s -o /dev/null -w '%{http_code}' -m 15 -A "Claude-Code/1.0" -H "Authorization: Bearer $tok" -H "anthropic-version: 2023-06-01" -H "x-opencode-session: factory-coordinator" -H "content-type: application/json" -d '{"model":"deepseek-v4.1-flash","max_tokens":1,"messages":[{"role":"user","content":"ok"}]}' "${base%/}/v1/messages" 2>/dev/null || true)"
-      [[ "$icode" == "200" ]] || ok=false
+      if [[ "$icode" == "200" ]]; then
+        note="catalogo+inferencia-1tok-ok-cuota-verificada-al-instante"
+        rm -f "$state/coordinator-quota-go.json"
+      elif [[ "$icode" == "429" ]]; then
+        ok=false; note="cuota-agotada-evidencia-vigente"
+        probe_cache_write "$state/coordinator-quota-go.json" false "429" "quota-exhausted-inference-probe" "go-deepseek-flash"
+      else
+        ok=false; note="catalogo-ok-inferencia-ko"
+      fi
       code="$code/$icode"
     fi
   fi
   [[ -n "$bodyf" ]] && rm -f "$bodyf"
   unset tok
-  $ok || note="catalogo-ko"
+  $ok || { [[ "$note" == "catalogo-ok-cuota-no-verificada" ]] && note="catalogo-ko"; }
+  COORD_GO_NOTE="$note"
   probe_cache_write "$cache" "$ok" "${code:-}" "$note" "go-deepseek-flash"
   if $ok; then echo ok; else echo ko; fi
 }
@@ -175,7 +232,8 @@ coordinator_diagnostic() { # $1=state: diagnóstico por ruta SIN secretos (cach�
       FACTORY_PROBE_FILE="$f" python3 -c 'import json,os
 try:
     d=json.load(open(os.environ["FACTORY_PROBE_FILE"]))
-    print("  - %s: http=%s nota=%s" % (d.get("kind","?"), d.get("http",""), d.get("note","")))' 2>/dev/null || true
+    print("  - %s: http=%s nota=%s" % (d.get("kind","?"), d.get("http",""), d.get("note","")))
+except Exception: pass' 2>/dev/null || true
     fi
   done
   info "acciones: Go → verifica cuota/sesión (o FACTORY_COORDINATOR_PROBE_INFERENCE=1 para sondeo con inferencia autorizada); OpenRouter → define OPENROUTER_API_KEY (solo entorno/secrets del operador); LM Studio → ábrelo, carga el modelo y arranca el servidor local. Para omitir sondeos: FACTORY_COORDINATOR_SKIP_PROBE=1."
@@ -203,7 +261,7 @@ pick_coordinator_settings() { # $1=state → COORD_FILE/COORD_KIND/COORD_TEMP; r
   if [[ $skip == 1 || "$(coordinator_probe_go "$state")" == "ok" ]]; then
     COORD_FILE="$state/coordinator-go-settings.json"; COORD_KIND="go-deepseek-flash"
     write_coordinator_settings "$COORD_FILE" "${FACTORY_COORDINATOR_GO_URL:-https://opencode.ai/inference/go/anthropic}" "${FACTORY_COORDINATOR_GO_MODEL:-deepseek-v4.1-flash}" ""
-    info "coordinador: OpenCode Go DeepSeek V4.1 Flash (catálogo Go verificado sin inferencia${FACTORY_COORDINATOR_PROBE_INFERENCE:+; inferencia de sondeo autorizada}; la credencial se hereda de tu sesión de Claude Code: el archivo NO lleva clave). Capas separadas: el coordinador no cambia asignaciones de especialistas."
+    info "coordinador: OpenCode Go DeepSeek V4.1 Flash (estado: ${COORD_GO_NOTE:-catalogo-ok-cuota-no-verificada}; el catálogo NO prueba cuota restante y sin evidencia vigente de agotamiento se selecciona; la credencial se hereda de tu sesión de Claude Code: el archivo NO lleva clave). Capas separadas: el coordinador no cambia asignaciones de especialistas."
     return 0
   fi
   local _orkey=""; _orkey="$(coordinator_or_key)"
