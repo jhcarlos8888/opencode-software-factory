@@ -315,8 +315,11 @@ class Pilot(unittest.TestCase):
             self.assertEqual(arch["handoffOut"][0]["toAgentRunId"],rev["id"])  # identidad REAL del destinatario
             self.assertEqual(arch["handoffOut"][0]["toAgent"],"reviewer")
     def test_receipts_post_tool_use(self):
-        with tempfile.TemporaryDirectory() as state, tempfile.TemporaryDirectory() as d:
-            env=dict(os.environ,XDG_STATE_HOME=state)
+        with tempfile.TemporaryDirectory() as state, tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as nstate:
+            # RC7 §2: los recibos de herramientas ajenas solo existen en proyectos activados.
+            _act=subprocess.run(["node",str(PLUGIN/"runtime"/"project-activation.mjs"),"activate","--project",d,"--profile","balanced"],env=dict(os.environ,FACTORY_NATIVE_STATE_DIR=nstate),capture_output=True,text=True,timeout=30)
+            self.assertEqual(_act.returncode,0,_act.stderr+_act.stdout)
+            env=dict(os.environ,XDG_STATE_HOME=state,FACTORY_NATIVE_STATE_DIR=nstate)
             # Dos sesiones aisladas: archivos propios por sesión
             for session in ("sess-uno","sess-dos"):
                 for i in range(2):
@@ -2847,8 +2850,20 @@ console.log(JSON.stringify(out));
             self.assertEqual(totals["structuredUsageEvents"],1)
             self.assertEqual(totals["observedUsage"],{"input":1234,"output":567})
             self.assertIn("bloqueado",totals["modes"]["real"])
+    def _auditor_activated_state(self):
+        # RC7 §2: el Auditor pleno solo rige en proyectos ACTIVADOS. Los tests
+        # históricos del catálogo cerrado se ejecutan contra ROOT activado en
+        # un estado temporal (la activación real del repo jamás se toca).
+        if getattr(self,"_aud_state",None) is None:
+            d=tempfile.mkdtemp(prefix="auditor-state-")
+            env=dict(os.environ,FACTORY_NATIVE_STATE_DIR=d); env.pop("FACTORY_STATE_DIR",None); env.pop("CLAUDE_PLUGIN_DATA",None)
+            r=subprocess.run(["node",str(PLUGIN/"runtime"/"project-activation.mjs"),"activate","--project",str(ROOT),"--profile","balanced"],env=env,capture_output=True,text=True,timeout=30)
+            self.assertEqual(r.returncode,0,r.stderr+r.stdout)
+            self._aud_state=d
+        return self._aud_state
     def hook(self,payload):
-        p=subprocess.run(["node",str(PLUGIN/"runtime"/"auditor-hook.mjs")],input=payload,text=True,capture_output=True,cwd=ROOT,timeout=10)
+        env=dict(os.environ,FACTORY_NATIVE_STATE_DIR=self._auditor_activated_state()); env.pop("FACTORY_STATE_DIR",None); env.pop("CLAUDE_PLUGIN_DATA",None)
+        p=subprocess.run(["node",str(PLUGIN/"runtime"/"auditor-hook.mjs")],input=payload,text=True,capture_output=True,cwd=ROOT,timeout=10,env=env)
         return p.returncode,p.stderr,p.stdout
     def test_auditor_hook(self):
         def t(name,inp,cwd=None): return self.hook(json.dumps({"tool_name":name,"tool_input":inp,"cwd":cwd or str(ROOT)}))
@@ -3634,6 +3649,149 @@ console.log(JSON.stringify(out));
                 self.assertIn("factory@factory-local",lst.stdout)
                 un=subprocess.run(["claude","plugin","uninstall","factory@factory-local"],capture_output=True,text=True,env=env3,timeout=120)
                 self.assertEqual(un.returncode,0,un.stderr+un.stdout)
+
+
+
+    def test_rc7_auditor_activation_gate(self):
+        # RC7 §2: proyecto NO activado => el Auditor de la fábrica no gobierna las
+        # herramientas ajenas (pasan al permisos nativo de Claude); las operaciones
+        # propias conservan controles; activar/desactivar exige aprobación (ask).
+        act=str(PLUGIN/"runtime"/"project-activation.mjs"); hook=str(PLUGIN/"runtime"/"auditor-hook.mjs")
+        with tempfile.TemporaryDirectory() as d:
+            state=os.path.join(d,"state"); os.makedirs(state)
+            proj=os.path.join(d,"proj"); os.makedirs(proj)
+            env=dict(os.environ,FACTORY_NATIVE_STATE_DIR=state); env.pop("FACTORY_STATE_DIR",None); env.pop("CLAUDE_PLUGIN_DATA",None)
+            def run_hook(name,inp):
+                p=subprocess.run(["node",hook],input=json.dumps({"tool_name":name,"tool_input":inp,"cwd":proj}),text=True,capture_output=True,timeout=10,env=env)
+                return p
+            def cli(*a):
+                r=subprocess.run(["node",act,*a,"--project",proj],env=env,capture_output=True,text=True,timeout=30)
+                self.assertEqual(r.returncode,0,r.stderr); return json.loads(r.stdout)
+            # Inactivo: herramientas ajenas -> allow (sin salida, rc0)
+            for nm,inp in [("Write",{"file_path":".env","content":"x"}),("Bash",{"command":"cat .env"}),("WebFetch",{"url":"https://example.com"}),("SomeToolGlobal",{"x":1})]:
+                p=run_hook(nm,inp); self.assertEqual(p.returncode,0,f"{nm}: {p.stderr}"); self.assertEqual(p.stdout,"",f"{nm} no debe emitir decisión de fábrica")
+            # Inactivo: operaciones propias conservan controles
+            p=run_hook("mcp__plugin_factory_ledger__create_task",{"objective":"x"})
+            self.assertEqual(p.returncode,0); self.assertIn('"permissionDecision":"ask"',p.stdout)
+            p=run_hook("mcp__plugin_factory_playwright__browser_run_code_unsafe",{})
+            self.assertEqual(p.returncode,2); self.assertIn("denegado siempre",p.stderr)
+            p=run_hook("mcp__plugin_factory_ledger__herramienta_inexistente",{})
+            self.assertEqual(p.returncode,2)
+            # Inactivo: mecanismo de activación -> ask (aprobación), jamás Bash abierto
+            p=run_hook("Bash",{"command":f"node {act} activate --project {proj} --profile economic"})
+            self.assertEqual(p.returncode,0); self.assertIn('"permissionDecision":"ask"',p.stdout); self.assertIn("Activación/desactivación",p.stdout)
+            p=run_hook("Bash",{"command":f"node {act} status --project {proj}"})
+            self.assertEqual(p.returncode,0); self.assertEqual(p.stdout,"")
+            # Activado: catálogo pleno otra vez
+            cli("activate","--profile","economic")
+            p=run_hook("Write",{"file_path":".env","content":"x"}); self.assertEqual(p.returncode,2)
+            p=run_hook("Bash",{"command":"cat .env"}); self.assertEqual(p.returncode,2)
+            p=run_hook("WebFetch",{"url":"https://example.com"}); self.assertEqual(p.returncode,2)
+            # Desactivado: vuelve el paso libre ajeno; lo propio sigue controlado
+            cli("deactivate")
+            p=run_hook("Write",{"file_path":".env","content":"x"}); self.assertEqual(p.returncode,0)
+            p=run_hook("mcp__plugin_factory_ledger__create_task",{"objective":"x"})
+            self.assertIn('"permissionDecision":"ask"',p.stdout)
+
+    def test_rc7_effective_profile_two_projects(self):
+        # RC7 §3: dos proyectos con perfiles distintos resuelven modelos efectivos
+        # distintos sin tocar la asignación global; proyecto inactivo usa la global.
+        with tempfile.TemporaryDirectory() as d:
+            state=os.path.join(d,"state"); os.makedirs(state)
+            env=dict(os.environ,FACTORY_NATIVE_STATE_DIR=state,FACTORY_STATE_DIR=state); env.pop("CLAUDE_PLUGIN_DATA",None)
+            def mkrepo(name):
+                repo=os.path.join(d,name); os.makedirs(repo)
+                for args in (["init","-q"],["config","user.email","t@t"],["config","user.name","t"]):
+                    r=subprocess.run(["git",*args],cwd=repo,capture_output=True,text=True); self.assertEqual(r.returncode,0,r.stderr)
+                pathlib.Path(repo,"f").write_text("x")
+                for args in (["add","."],["commit","-qm","i"]):
+                    r=subprocess.run(["git",*args],cwd=repo,capture_output=True,text=True); self.assertEqual(r.returncode,0,r.stderr)
+                return repo
+            projA=mkrepo("econ"); projB=mkrepo("prem"); projC=mkrepo("plain")
+            # Estado + tablas de registro (router crea su DDL; ledger crea la BD)
+            rpc("ledger.mjs",[tool(1,"create_task",{"objective":"semilla"})],projA,env)
+            rpc("router.mjs",[msg(1,"initialize"),tool(2,"router_status",{})],projA,env)
+            dbp=os.path.join(state,"control-center","control-center.sqlite")
+            seed_assignments(state,agents=("architect",))
+            with _conn(dbp) as c:
+                now="2026-12-13T00:00:00+00:00"
+                c.execute("INSERT OR REPLACE INTO router_providers (provider_id,harness,display_name,kind,privacy,connection_ref,enabled,notes,updated_at) VALUES ('opencode-go','opencode','Go','subscription','cloud',NULL,1,NULL,?)",(now,))
+                c.execute("INSERT OR REPLACE INTO router_providers (provider_id,harness,display_name,kind,privacy,connection_ref,enabled,notes,updated_at) VALUES ('anthropic','claude','Claude','subscription','cloud',NULL,1,NULL,?)",(now,))
+                for prov,mid in [("opencode-go","deepseek-v4.1-flash"),("opencode-go","kimi-k3.1-pro"),("anthropic","claude-sonnet-4-5")]:
+                    c.execute("INSERT OR REPLACE INTO router_models (provider_id,model_id,exact_id,capabilities_json,eligibility_json,cost_class,quota_kind,status,updated_at) VALUES (?,?,?,?,?,'free','unknown','active',?)",(prov,mid,f"{prov}/{mid}","{}","{}",now))
+                c.execute("INSERT OR REPLACE INTO model_profiles (name,payload_json,updated_at) VALUES ('economic',?,?)",(json.dumps({"description":"t","assignments":{"architect":"opencode-go/kimi-k3.1-pro"}}),now))
+                c.execute("INSERT OR REPLACE INTO model_profiles (name,payload_json,updated_at) VALUES ('premium',?,?)",(json.dumps({"description":"t","assignments":{"architect":"anthropic/claude-sonnet-4-5"}}),now))
+            act=str(PLUGIN/"runtime"/"project-activation.mjs")
+            def cli(*a,project):
+                r=subprocess.run(["node",act,*a,"--project",project],env=env,capture_output=True,text=True,timeout=30)
+                self.assertEqual(r.returncode,0,r.stderr); return json.loads(r.stdout)
+            cli("activate","--profile","economic",project=projA)
+            cli("activate","--profile","quality",project=projB)  # alias -> premium
+            stB=cli("status",project=projB)
+            self.assertEqual(stB["activation"]["profile"],"premium"); self.assertTrue(stB["effectiveProfile"]["applied"])
+            def resolved_model(proj):
+                t=body(rpc("ledger.mjs",[tool(1,"create_task",{"objective":"x"})],proj,env)[0])
+                r=rpc("ledger.mjs",[tool(2,"start_run",{"threadId":t["threadId"],"roster":["architect"]})],proj,env)[0]
+                b=body(r)
+                self.assertFalse(r["result"].get("isError"),str(b)[:300])
+                ag=b["configurationSnapshot"]["assignments"][0]
+                return ag,b["configurationSnapshot"]
+            agA,snapA=resolved_model(projA)
+            self.assertEqual((agA["engine"],agA["modelId"]),("opencode","opencode-go/kimi-k3.1-pro")); self.assertEqual(snapA["projectProfile"],"economic"); self.assertEqual(len(snapA["projectProfileApplied"]),1)
+            agB,snapB=resolved_model(projB)
+            self.assertEqual((agB["engine"],agB["modelId"]),("claude","anthropic/claude-sonnet-4-5")); self.assertEqual(snapB["projectProfile"],"premium")
+            agC,snapC=resolved_model(projC)
+            self.assertEqual((agC["engine"],agC["modelId"]),("opencode","opencode-go/deepseek-v4.1-flash")); self.assertIsNone(snapC["projectProfile"])
+            # La asignación GLOBAL permanece intacta
+            with _conn(dbp) as c:
+                row=c.execute("SELECT engine,model_id FROM agent_assignments WHERE agent_id='architect'").fetchone()
+            self.assertEqual(row,("opencode","opencode-go/deepseek-v4.1-flash"))
+            # Plantilla con modelo no registrado => fail-closed en start_run
+            with _conn(dbp) as c:
+                c.execute("UPDATE model_profiles SET payload_json=? WHERE name='economic'",(json.dumps({"description":"t","assignments":{"architect":"opencode-go/no-registrado"}}),))
+            t=body(rpc("ledger.mjs",[tool(1,"create_task",{"objective":"x"})],projA,env)[0])
+            r=rpc("ledger.mjs",[tool(2,"start_run",{"threadId":t["threadId"],"roster":["architect"]})],projA,env)[0]
+            self.assertTrue(r["result"]["isError"]); self.assertIn("no registrado",r["result"]["content"][0]["text"])
+
+    def test_rc7_factory_claude_symlink_and_start(self):
+        # RC7 §1/§5: el enlace ~/.local/bin/factory-claude resuelve el repo real
+        # desde cualquier cwd; `start` con `claude` de fixture verifica entorno
+        # completo (sin doble carga plugin instalado + --plugin-dir) y auto-activa.
+        repo=ROOT.parent
+        with tempfile.TemporaryDirectory() as d:
+            home=os.path.join(d,"home"); bindir=os.path.join(home,".local","bin"); os.makedirs(bindir)
+            link=os.path.join(bindir,"factory-claude"); os.symlink(repo/"scripts"/"factory-claude.sh",link)
+            state=os.path.join(d,"state"); os.makedirs(state)
+            fbin=os.path.join(d,"fakebin"); os.makedirs(fbin)
+            log=os.path.join(d,"fake-claude.log")
+            fake=os.path.join(fbin,"claude")
+            pathlib.Path(fake).write_text("#!/usr/bin/env bash\necho \"FAKECLAUDE args=$*\" >> \"$FAKECLAUDE_LOG\"\nif [[ \"$1\" == \"plugin\" ]]; then exit 0; fi\n{ echo \"REAL=$FACTORY_NATIVE_CLAUDE_REAL\"; echo \"GW=$FACTORY_NATIVE_CLAUDE_GATEWAY_URL\"; echo \"BWRAP=$FACTORY_SANDBOX_BWRAP\"; echo \"STATE=$FACTORY_NATIVE_STATE_DIR\"; } >> \"$FAKECLAUDE_LOG\"\nexit 0\n")
+            os.chmod(fake,0o755)
+            env=dict(os.environ,HOME=home,PATH=fbin+":"+os.environ["PATH"],FACTORY_NATIVE_STATE_DIR=state,FAKECLAUDE_LOG=log)
+            env.pop("FACTORY_STATE_DIR",None); env.pop("CLAUDE_PLUGIN_DATA",None)
+            def runlink(*a,cwd="/"):
+                return subprocess.run([link,*a],cwd=cwd,env=env,capture_output=True,text=True,timeout=60)
+            r=runlink("--help"); self.assertEqual(r.returncode,0,r.stderr); self.assertIn("factory-claude",r.stdout)
+            r=runlink("config"); self.assertEqual(r.returncode,0,r.stderr)
+            self.assertIn(f"plugin: {repo}/native/dist/factory",r.stdout)
+            r=runlink("doctor"); self.assertEqual(r.returncode,0,r.stderr); self.assertIn("stateDir:",r.stdout)
+            proj=os.path.join(d,"proj"); os.makedirs(proj)
+            r=runlink("project-status",proj); self.assertEqual(r.returncode,0,r.stderr); self.assertIn("NO activado",r.stdout+r.stderr)
+            # ledger crea la BD; router crea su DDL para que el gateway arranque
+            rpc("ledger.mjs",[tool(1,"create_task",{"objective":"semilla"})],proj,env)
+            rpc("router.mjs",[msg(1,"initialize"),tool(2,"router_status",{})],proj,env)
+            try:
+                r=runlink("start",proj)
+                self.assertEqual(r.returncode,0,(r.stdout+r.stderr)[-600:])
+            finally:
+                runlink("gateway","stop")
+            text=pathlib.Path(log).read_text()
+            exec_lines=[l for l in text.splitlines() if l.startswith("FAKECLAUDE args=--plugin-dir")]
+            self.assertEqual(len(exec_lines),1,text)  # una sola copia: --plugin-dir (no instalado)
+            self.assertIn(f"{repo}/native/dist/factory",exec_lines[0])
+            self.assertIn("REAL=1",text); self.assertIn("BWRAP=1",text); self.assertIn("GW=http://127.0.0.1:",text)
+            st=json.loads(subprocess.run(["node",str(PLUGIN/"runtime"/"project-activation.mjs"),"status","--project",proj],env=env,capture_output=True,text=True,timeout=30).stdout)
+            self.assertTrue(st["activated"]); self.assertEqual(st["activation"]["profile"],"balanced")
 
 
 DRIVER='import {collectSdkMessages, createSdkCollector} from ADAPTER_PATH;\nconst FINAL=\'{"candidates":[]}\';\nconst asst=(t)=>({type:"assistant",session_id:"s",message:{model:"m1",content:t?[{type:"text",text:t}]:[]}});\nconst ok=(extra={})=>({type:"result",subtype:"success",is_error:false,session_id:"s",result:FINAL,stop_reason:"end_turn",usage:{input_tokens:10,output_tokens:5},...extra});\nasync function* g(evts){for(const e of evts)yield e;}\nlet pass=0,fail=0;\nconst chk=(name,cond)=>{cond?pass++:fail++;console.log((cond?"PASS":"FAIL"),name);};\n// éxito con narración previa\nlet c=await collectSdkMessages(g([asst("narro"),asst(FINAL),ok()]));\nchk("éxito: text==result final",c.text===FINAL);\nchk("éxito: transcript conserva narración",c.transcriptText==="narro"+FINAL);\nchk("éxito: identidad observada",c.observedModelId==="m1"&&c.observedModelIds.includes("m1"));\n// sin terminal -> error\ntry{await collectSdkMessages(g([asst(FINAL)]));chk("sin terminal: throws",false);}catch(e){chk("sin terminal: throws sdk_terminal_missing",String(e.message).includes("sdk_terminal_missing"));}\n// truncado max_tokens (terminal con stop_reason)\ntry{await collectSdkMessages(g([asst(FINAL),ok({stop_reason:"max_tokens"})]));chk("truncado: throws",false);}catch(e){chk("truncado: throws sdk_truncated",String(e.message).includes("sdk_truncated"));}\n// error tipado\ntry{await collectSdkMessages(g([asst(FINAL),{type:"result",subtype:"error_during_execution",is_error:true,result:"boom"}]));chk("error: throws",false);}catch(e){chk("error: sdk_result_not_success",String(e.message).includes("sdk_result_not_success"));}\n// result no-string pese a success\ntry{await collectSdkMessages(g([asst(FINAL),{type:"result",subtype:"success",is_error:false,session_id:"s",result:123,usage:{}}]));chk("result no-string: throws",false);}catch(e){chk("result no-string: sdk_result_missing",String(e.message).includes("sdk_result_missing"));}\n// is_error true con subtype success\ntry{await collectSdkMessages(g([asst(FINAL),ok({is_error:true})]));chk("is_error: throws",false);}catch(e){chk("is_error: sdk_result_not_success",String(e.message).includes("sdk_result_not_success"));}\n// colector incremental: push parcial no entrega hasta finish\nconst col=createSdkCollector(); col.push(asst("x"));\ntry{col.finish();chk("finish prematuro: throws",false);}catch(e){chk("finish prematuro: throws",true);}\n// Misión VII §6: structured_output del terminal se expone tal cual, sin sustituir a text\nlet c2=await collectSdkMessages(g([asst("narro"),ok({structured_output:{candidates:[]}})]));\nchk("structured_output expuesto sin sustituir text", c2.text===FINAL && JSON.stringify(c2.structuredOutput)===\'{\"candidates\":[]}\');\nconsole.log(`TOTAL pass=${pass} fail=${fail}`);\nprocess.exit(fail?1:0);\n'
