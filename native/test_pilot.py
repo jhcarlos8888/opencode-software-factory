@@ -4120,45 +4120,56 @@ console.log(JSON.stringify(out));
             self.assertFalse(s2.get("selected"),json.dumps(s2)[:300])  # interruptor del propietario manda
 
     def test_contingency_executor_profile_auth_provisioning(self):
-        # Cierre §2 (ejecutor): el perfil aislado recibe SOLO las entradas
-        # permitidas del auth.json del anfitrión (opencode-go/openrouter por
-        # defecto), en archivo 0600; groq jamás se copia; ningún valor sale
-        # por stdout/stderr del aprovisionamiento.
+        # Aceptación §1/§2: el aprovisionamiento usa el mecanismo OFICIAL del
+        # ejecutor (`opencode auth export` anfitrión → filtro lista permitida →
+        # `auth import` en el perfil aislado → `auth logout` de lo retirado).
+        # Con un binario falso controlable se verifica: solo entran
+        # opencode-go/opencode/openrouter presentes en el anfitrión; groq y la
+        # credencial vieja del perfil salen (logout) y jamás se conservan; ningún
+        # valor sale por stdout/stderr; un auth.json legado symlink ⇒ aborta.
         tsx=ROOT.parent/"control-center"/"node_modules"/".bin"/"tsx"
         if not tsx.exists(): self.skipTest("tsx ausente en control-center")
         with tempfile.TemporaryDirectory() as d:
-            home=pathlib.Path(d,"home"); (home/".local"/"share"/"opencode").mkdir(parents=True)
-            (home/".local"/"share"/"opencode"/"auth.json").write_text(json.dumps({"opencode-go":{"type":"api","key":"fixture-go-key"},"openrouter":{"type":"api","key":"fixture-or-key"},"groq":{"type":"api","key":"fixture-groq-secret"}}))
-            state=pathlib.Path(d,"state")
-            # perfil con credenciales PREVIA y de proveedor retirado: tras aprovisionar no deben quedar
-            _pa=state/"control-center"/"opencode-profile"/"data"/"opencode"; _pa.mkdir(parents=True)
-            (_pa/"auth.json").write_text(json.dumps({"groq":{"type":"api","key":"fixture-groq-secret"},"opencode-go":{"type":"api","key":"STALE-OLD-KEY"}}))
-            os.chmod(_pa/"auth.json",0o600)
-            script=pathlib.Path(d,"prov.mts")
-            script.write_text(f'import {{prepareFactoryOpenCodeEnvironment}} from {json.dumps(str(ROOT.parent/"control-center"/"src"/"api"/"opencode-environment.ts"))};\nawait prepareFactoryOpenCodeEnvironment({json.dumps(str(state))});\nconsole.log("PREPARED");\n')
-            env=dict(os.environ,HOME=str(home)); env.pop("XDG_DATA_HOME",None); env.pop("FACTORY_OPENCODE_AUTH_PROVIDERS",None)
+            d=pathlib.Path(d)
+            host_entries=[{"id":"opencode:1","integrationID":"opencode","label":"console","active":True,"value":{"type":"api","key":"fixture-opencode-key"}},
+                          {"id":"openrouter:1","integrationID":"openrouter","label":"or","active":True,"value":{"type":"api","key":"fixture-or-key"}},
+                          {"id":"groq:1","integrationID":"groq","label":"g","active":True,"value":{"type":"api","key":"fixture-groq-secret"}}]
+            hostf=d/"host-export.json"; hostf.write_text(json.dumps(host_entries))
+            store=d/"profile-store.json"
+            store.write_text(json.dumps([{"id":"groq:1","integrationID":"groq","value":{"key":"fixture-groq-secret"}},
+                                         {"id":"opencode:old","integrationID":"opencode","value":{"key":"STALE-OLD-KEY"}}]))
+            fake=d/"fake-opencode.mjs"
+            fake.write_text('''#!/usr/bin/env node
+import fs from "node:fs";
+const args=process.argv.slice(2);
+const isProfile=(process.env.XDG_DATA_HOME||"").includes("opencode-profile");
+const store=process.env.FAKE_AUTH_STORE, hostFile=process.env.FAKE_AUTH_HOST;
+if(args[0]==="auth"&&args[1]==="export"){process.stdout.write(isProfile?(fs.existsSync(store)?fs.readFileSync(store,"utf8"):"[]"):fs.readFileSync(hostFile,"utf8"));process.exit(0);}
+if(args[0]==="auth"&&args[1]==="import"){let data="";process.stdin.on("data",c=>data+=c);process.stdin.on("end",()=>{fs.writeFileSync(store,data);process.exit(0);});}
+else if(args[0]==="auth"&&args[1]==="logout"){const cred=args[3];let arr=[];try{arr=JSON.parse(fs.readFileSync(store,"utf8"));}catch{}arr=arr.filter(e=>e.id!==cred);fs.writeFileSync(store,JSON.stringify(arr));process.exit(0);}
+else process.exit(2);
+''')
+            fake.chmod(0o755)
+            state=d/"state"
+            script=d/"prov.mts"
+            script.write_text(f'import {{prepareFactoryOpenCodeEnvironment}} from {json.dumps(str(ROOT.parent/"control-center"/"src"/"api"/"opencode-environment.ts"))};\nawait prepareFactoryOpenCodeEnvironment({json.dumps(str(state))},{{opencodeExecutable:{json.dumps(str(fake))}}});\nconsole.log("PREPARED");\n')
+            env=dict(os.environ,FAKE_AUTH_STORE=str(store),FAKE_AUTH_HOST=str(hostf))
+            env.pop("XDG_DATA_HOME",None); env.pop("FACTORY_OPENCODE_AUTH_PROVIDERS",None)
             r=subprocess.run([str(tsx),str(script)],env=env,capture_output=True,text=True,timeout=120,cwd=str(ROOT.parent/"control-center"))
             self.assertEqual(r.returncode,0,(r.stdout+r.stderr)[-500:])
-            self.assertNotIn("fixture-go-key",r.stdout+r.stderr); self.assertNotIn("fixture-or-key",r.stdout+r.stderr); self.assertNotIn("fixture-groq-secret",r.stdout+r.stderr)
-            authf=state/"control-center"/"opencode-profile"/"data"/"opencode"/"auth.json"
-            self.assertTrue(authf.is_file())
-            self.assertEqual(oct(authf.stat().st_mode)[-3:],"600")
-            data=json.loads(authf.read_text())
-            self.assertEqual(set(data.keys()),{"opencode-go","openrouter"})
-            self.assertEqual(data["openrouter"]["key"],"fixture-or-key")
-            self.assertEqual(data["opencode-go"]["key"],"fixture-go-key")  # el valor vigente del anfitrión manda
-            self.assertNotIn("fixture-groq-secret",authf.read_text())
-            self.assertNotIn("STALE-OLD-KEY",authf.read_text())  # credencial previa retirada jamás se conserva
-            # destino inseguro (symlink): fail-closed, el objetivo jamás se toca
-            state2=pathlib.Path(d,"state2"); _pa2=pathlib.Path(d,"profile2"); (_pa2/"data"/"opencode").mkdir(parents=True)
-            _target=pathlib.Path(d,"target-auth.json"); _target.write_text("ORIGINAL-SENTINEL")
-            (_pa2/"data"/"opencode"/"auth.json").symlink_to(_target)
-            script2=pathlib.Path(d,"prov2.mts")
-            script2.write_text(f'import {{prepareFactoryOpenCodeEnvironment}} from {json.dumps(str(ROOT.parent/"control-center"/"src"/"api"/"opencode-environment.ts"))};\nawait prepareFactoryOpenCodeEnvironment({json.dumps(str(state2))});\n')
-            # el perfil real se deriva de state2; para apuntar al symlink preparamos state2/control-center/opencode-profile -> _pa2
-            (_pa2/"data"/"opencode"/"auth.json").unlink()
-            _derived=state2/"control-center"/"opencode-profile"/"data"/"opencode"; _derived.mkdir(parents=True)
+            for secret in ("fixture-opencode-key","fixture-or-key","fixture-groq-secret","STALE-OLD-KEY"):
+                self.assertNotIn(secret,r.stdout+r.stderr)
+            after=json.loads(store.read_text())
+            self.assertEqual(sorted(e["integrationID"] for e in after),["opencode","openrouter"])
+            self.assertEqual(sorted(e["id"] for e in after),["opencode:1","openrouter:1"])  # la vieja opencode:old salió por logout
+            self.assertNotIn("fixture-groq-secret",store.read_text())
+            self.assertNotIn("STALE-OLD-KEY",store.read_text())
+            # legado auth.json symlink en el perfil: fail-closed, objetivo intacto
+            state2=d/"state2"; _derived=state2/"control-center"/"opencode-profile"/"data"/"opencode"; _derived.mkdir(parents=True)
+            _target=d/"target-auth.json"; _target.write_text("ORIGINAL-SENTINEL")
             (_derived/"auth.json").symlink_to(_target)
+            script2=d/"prov2.mts"
+            script2.write_text(f'import {{prepareFactoryOpenCodeEnvironment}} from {json.dumps(str(ROOT.parent/"control-center"/"src"/"api"/"opencode-environment.ts"))};\nawait prepareFactoryOpenCodeEnvironment({json.dumps(str(state2))},{{opencodeExecutable:{json.dumps(str(fake))}}});\n')
             r2=subprocess.run([str(tsx),str(script2)],env=env,capture_output=True,text=True,timeout=120,cwd=str(ROOT.parent/"control-center"))
             self.assertNotEqual(r2.returncode,0)
             self.assertEqual(_target.read_text(),"ORIGINAL-SENTINEL")

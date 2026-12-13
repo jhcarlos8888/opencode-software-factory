@@ -76,3 +76,35 @@ export function buildOpenCodePermissionRules(
   }
   return rules;
 }
+
+/**
+ * Reglas SOLO para los servidores `serve` nativos del delegate/audit, que se
+ * lanzan SIN el MCP factory_filesystem adjunto (ese adjunto existe únicamente
+ * en el runtime del control-center). Con las reglas focused (deny * + solo
+ * factory_filesystem_*) la sesión quedaba sin ninguna herramienta usable:
+ * el modelo no podía leer ni siquiera con las nativas y los turnos reales
+ * morían (vacío / free-limit del proveedor) — defecto reproducido en la
+ * aceptación §2. Aquí se permite la disciplina nativa de solo lectura
+ * (read/glob/grep/list) con denegación explícita de rutas sensibles y de
+ * toda mutación/ejecución/delegación; el sandbox bwrap de solo lectura sigue
+ * siendo la frontera primaria cuando hay grant.
+ */
+export function buildNativeReadOnlyPermissionRules(): OpenCodePermissionRule[] {
+  const rules: OpenCodePermissionRule[] = [
+    { action: "*", resource: "*", effect: "deny" },
+    { action: "skill", resource: "*", effect: "allow" },
+    { action: "read", resource: "*", effect: "allow" },
+    { action: "glob", resource: "*", effect: "allow" },
+    { action: "grep", resource: "*", effect: "allow" },
+    { action: "list", resource: "*", effect: "allow" }
+  ];
+  for (const resource of OPENCODE_SENSITIVE_PATH_GLOBS) {
+    for (const action of ["read", "glob", "grep", "list", "edit", "write", "patch"]) {
+      rules.push({ action, resource, effect: "deny" });
+    }
+  }
+  for (const action of ["edit", "write", "patch", "shell", "subagent", "task", "external_directory", "lsp"]) {
+    rules.push({ action, resource: "*", effect: "deny" });
+  }
+  return rules;
+}

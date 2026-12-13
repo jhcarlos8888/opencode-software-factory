@@ -2,6 +2,8 @@ import { delimiter, dirname, join, resolve } from "node:path";
 import { lstatSync, realpathSync, accessSync, constants } from "node:fs";
 import { homedir } from "node:os";
 import { mkdir, lstat, realpath, chmod, readFile, writeFile, rename, unlink } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { createServer } from "node:net";
 
 /** Keep Node, OpenCode and the user's toolchain available to shell subprocesses. */
 export function buildOpenCodeChildPath(
@@ -30,7 +32,7 @@ export function appendInstalledBunPath(path: string | undefined, home = homedir(
 /** Use a factory-owned OpenCode database and service state, never the CLI DB.
  * Keep existing config discovery; provider authentication is explicitly
  * provisioned into this profile via the native auth import command. */
-export async function prepareFactoryOpenCodeEnvironment(stateRoot: string): Promise<Record<string, string>> {
+export async function prepareFactoryOpenCodeEnvironment(stateRoot: string, opts?: { opencodeExecutable?: string }): Promise<Record<string, string>> {
   const root = resolve(stateRoot, "control-center", "opencode-profile");
   await mkdir(root, { recursive: true, mode: 0o700 });
   async function privateDirectory(path: string) {
@@ -63,65 +65,110 @@ export async function prepareFactoryOpenCodeEnvironment(stateRoot: string): Prom
       throw new Error("Base aislada de OpenCode no segura: " + path);
     if (info) await chmod(path, 0o600);
   }
-  // Cierre contingencias §2 + aceptación §1: aprovisionar en el perfil
-  // aislado SOLO las entradas de autenticación del ejecutor (formato oficial
-  // de OpenCode: auth.json) de los proveedores en la lista permitida por el
-  // operador (FACTORY_OPENCODE_AUTH_PROVIDERS; defecto: rutas ejecutoras
-  // verificadas opencode-go/opencode + openrouter), copiadas desde el almacén
-  // del anfitrión. Reglas duras (corrección aceptación):
-  //  · El archivo del perfil queda EXACTAMENTE con el conjunto permitido
-  //    presente en el anfitrión: entradas retiradas (del anfitrión o de la
-  //    lista) NO se conservan (sin mezcla con el archivo previo).
-  //  · Validación fail-closed del destino: si existe y es enlace simbólico,
-  //    no es archivo regular, tiene otro propietario o más de un enlace
-  //    duro ⇒ se ABORTA (jamás se sigue un enlace ni se sobrescribe lo ajeno).
-  //  · Escritura segura: temporal 0600 en el mismo directorio validado +
-  //    rename atómico; el directorio del perfil ya fue validado (700/propio).
-  //  · El almacén anfitrión se lee solo si es archivo regular no-enlace del
-  //    propio usuario; los valores jamás se registran ni se devuelven.
+  // Aceptación §1/§2: las credenciales del ejecutor NO viven en auth.json
+  // (OpenCode v2 las guarda en su BD); el mecanismo oficial es
+  // `opencode auth export/import`. Este prepare solo retira el legado
+  // auth.json si existiera (validado: enlace/propietario/tipo ⇒ aborta;
+  // jamás se conserva porque el ejecutor ya no lo usa y retendría secretos
+  // retirados). El aprovisionamiento real ocurre en
+  // provisionOpenCodeAuth cuando el llamador pasa opencodeExecutable.
   {
-    const allow = new Set((process.env.FACTORY_OPENCODE_AUTH_PROVIDERS ?? "opencode-go,opencode,openrouter")
-      .split(",").map((s) => s.trim()).filter(Boolean));
+    const legacyAuthPath = join(root, "data", "opencode", "auth.json");
     const uid = typeof process.getuid === "function" ? process.getuid() : null;
-    const unsafe = (info: Awaited<ReturnType<typeof lstat>>): boolean =>
-      info.isSymbolicLink() || !info.isFile() || info.nlink !== 1 || (uid !== null && info.uid !== uid);
-    let picked: Record<string, unknown> = {};
-    if (allow.size) {
-      const hostData = process.env.XDG_DATA_HOME && process.env.XDG_DATA_HOME !== env.XDG_DATA_HOME
-        ? process.env.XDG_DATA_HOME : join(homedir(), ".local", "share");
-      const hostAuthPath = join(hostData, "opencode", "auth.json");
-      try {
-        const hinfo = await lstat(hostAuthPath);
-        if (!hinfo.isSymbolicLink() && hinfo.isFile() && (uid === null || hinfo.uid === uid)) {
-          const hostAuth: unknown = JSON.parse(await readFile(hostAuthPath, "utf8"));
-          if (hostAuth && typeof hostAuth === "object" && !Array.isArray(hostAuth)) {
-            for (const [provider, entry] of Object.entries(hostAuth as Record<string, unknown>)) {
-              if (allow.has(provider) && entry && typeof entry === "object") picked[provider] = entry;
-            }
-          }
-        }
-      } catch { picked = {}; /* sin almacén anfitrión legible/seguro: conjunto vacío honesto */ }
-    }
-    const profileAuthPath = join(root, "data", "opencode", "auth.json");
-    const pinfo = await lstat(profileAuthPath).catch((error: NodeJS.ErrnoException) => {
+    const linfo = await lstat(legacyAuthPath).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") return null;
       throw error;
     });
-    if (pinfo && unsafe(pinfo)) {
-      throw new Error("auth.json del perfil OpenCode no seguro (enlace/propietario/tipo): " + profileAuthPath);
+    if (linfo) {
+      if (linfo.isSymbolicLink() || !linfo.isFile() || linfo.nlink !== 1 || (uid !== null && linfo.uid !== uid)) {
+        throw new Error("auth.json heredado del perfil OpenCode no seguro (enlace/propietario/tipo): " + legacyAuthPath);
+      }
+      await unlink(legacyAuthPath);
     }
-    if (Object.keys(picked).length) {
-      const tmpPath = profileAuthPath + ".tmp-" + process.pid;
-      await writeFile(tmpPath, JSON.stringify(picked), { mode: 0o600, flag: "wx" });
-      await rename(tmpPath, profileAuthPath);
-      await chmod(profileAuthPath, 0o600);
-    } else if (pinfo) {
-      await unlink(profileAuthPath); // nada permitido presente: no conservar credenciales retiradas
-    }
+  }
+  if (opts?.opencodeExecutable) {
+    await provisionOpenCodeAuth(opts.opencodeExecutable, env).catch(() => []);
   }
   return env;
 }
 
+
+/**
+ * Aprovisiona credenciales en el perfil aislado por el mecanismo OFICIAL del
+ * ejecutor (`opencode auth export` en el anfitrión → filtrar por la lista
+ * permitida FACTORY_OPENCODE_AUTH_PROVIDERS → `opencode auth import` en el
+ * perfil), y retira del perfil toda credencial fuera del conjunto vigente
+ * (`auth logout`): las retiradas jamás se conservan. Los valores viajan solo
+ * en memoria entre ambos procesos hijos; nunca se registran ni devuelven.
+ * Sin binario/almacén legible es un no-op honesto (el ejecutor fallará por
+ * candidato y la contingencia FAMR avanzará). Devuelve los proveedores
+ * importados (nombres, jamás valores).
+ */
+export async function provisionOpenCodeAuth(executable: string, profileEnv: Record<string, string>): Promise<string[]> {
+  const allow = new Set((process.env.FACTORY_OPENCODE_AUTH_PROVIDERS ?? "opencode-go,opencode,openrouter")
+    .split(",").map((part) => part.trim()).filter(Boolean));
+  if (!allow.size) return [];
+  const hostEnv: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]) {
+    if (hostEnv[key] && profileEnv[key] && hostEnv[key] === profileEnv[key]) delete hostEnv[key];
+  }
+  const runAuth = (args: string[], env: NodeJS.ProcessEnv, input?: string): Promise<string> =>
+    new Promise((resolveRun, rejectRun) => {
+      const child = spawn(executable, args, { env, timeout: 30000 });
+      let out = "";
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk: string) => { out += chunk; if (out.length > 8 * 1024 * 1024) child.kill(); });
+      child.stderr.on("data", () => { /* jamás se propagan salidas con credenciales */ });
+      child.on("error", rejectRun);
+      child.on("close", (code: number | null) => {
+        if (code === 0) resolveRun(out);
+        else rejectRun(new Error("auth " + args[0] + " rc=" + String(code)));
+      });
+      if (input !== undefined) child.stdin.end(input); else child.stdin.end();
+    });
+  let exported: unknown;
+  try {
+    exported = JSON.parse(await runAuth(["auth", "export"], hostEnv));
+  } catch { return []; }
+  if (!Array.isArray(exported)) return [];
+  const isEntry = (value: unknown): value is Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value);
+  const picked = exported.filter((entry) => isEntry(entry) && allow.has(String(entry.integrationID ?? "")));
+  const profileFullEnv: NodeJS.ProcessEnv = { ...hostEnv, ...profileEnv };
+  // El perfil aislado comparte el puerto del servicio gestionado con el
+  // anfitrión: sin puerto propio, `auth import/export` intentan arrancar el
+  // servicio en el puerto ocupado y fallan. Se fija un puerto efímero libre
+  // SOLO en la configuración del perfil (service set port); best-effort.
+  try {
+    const freePort = await new Promise<number>((resolvePort, rejectPort) => {
+      const probe = createServer();
+      probe.once("error", rejectPort);
+      probe.listen(0, "127.0.0.1", () => {
+        const address = probe.address();
+        probe.close(() => (typeof address === "object" && address ? resolvePort(address.port) : rejectPort(new Error("sin puerto libre"))));
+      });
+    });
+    await runAuth(["service", "set", "port", String(freePort)], profileFullEnv);
+  } catch { /* sin puerto propio, los auth del perfil fallarán honestamente */ }
+  if (picked.length) {
+    try { await runAuth(["auth", "import"], profileFullEnv, JSON.stringify(picked)); } catch { return []; }
+  }
+  try {
+    const profileExported: unknown = JSON.parse(await runAuth(["auth", "export"], profileFullEnv));
+    if (Array.isArray(profileExported)) {
+      const keepIds = new Set(picked.map((entry) => String(entry.id ?? "")));
+      for (const entry of profileExported) {
+        if (!isEntry(entry)) continue;
+        const integration = String(entry.integrationID ?? "");
+        const id = String(entry.id ?? "");
+        if (!allow.has(integration) || !keepIds.has(id)) {
+          try { await runAuth(["auth", "logout", integration, id], profileFullEnv); } catch { /* retirada best-effort sin valores */ }
+        }
+      }
+    }
+  } catch { /* sin lectura del perfil: nada que retirar */ }
+  return [...new Set(picked.map((entry) => String(entry.integrationID)))];
+}
 
 export function factoryOpenCodeDatabasePath(stateRoot = process.env.FACTORY_STATE_DIR ?? join(homedir(), ".local", "state", "opencode-software-factory")): string {
   return resolve(stateRoot, "control-center", "opencode-profile", "data", "opencode", "opencode.db");

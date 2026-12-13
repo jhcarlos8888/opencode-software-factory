@@ -36,7 +36,7 @@ const explicitStateDir=_nativeState.dir;
 const explicitReal=_nativeState.dir;
 const {getExecutionSnapshot,listAssignments,addExecutionEvent,updateExecutionAgent,getFactoryDatabase}=await import("../../control-center/src/api/database.js");
 const {redactSecrets}=await import("../../control-center/src/api/redaction.js");
-const {buildOpenCodePermissionRules}=await import("../../control-center/src/api/opencode-permissions.js");
+const {buildOpenCodePermissionRules,buildNativeReadOnlyPermissionRules}=await import("../../control-center/src/api/opencode-permissions.js");
 const {prepareFactoryOpenCodeEnvironment,factoryOpenCodeDatabasePath}=await import("../../control-center/src/api/opencode-environment.js");
 const {extractCanonicalOpenCodeAssistantText}=await import("../../control-center/src/api/orchestration.js");
 const {validateOpenCodeTurnResult}=await import("../../control-center/src/api/opencode-turn-result.js");
@@ -465,7 +465,7 @@ async function call(name:unknown,a:unknown){
     return {runId,agentId,blocked:true,reason,authorizesExecution:false};
    }
    // La reserva por candidato se hace en el bucle de selección (§2).
-   engineChildEnv=await prepareFactoryOpenCodeEnvironment(explicitReal);
+   engineChildEnv=await prepareFactoryOpenCodeEnvironment(explicitReal,engineMode==="real"&&engineBinary?{opencodeExecutable:engineBinary}:undefined);
   }else{
    // Ruta de simulación (pruebas controladas): nunca ejecuta el motor real.
    const enabled=process.env.FACTORY_NATIVE_OPENCODE_ENABLED==="1";
@@ -586,7 +586,7 @@ async function call(name:unknown,a:unknown){
    if(!infoOk)throw Error("El servidor OpenCode controlado no respondió /api/info: "+String(lastInfoError??"sin detalle"));
    const slash=modelId.indexOf("/");
    if(slash<=0||slash===modelId.length-1)throw Error("El identificador "+modelId+" no tiene formato proveedor/modelo.");
-   const session=await req("POST","/api/session",{title:"Factory native · "+agentId,agent:agentId,model:{providerID:modelId.slice(0,slash),id:modelId.slice(slash+1)},location:{directory:process.cwd()},permissions:buildOpenCodePermissionRules("read-only",true,true)});
+   const session=await req("POST","/api/session",{title:"Factory native · "+agentId,agent:agentId,model:{providerID:modelId.slice(0,slash),id:modelId.slice(slash+1)},location:{directory:process.cwd()},permissions:buildNativeReadOnlyPermissionRules()});
    const sessionData=session&&typeof session==="object"&&(session as {data?:unknown}).data&&typeof (session as {data?:unknown}).data==="object"?(session as {data:Record<string,unknown>}).data:(session??{}) as Record<string,unknown>;
    sessionId=String(sessionData.id??"");
    if(!sessionId)throw Error("OpenCode creó una sesión sin identificador; no se persiste una ejecución sin identidad.");

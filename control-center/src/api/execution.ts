@@ -192,7 +192,7 @@ async function freePort(): Promise<number> {
 }
 
 async function startOpenCodeRuntime(projectPath: string, factoryRoot: string, runId: string, sourceOnly = false, focusedPaths?: readonly string[]): Promise<OpenCodeRuntime> {
-  const isolatedEnv = await prepareFactoryOpenCodeEnvironment(process.env.FACTORY_STATE_DIR ?? join(homedir(), ".local", "state", "opencode-software-factory"));
+  const isolatedEnv = await prepareFactoryOpenCodeEnvironment(process.env.FACTORY_STATE_DIR ?? join(homedir(), ".local", "state", "opencode-software-factory"), { opencodeExecutable: opencodeBinary });
   let configPath = join(factoryRoot, "opencode.json");
   let privateConfigDir: string | null = null;
   if (sourceOnly) {

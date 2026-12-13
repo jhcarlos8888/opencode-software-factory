@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildOpenCodePermissionRules, type OpenCodePermissionProfile } from "./opencode-permissions.js";
+import { buildOpenCodePermissionRules, buildNativeReadOnlyPermissionRules, type OpenCodePermissionProfile } from "./opencode-permissions.js";
 
 function finalRule(profile: OpenCodePermissionProfile, action: string, resource = "*") {
   const rules = buildOpenCodePermissionRules(profile).filter((rule) =>
@@ -62,4 +62,18 @@ test("source-only audit uses a closed allowlist instead of asking about external
     "opencode_read_mcp_resource", "webfetch", "rea_query", "playwright_browser_click", "execute"]) {
     assert.equal(allowed.includes(action), false, action);
   }
+});
+
+test("native delegate read-only rules allow builtin reading but deny mutation and sensitive paths", () => {
+  const rules = buildNativeReadOnlyPermissionRules();
+  const final = (action: string, resource = "*") =>
+    rules.filter((rule) => rule.action === action && rule.resource === resource).at(-1)?.effect;
+  assert.equal(final("*"), "deny");
+  for (const action of ["read", "glob", "grep", "list", "skill"]) assert.equal(final(action), "allow", action);
+  for (const action of ["edit", "write", "patch", "shell", "subagent", "external_directory", "lsp"]) {
+    assert.equal(final(action), "deny", action);
+  }
+  assert.equal(final("read", "**/.env*"), "deny");
+  assert.equal(final("read", "**/credentials/**"), "deny");
+  assert.equal(final("grep", "**/.ssh/**"), "deny");
 });
