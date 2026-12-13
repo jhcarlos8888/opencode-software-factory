@@ -119,7 +119,7 @@ export function routerReserve(dbPath:string,decisionId:number,threadId:string,ag
 /** Orden de contingencia por defecto (§2): OpenCode Go → OpenCode Free →
  *  otros proveedores gratuitos autorizados → local → suscripción resto → otros. */
 export function providerGroupOrder(providerId:string,kind:string):number{
- if(providerId==="opencode-go")return 0;
+ if(providerId==="opencode-go"||providerId==="opencode-go-claude")return 0; // Go vía OpenCode (0) y Go vía Anthropic de Claude Code (0): misma suscripción, dos protocolos oficiales.
  if(providerId==="opencode")return 1;
  if(kind==="free")return 2;
  if(kind==="local")return 3;

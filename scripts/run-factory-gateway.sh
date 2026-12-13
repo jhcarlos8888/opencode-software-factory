@@ -34,6 +34,7 @@ declare -A _KEY_FOR_PROVIDER=(
   [groq]=GROQ_API_KEY
   [nvidia]=NVIDIA_API_KEY
   [opencode-go]=OPENCODE_GO_API_KEY
+  [opencode-go-claude]=OPENCODE_GO_API_KEY
 )
 declare -A _ALLOWED_NAMES=(
   [OPENROUTER_API_KEY]=1 [GROQ_API_KEY]=1 [NVIDIA_API_KEY]=1
@@ -88,6 +89,20 @@ else
   echo "AVISO: sin archivo de secretos en $SECRETS_FILE; el gateway fallará cerrado al upstream." >&2
 fi
 
+# Ruta Claude→Go (opencode-go-claude): si la clave Go no está en el archivo
+# de secretos ni en el entorno, se toma SOLO para este proceso desde el
+# ANTHROPIC_AUTH_TOKEN que el operador ya configuró para Claude Code en
+# ~/.claude/settings.json (jamás se escribe en estado, logs ni repo).
+if [[ -n "${_INJECT[OPENCODE_GO_API_KEY]:-}" && -z "${OPENCODE_GO_API_KEY:-}" && -f "$HOME/.claude/settings.json" ]]; then
+  _go_tok="$(python3 -c 'import json,sys
+try:
+    e=json.load(open("'$HOME'/.claude/settings.json")).get("env",{})
+    sys.stdout.write(e.get("ANTHROPIC_AUTH_TOKEN") or e.get("ANTHROPIC_API_KEY") or "")
+except Exception: pass' 2>/dev/null || true)"
+  if [[ -n "$_go_tok" ]]; then export OPENCODE_GO_API_KEY="$_go_tok"; LOADED_NAMES+=("OPENCODE_GO_API_KEY(desde settings de Claude Code, solo proceso)"); fi
+  unset _go_tok
+fi
+
 if [[ "${FACTORY_GATEWAY_DRY_RUN:-}" == "1" ]]; then
   echo "DRY-RUN OK: variables inyectadas (solo nombres): ${LOADED_NAMES[*]:-(ninguna)}${LOADED_LMSTUDIO:+ FACTORY_GATEWAY_UPSTREAM_LMSTUDIO(loopback,sin-clave)}"
   exit 0
@@ -101,16 +116,26 @@ export FACTORY_GATEWAY_UPSTREAM_OPENROUTER="${FACTORY_GATEWAY_UPSTREAM_OPENROUTE
 export FACTORY_GATEWAY_PROTOCOL_OPENROUTER="${FACTORY_GATEWAY_PROTOCOL_OPENROUTER:-anthropic}"
 export FACTORY_GATEWAY_PROTOCOL_LMSTUDIO="${FACTORY_GATEWAY_PROTOCOL_LMSTUDIO:-openai}"
 export FACTORY_GATEWAY_KEYENV_OPENROUTER="${FACTORY_GATEWAY_KEYENV_OPENROUTER:-OPENROUTER_API_KEY}"
+# Go vía endpoint Anthropic oficial (ruta Claude Code): mismo plan Go, protocolo anthropic.
+export FACTORY_GATEWAY_UPSTREAM_OPENCODE_GO_CLAUDE="${FACTORY_GATEWAY_UPSTREAM_OPENCODE_GO_CLAUDE:-https://opencode.ai/inference/go/anthropic}"
+export FACTORY_GATEWAY_PROTOCOL_OPENCODE_GO_CLAUDE="${FACTORY_GATEWAY_PROTOCOL_OPENCODE_GO_CLAUDE:-anthropic}"
+export FACTORY_GATEWAY_KEYENV_OPENCODE_GO_CLAUDE="${FACTORY_GATEWAY_KEYENV_OPENCODE_GO_CLAUDE:-OPENCODE_GO_API_KEY}"
+export FACTORY_GATEWAY_KEYENV_GROQ="${FACTORY_GATEWAY_KEYENV_GROQ:-GROQ_API_KEY}"
+export FACTORY_GATEWAY_KEYENV_NVIDIA="${FACTORY_GATEWAY_KEYENV_NVIDIA:-NVIDIA_API_KEY}"
+export FACTORY_GATEWAY_UPSTREAM_GROQ="${FACTORY_GATEWAY_UPSTREAM_GROQ:-https://api.groq.com/openai/v1}"
+export FACTORY_GATEWAY_PROTOCOL_GROQ="${FACTORY_GATEWAY_PROTOCOL_GROQ:-openai}"
+export FACTORY_GATEWAY_UPSTREAM_NVIDIA="${FACTORY_GATEWAY_UPSTREAM_NVIDIA:-https://integrate.api.nvidia.com/v1}"
+export FACTORY_GATEWAY_PROTOCOL_NVIDIA="${FACTORY_GATEWAY_PROTOCOL_NVIDIA:-openai}"
 if [[ -z "${FACTORY_GATEWAY_MODELS:-}" ]]; then
   # Mixto por defecto cuando se piden ambos proveedores (sin esta rama, el
   # conjunto mixto quedaba limitado en silencio al modelo de OpenRouter).
-  if [[ "$PROVIDERS_CSV" == *"lmstudio"* && "$PROVIDERS_CSV" == *"openrouter"* ]]; then
-    export FACTORY_GATEWAY_MODELS="openrouter/meta/muse-ember-1.1:free,lmstudio/qwen3-coder-30b-a3b-instruct-q4km-autoround"
-  elif [[ "$PROVIDERS_CSV" == *"lmstudio"* ]]; then
-    export FACTORY_GATEWAY_MODELS="lmstudio/qwen3-coder-30b-a3b-instruct-q4km-autoround"
-  else
-    export FACTORY_GATEWAY_MODELS="openrouter/meta/muse-ember-1.1:free"
-  fi
+  _models=""
+  [[ "$PROVIDERS_CSV" == *"opencode-go-claude"* ]] && _models="opencode-go-claude/deepseek-v4.1-flash,opencode-go-claude/glm-5.3-flash,opencode-go-claude/mimo-v2.6-flash,opencode-go-claude/muse-ember-1.1-free"
+  [[ "$PROVIDERS_CSV" == *"openrouter"* ]] && _models="${_models:+$_models,}openrouter/meta/muse-ember-1.1:free"
+  [[ "$PROVIDERS_CSV" == *"groq"* ]] && _models="${_models:+$_models,}groq/openai/gpt-oss-20b,groq/openai/gpt-oss-120b"
+  [[ "$PROVIDERS_CSV" == *"nvidia"* ]] && _models="${_models:+$_models,}nvidia/z-ai/glm-5.3-flash"
+  [[ "$PROVIDERS_CSV" == *"lmstudio"* ]] && _models="${_models:+$_models,}lmstudio/qwen3-coder-30b-a3b-instruct-q4km-autoround"
+  export FACTORY_GATEWAY_MODELS="${_models:-openrouter/meta/muse-ember-1.1:free}"
 fi
 export FACTORY_GATEWAY_PORT="${FACTORY_GATEWAY_PORT:-0}"
 

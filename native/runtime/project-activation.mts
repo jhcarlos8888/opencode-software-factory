@@ -31,7 +31,7 @@ export interface ProjectActivation{canonicalRoot:string;displayPath:string;profi
 const DDL=`CREATE TABLE IF NOT EXISTS factory_project_activations(
  canonical_root TEXT PRIMARY KEY,
  display_path TEXT NOT NULL,
- profile TEXT NOT NULL DEFAULT 'balanced',
+ profile TEXT NOT NULL DEFAULT 'economic',
  active INTEGER NOT NULL DEFAULT 1,
  created_at TEXT NOT NULL,
  updated_at TEXT NOT NULL
@@ -185,7 +185,7 @@ export function deactivateProject(projectDir:string):ProjectActivation{
     const ts=nowIso();
     db.prepare(`INSERT INTO factory_project_activations (canonical_root,display_path,profile,active,created_at,updated_at) VALUES (?,?,?,?,?,?)
       ON CONFLICT(canonical_root) DO UPDATE SET active=0,updated_at=excluded.updated_at`)
-      .run(root,root,prev?.profile??"balanced",0,prev?.createdAt??ts,ts);
+      .run(root,root,prev?.profile??"economic",0,prev?.createdAt??ts,ts);
     return readRow(db,root)!;
   }finally{db.close();}
 }
@@ -199,7 +199,7 @@ if(cmd&&isMain){
   const project=argVal("--project")??process.env.CLAUDE_PROJECT_DIR??process.cwd();
   try{
     if(cmd==="activate"){
-      const profile=argVal("--profile")??"balanced";
+      const profile=argVal("--profile")??"economic";
       const a=activateProject(project,profile);
       console.log(JSON.stringify({ok:true,activated:true,canonicalRoot:a.canonicalRoot,profile:a.profile,note:"activación persistida (idempotente); preferencias conservadas al desactivar"}));
     }else if(cmd==="deactivate"){
