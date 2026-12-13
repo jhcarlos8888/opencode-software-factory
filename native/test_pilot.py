@@ -763,6 +763,22 @@ class Pilot(unittest.TestCase):
             self.assertIn("solicitudes gateway con consumo malformado desconocido=0",detail,detail)
             budget_det=[c["detail"] for c in cert["checks"] if c["criterion"]=="presupuesto_dentro_del_tope"][0]
             self.assertNotIn("presupuesto_dentro_del_tope",cert["failedCriteria"],budget_det)
+            # RC6 cierre §1: el certificador DISTINGUE enlace ausente e
+            # inválido de enlace válido (no basta id no nulo existente)
+            db=sqlite3.connect(dbp)
+            victim=db.execute("SELECT instance_id,famr_decision_id FROM security_audit_invocations WHERE run_id=? AND outcome='succeeded' AND famr_decision_id IS NOT NULL LIMIT 1",(run_id,)).fetchone()
+            self.assertIsNotNone(victim,"sin invocación efectiva enlazada que mutilar")
+            db.execute("UPDATE security_audit_invocations SET famr_decision_id=NULL WHERE instance_id=?",(victim[0],)); db.commit(); db.close()
+            cert_missing=body(rpc("audit.mjs",[tool(1,"evaluate_certification",{"runId":run_id})],fixture,env)[0])
+            self.assertIn("identidad_invocaciones",cert_missing["failedCriteria"],str(cert_missing["failedCriteria"]))
+            det_missing=[c["detail"] for c in cert_missing["checks"] if c["criterion"]=="identidad_invocaciones"][0]
+            self.assertIn("sin enlace FAMR=1",det_missing,det_missing)
+            db=sqlite3.connect(dbp); db.execute("UPDATE security_audit_invocations SET famr_decision_id=999999999 WHERE instance_id=?",(victim[0],)); db.commit(); db.close()
+            cert_dangling=body(rpc("audit.mjs",[tool(1,"evaluate_certification",{"runId":run_id})],fixture,env)[0])
+            self.assertIn("identidad_invocaciones",cert_dangling["failedCriteria"],str(cert_dangling["failedCriteria"]))
+            db=sqlite3.connect(dbp); db.execute("UPDATE security_audit_invocations SET famr_decision_id=? WHERE instance_id=?",(victim[1],victim[0])); db.commit(); db.close()
+            cert_restored=body(rpc("audit.mjs",[tool(1,"evaluate_certification",{"runId":run_id})],fixture,env)[0])
+            self.assertNotIn("identidad_invocaciones",cert_restored["failedCriteria"],str(cert_restored["failedCriteria"]))
             # Remediar VINCULADO (Misión X §4): el ciclo opera sobre el run
             # reanudado y su fingerprint confirmado — mismo linaje de
             # evidencia, sin auditoría nueva separada — y la recertificación
@@ -793,6 +809,9 @@ class Pilot(unittest.TestCase):
         class Up(BaseHTTPRequestHandler):
             def log_message(self,*a): pass
             def do_POST(self):
+                try: self._handle_post()
+                except (BrokenPipeError,ConnectionResetError): pass
+            def _handle_post(self):
                 raw=self.rfile.read(int(self.headers.get("content-length",0)))
                 try: b=json.loads(raw)
                 except Exception: b={}
@@ -811,7 +830,9 @@ class Pilot(unittest.TestCase):
                     self.connection.close(); return
                 self.send_response(200);self.send_header("content-type","application/json");self.end_headers()
                 self.wfile.write(json.dumps({"id":"msg_x","type":"message","role":"assistant","model":mid,"content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}).encode())
-        stub=ThreadingHTTPServer(("127.0.0.1",0),Up); stub.daemon_threads=True
+        class QuietSrv(ThreadingHTTPServer):
+            def handle_error(self,request,client_address): pass
+        stub=QuietSrv(("127.0.0.1",0),Up); stub.daemon_threads=True
         threading.Thread(target=stub.serve_forever,daemon=True).start()
         with tempfile.TemporaryDirectory() as d:
             state,project,db,rid,_call=self._seed_claude_run(d,exact="openrouter/m-a",agents=("architect",))
@@ -836,7 +857,9 @@ class Pilot(unittest.TestCase):
             gw=subprocess.Popen(["node",str(PLUGIN/"runtime"/"gateway.mjs")],env=genv,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,cwd=str(project))
             try:
                 port=None
-                for line in gw.stdout:
+                while gw.stdout is not None:
+                    line=gw.stdout.readline()
+                    if not line: break
                     try:
                         j=json.loads(line)
                         if j.get("gateway")=="factory-anthropic-messages": port=j["port"]; break
@@ -857,7 +880,10 @@ class Pilot(unittest.TestCase):
                     conn.request("POST","/v1/messages",body=payload,headers={"content-type":"application/json","authorization":f"Bearer {token}","x-api-key":token,"anthropic-version":"2023-06-01"})
                     if abort_after is not None:
                         time.sleep(abort_after); conn.close(); return None
-                    resp=conn.getresponse(); data=resp.read(); conn.close(); return resp.status,data
+                    resp=conn.getresponse()
+                    try: data=resp.read(); status=resp.status
+                    finally: resp.close(); conn.close()
+                    return status,data
                 def clear_cooldowns():
                     cc=sqlite3.connect(db); cc.execute("DELETE FROM router_provider_cooldowns"); cc.commit(); cc.close()
                 # 1) Cadena completa de rechazos verificables (401/404/401):
@@ -871,10 +897,25 @@ class Pilot(unittest.TestCase):
                 # 2) Reanudación posterior: la liberación no envenena la credencial
                 behavior["m-a"]=("ok",); st,data=call_gw(); self.assertEqual(st,200)
                 state2,cons2=last_reservation(); self.assertEqual(state2,"settled"); self.assertEqual(json.loads(cons2)["inputTokens"]+json.loads(cons2)["outputTokens"],15)
-                # 3) 429 ambiguo → éxito en contingencia: liquidación conocida del éxito y cooldown registrado
+                # 2b) Rechazo PROBADO (401) → éxito: la incertidumbre no existe;
+                # liquidación conocida del éxito. El enlace credencial→decisión
+                # auténtica (RC6 §1) resuelve a ESTA decisión del gateway.
+                behavior.update({"m-a":("status",401),"m-g":("ok",)}); calls.clear()
+                st,_=call_gw(); self.assertEqual(st,200); self.assertEqual(calls,["m-a","m-g"])
+                state2b,cons2b=last_reservation(); self.assertEqual(state2b,"settled"); self.assertEqual(json.loads(cons2b)["inputTokens"],10)
+                cc=sqlite3.connect(db); last_dec=cc.execute("SELECT MAX(id) FROM router_decisions").fetchone()[0]; cc.close()
+                cred_prefix=_hl.sha256(token.encode()).hexdigest()[:12]
+                link=subprocess.run([str(ROOT.parent/"control-center"/"node_modules"/".bin"/"tsx"),"-e",f"import {{gatewayCredentialDecisionLink}} from {json.dumps(str(ROOT/'runtime'/'router-guard.mts'))};console.log(gatewayCredentialDecisionLink({json.dumps(str(db))},{json.dumps(cred_prefix)},'groq/m-g'))"],capture_output=True,text=True,timeout=60)
+                self.assertEqual(link.stdout.strip(),str(last_dec),link.stderr[:300])
+                # 3) 429 ambiguo → éxito en contingencia (RC6 §2): la respuesta se
+                # entrega, pero el intento ambiguo previo deja consumo DESCONOCIDO:
+                # la reserva NO se liquida como conocida con el solo éxito.
                 behavior.update({"m-a":("status",429),"m-g":("ok",)}); calls.clear()
                 st,_=call_gw(); self.assertEqual(st,200); self.assertEqual(calls,["m-a","m-g"])
-                state3,cons3=last_reservation(); self.assertEqual(state3,"settled"); self.assertEqual(json.loads(cons3)["inputTokens"],10)
+                state3,cons3=last_reservation(); self.assertEqual(state3,"settled_unknown",str((state3,cons3)))
+                cc=sqlite3.connect(db); att3=cc.execute("SELECT error_kind,consumption_json FROM router_attempts WHERE decision_id=(SELECT MAX(id) FROM router_decisions) ORDER BY id").fetchall(); cc.close()
+                self.assertEqual([a[0] for a in att3],["http_429","success"],str(att3))
+                self.assertTrue(json.loads(att3[1][1])["priorAmbiguousConsumption"],str(att3))
                 cc=sqlite3.connect(db); cd=cc.execute("SELECT COUNT(*) FROM router_provider_cooldowns WHERE provider_id='openrouter'").fetchone()[0]; cc.close()
                 self.assertGreater(cd,0); clear_cooldowns()
                 # 4) Error ambiguo (500): settled_unknown y SIN repetir en el fallback
@@ -900,8 +941,12 @@ class Pilot(unittest.TestCase):
             finally:
                 gw.terminate()
                 try: gw.wait(timeout=10)
-                except Exception: gw.kill()
-                stub.shutdown()
+                except Exception:
+                    gw.kill()
+                    try: gw.wait(timeout=10)
+                    except Exception: pass
+                if gw.stdout is not None: gw.stdout.close()
+                stub.shutdown(); stub.server_close()
 
     def test_missionX_tokens_by_engine_reconciliation(self):
         # Misión X §1: readExecutionMode devuelve tokensByEngine validado y el
