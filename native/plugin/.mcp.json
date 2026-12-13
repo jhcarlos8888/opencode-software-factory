@@ -65,7 +65,8 @@
       ],
       "env": {
         "GHIDRA_INSTALL_DIR": "/home/jcherre/.ghidra/ghidra_12.1.4_PUBLIC",
-        "JAVA_HOME": "/home/jcherre/.sdkman/candidates/java/21.0.12+1.1-tem"
+        "JAVA_HOME": "/home/jcherre/.sdkman/candidates/java/21.0.12+1.1-tem",
+        "FACTORY_REA_SANDBOX": "1"
       }
     }
   }

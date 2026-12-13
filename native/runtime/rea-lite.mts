@@ -3,7 +3,7 @@ import {createHash} from "node:crypto";
 import {existsSync, lstatSync, readdirSync, realpathSync, rmSync, statSync} from "node:fs";
 import {activeSandboxGrant, buildSandboxCommand, prepareSandboxExecutorRoot, sandboxGrantsPath} from "./sandbox.mjs";
 import {homedir} from "node:os";
-import {isAbsolute, join, relative, resolve, sep} from "node:path";
+import {dirname, isAbsolute, join, relative, resolve, sep} from "node:path";
 import {isSensitiveFilesystemPath} from "../../control-center/src/api/filesystem-guards.js";
 
 // REA-lite (Misión IV §1.1): adaptador MCP ligero PROPIO sobre la CLI oficial
@@ -118,14 +118,24 @@ function runRea(args: string[], timeout: number, signal: AbortSignal): Promise<R
         if (!stateDir) throw fail("FACTORY_REA_SANDBOX=1 exige FACTORY_NATIVE_STATE_DIR con un grant de sandbox vigente para el proyecto (fail-closed).");
         const {grant, reason} = activeSandboxGrant(stateDir, ROOT);
         if (!grant) throw fail("REA sandbox: " + reason + " (fail-closed: REA no se ejecuta).");
+        // MVIII §5: el análisis ESTÁTICO de REA-lite exige grant read-only;
+        // un grant rw jamás se degrada ni se acepta en silencio para esto.
+        if (grant.access !== "ro") throw fail("REA sandbox: el grant vigente es de acceso " + grant.access + "; el análisis estático exige ro (fail-closed).");
         const exeAbs = (() => { const configured = reaExecutable(); if (isAbsolute(configured)) return configured;
           for (const dir of (process.env.PATH ?? "").split(":")) { const cand = join(dir, "rea"); try { if (existsSync(cand)) return cand; } catch {} }
           throw fail("REA sandbox: ejecutable rea no resoluble a ruta absoluta (fail-closed)."); })();
         const executor = prepareSandboxExecutorRoot(stateDir, grant.id);
         sandboxRoot = executor.root;
         const sandboxEnv = {...env, HOME: executor.home, XDG_DATA_HOME: executor.data, XDG_STATE_HOME: executor.state, XDG_CACHE_HOME: executor.cache};
-        const extraRoBinds = [process.env.GHIDRA_INSTALL_DIR, process.env.JAVA_HOME].filter((v): v is string => typeof v === "string" && v.length > 0 && existsSync(v));
-        const spec = buildSandboxCommand({binary: exeAbs, args, projectPath: ROOT, executorRoot: executor.root, grant, env: sandboxEnv, extraRoBinds, forbiddenBindPrefixes: [join(stateDir, "control-center"), sandboxGrantsPath(stateDir), join(stateDir, "sandbox-receipts.jsonl")], unshareNet: true});
+        // El `rea` de nvm es un SYMLINK a lib/node_modules/rea-agents/scripts/
+        // rea.mjs: sin resolverlo, el target queda fuera de los binds y el
+        // exec falla dentro del sandbox. Se ejecuta la ruta real y se enlaza
+        // el paquete completo (sus imports resuelven igual que en el host).
+        let exeReal = exeAbs;
+        try { exeReal = realpathSync(exeAbs); } catch {}
+        const pkgRoot = resolve(dirname(exeReal), "..");
+        const extraRoBinds = [process.env.GHIDRA_INSTALL_DIR, process.env.JAVA_HOME, existsSync(pkgRoot) ? pkgRoot : null].filter((v): v is string => typeof v === "string" && v.length > 0 && existsSync(v));
+        const spec = buildSandboxCommand({binary: exeReal, args, projectPath: ROOT, executorRoot: executor.root, grant, env: sandboxEnv, extraRoBinds, forbiddenBindPrefixes: [join(stateDir, "control-center"), sandboxGrantsPath(stateDir), join(stateDir, "sandbox-receipts.jsonl")], unshareNet: true});
         spawnFile = spec.file; spawnArgs = spec.args; spawnEnv = {}; sandboxed = true;
       } else {
         spawnFile = reaExecutable(); spawnArgs = args; spawnEnv = env;
