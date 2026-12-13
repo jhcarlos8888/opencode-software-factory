@@ -440,6 +440,14 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
  };
  try{
   let lastStatus=502,lastKind="api_error",lastReason="";
+  // Misión X §2: clasificación de consumo por cadena. Solo se LIBERA la
+  // reserva (liquidación conocida en cero) cuando TODOS los intentos fueron
+  // bloqueos locales previos al envío o rechazos upstream que PRUEBAN
+  // ausencia de inferencia (401/403/404 completos, o 400 con error
+  // estructurado del proveedor). Cualquier intento ambiguo (429, 5xx,
+  // timeout, cancelación tras enviar, respuesta parcial, consumo ausente)
+  // contamina la cadena a desconocido: jamás se asume consumo cero.
+  let allProvenNoInference=true;
   for(let idx=0;idx<chain.length;idx++){
    const exact=chain[idx];
    // D: cada alternativa (incl. fallbacks) respeta allowlist y rutas denegadas.
@@ -497,8 +505,10 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
     lastKind=up.status===429?"rate_limit_error":up.status===401||up.status===403?"permission_error":up.status===404?"not_found_error":"api_error";
     await up.body?.cancel().catch(()=>{});
     // 5xx/otros estados ambiguos no prueban ausencia de inferencia.
-    if(![401,403,404,429].includes(up.status)){settle(null);anthropicError(res,502,"api_error","Respuesta upstream ambigua; no se repite la inferencia.");return;}
-    continue; // rechazo explícito de autenticación, modelo o cuota
+    const provenNoInference=[401,403,404].includes(up.status)||(up.status===400&&upstreamError!==undefined);
+    if(up.status===429)allProvenNoInference=false; // 429 jamás se asume cero
+    if(!provenNoInference&&up.status!==429){settle(null);anthropicError(res,502,"api_error","Respuesta upstream ambigua; no se repite la inferencia.");return;}
+    continue; // rechazo explícito verificado (sin inferencia) o 429 (ambiguo, ya clasificado)
    }
    // ÉXITO: a partir de aquí ya no hay failover (stream iniciado o respuesta en curso).
    // E: NO se sobrescribe la decisión histórica; el intento exitoso queda como
@@ -638,7 +648,11 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
    recordAttempt(decisionId,providerId,upstreamModel,"success",200,undefined,{observedModel,identityKnown:true,usageKnown:true,fallbackIndex:idx});
    res.end();return;
   }
-  settle(null);
+  // Misión X §2: cadena agotada. Con prueba suficiente de ausencia total de
+  // inferencia se libera la reserva en cero CONOCIDO; con cualquier duda se
+  // conserva settled_unknown (jamás liberar por ausencia de evidencia).
+  if(allProvenNoInference){settle({inputTokens:0,outputTokens:0});recordAttempt(decisionId,"gateway","none","proven-no-inference-chain",undefined,undefined,{classification:"all-attempts-proven-no-inference"});}
+  else settle(null);
   anthropicError(res,lastStatus,lastKind,"Gateway: ningún upstream autorizado respondió (contingencia agotada)."+(lastReason?` Detalle: ${lastReason}.`:""));
  }catch{
   if(activeAttempt)recordAttempt(decisionId,activeAttempt.providerId,activeAttempt.modelId,clientClosed?"client-cancelled":"response-incomplete",undefined);

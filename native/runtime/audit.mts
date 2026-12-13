@@ -5,7 +5,7 @@ import {join,resolve,dirname} from "node:path";
 import {mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync,readFileSync,existsSync,appendFileSync,chmodSync,statSync,lstatSync,renameSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {spawn,type ChildProcess} from "node:child_process";
-import {createServer as netServer} from "node:net";
+import {createServer as netServer,connect as netConnect} from "node:net";
 import {request as httpRequest} from "node:http";
 import {fileURLToPath} from "node:url";
 import {routerGuard,routerReserve,routerSettle,listFamrCandidates,issueGatewayCredential,revokeGatewayCredential,revokeGatewayCredentialsForRun,gatewayCredentialUsage,type GuardResult} from "./router-guard.mjs";
@@ -60,7 +60,7 @@ const explicitReal=_nativeState.dir;
 const famrDbPath=join(explicitReal,"control-center","control-center.sqlite");
 const {getFactoryDatabase,createExecutionRecords,createWorkThread,updateExecutionRun,updateExecutionAgent,appendExecutionAgent,getExecutionSnapshot,listAssignments}=await import("../../control-center/src/api/database.js");
 const {runSecurityAuditOrchestrator}=await import("../../control-center/src/api/security-audit-orchestrator.js");
-const {getSecurityAuditRun,updateSecurityAuditRunStatus,listSecurityAuditFindings,createSecurityAuditRemediation,transitionSecurityAuditRemediation,recordSecurityAuditInvocation,finishSecurityAuditInvocation,setSecurityAuditInvocationSession,loadSecurityAuditWorkState}=await import("../../control-center/src/api/security-audit-persistence.js");
+const {getSecurityAuditRun,updateSecurityAuditRunStatus,listSecurityAuditFindings,createSecurityAuditRemediation,transitionSecurityAuditRemediation,recordSecurityAuditInvocation,finishSecurityAuditInvocation,setSecurityAuditInvocationSession,setSecurityAuditInvocationFamrEvidence,loadSecurityAuditWorkState}=await import("../../control-center/src/api/security-audit-persistence.js");
 const {prepareFocusedRevalidation}=await import("../../control-center/src/api/security-audit-focused-revalidation.js");
 const {beginFocusedVerificationLedger,chargeFocusedVerificationAttempt,recordFocusedEngineResult,acceptFocusedVerificationReceipt,finishFocusedVerificationLedger}=await import("../../control-center/src/api/security-audit-focused-ledger.js");
 const {runFocusedVerification}=await import("../../control-center/src/api/security-audit-focused-runner.js");
@@ -140,7 +140,12 @@ function readExecutionMode(runId:string):ExecutionModeArtifact|null{
   // un artefacto movido, copiado o rehecho sobre otro run no tiene autoridad.
   if(typeof parsed.runId!=="string"||parsed.runId!==runId)return null;
   if(parsed.kind!=="simulation"&&parsed.kind!=="contract-test"&&parsed.kind!=="real")return null;
-  return {kind:parsed.kind,recordedAt:String(parsed.recordedAt??""),contractBinary:Boolean(parsed.contractBinary),budgetTokens:typeof parsed.budgetTokens==="number"&&Number.isFinite(parsed.budgetTokens)?parsed.budgetTokens:null,tokensUsed:typeof parsed.tokensUsed==="number"&&Number.isFinite(parsed.tokensUsed)?parsed.tokensUsed:null,unknownUsageTurns:typeof parsed.unknownUsageTurns==="number"&&Number.isSafeInteger(parsed.unknownUsageTurns)&&parsed.unknownUsageTurns>=0?parsed.unknownUsageTurns:null,maxDurationMs:typeof parsed.maxDurationMs==="number"&&Number.isSafeInteger(parsed.maxDurationMs)&&parsed.maxDurationMs>0?parsed.maxDurationMs:null,maxInvocations:typeof parsed.maxInvocations==="number"&&Number.isSafeInteger(parsed.maxInvocations)&&parsed.maxInvocations>0?parsed.maxInvocations:null,runId};
+  // Misión X §1: el desglose por motor se valida ESTRICTO y COMPLETO (ambos
+  // subtotales enteros >= 0) o se descarta entero; un desglose parcial o
+  // malformado jamás se interpreta como cero en un motor.
+  const tbe=(parsed as {tokensByEngine?:{claude?:unknown;opencode?:unknown}}).tokensByEngine;
+  const tokensByEngine=tbe&&Number.isSafeInteger(tbe.claude)&&Number.isSafeInteger(tbe.opencode)&&(tbe.claude as number)>=0&&(tbe.opencode as number)>=0?{claude:tbe.claude as number,opencode:tbe.opencode as number}:undefined;
+  return {kind:parsed.kind,recordedAt:String(parsed.recordedAt??""),contractBinary:Boolean(parsed.contractBinary),tokensByEngine,budgetTokens:typeof parsed.budgetTokens==="number"&&Number.isFinite(parsed.budgetTokens)?parsed.budgetTokens:null,tokensUsed:typeof parsed.tokensUsed==="number"&&Number.isFinite(parsed.tokensUsed)?parsed.tokensUsed:null,unknownUsageTurns:typeof parsed.unknownUsageTurns==="number"&&Number.isSafeInteger(parsed.unknownUsageTurns)&&parsed.unknownUsageTurns>=0?parsed.unknownUsageTurns:null,maxDurationMs:typeof parsed.maxDurationMs==="number"&&Number.isSafeInteger(parsed.maxDurationMs)&&parsed.maxDurationMs>0?parsed.maxDurationMs:null,maxInvocations:typeof parsed.maxInvocations==="number"&&Number.isSafeInteger(parsed.maxInvocations)&&parsed.maxInvocations>0?parsed.maxInvocations:null,runId};
  }catch{return null;}
 }
 
@@ -179,7 +184,7 @@ function appendSegmentRecord(rec:AuditSegmentRecord,projectPath?:string):void{
  writeFileSync(tmp,JSON.stringify({records},null,1)+"\n",{mode:0o600});
  renameSync(tmp,path);
 }
-interface SegmentReconciliation{execIds:string[];knownTokens:number;unknownRequests:number;settledUnknown:number;settledUnknownReservedTokens:number;pending:number;settled:number;inconsistent:boolean;problems:string[]}
+interface SegmentReconciliation{execIds:string[];knownTokens:number;unknownRequests:number;settledUnknown:number;settledUnknownReservedTokens:number;pending:number;settled:number;directSettledUnknown:number;directSettledUnknownReservedTokens:number;directPending:number;inconsistent:boolean;problems:string[]}
 function reconcileAuditSegments(db:ReturnType<typeof getFactoryDatabase>,runId:string,ledgerRecords:AuditSegmentRecord[],strictRouterTables=false):SegmentReconciliation{
  // Sin tablas router: el gateway jamás escribió en esta BD. Para modalidad
  // real con segmentos gateway eso es INCONSISTENTE (bloquea); en contrato/
@@ -228,7 +233,23 @@ function reconcileAuditSegments(db:ReturnType<typeof getFactoryDatabase>,runId:s
    }
   }catch(e){inconsistent=true;problems.push("router_budget_reservations ilegible: "+String(e));}
  }
- return {execIds:[...execIds],knownTokens,unknownRequests,settledUnknown,settledUnknownReservedTokens,pending,settled,inconsistent,problems};
+ // Misión X §1: reservas DIRECTAS del run principal (decisiones del guard
+ // del invocador con thread_id=runId, p. ej. fallos del adaptador Claude u
+ // OpenCode fuera del gateway). Son un conjunto disjunto de las de segmento
+ // (thread=auditgw-<execId>) y deben reconciliarse igual: un
+ // settled_unknown directo jamás puede quedar invisible para semilla ni
+ // certificador.
+ let directSettledUnknown=0,directSettledUnknownReservedTokens=0,directPending=0;
+ if(routerTablesPresent){
+  try{
+   const drows=db.prepare("SELECT state,COUNT(*) AS n,SUM(max_tokens) AS res FROM router_budget_reservations WHERE thread_id = ? GROUP BY state").all(runId) as Array<{state:string;n:number;res:number|null}>;
+   for(const r of drows){
+    if(r.state==="settled_unknown"){directSettledUnknown+=r.n;directSettledUnknownReservedTokens+=typeof r.res==="number"?r.res:0;}
+    else if(r.state==="reserved")directPending+=r.n;
+   }
+  }catch(e){inconsistent=true;problems.push("reservas directas del run ilegibles: "+String(e));}
+ }
+ return {execIds:[...execIds],knownTokens,unknownRequests,settledUnknown,settledUnknownReservedTokens,pending,settled,directSettledUnknown,directSettledUnknownReservedTokens,directPending,inconsistent,problems};
 }
 // ── Misión VIII §3: lock de reanudación con propiedad verificable ──
 function pidIsAlive(pid:number):boolean{
@@ -344,11 +365,11 @@ const defs=[
  {name:"audit_status",description:"Estado del flujo de auditoría de seguridad nativo (simulación disponible; real bloqueada).",inputSchema:{type:"object",properties:{},additionalProperties:false}},
  {name:"audit_run_simulated",description:"Ejecuta el orquestador real completo (reconocimiento, cobertura, hunters, críticos, verificación, consolidación, presupuestos, reportes) contra un fixture temporal con invoker determinista; sin motores ni gasto. Perfil quick, standard o deep.",inputSchema:{type:"object",properties:{profile:{type:"string",enum:["quick","standard","deep"]}},additionalProperties:false}},
  {name:"audit_run_real",description:"Ruta productiva de auditoría contra el motor OpenCode real (gates: FACTORY_NATIVE_AUDIT_REAL + presupuesto + perfil + binario; deshabilitada por defecto). Perfiles quick/standard/deep. Con resumeRunId: REANUDA un run incompleto (mismo proyecto/origen verificado por el orquestador, presupuesto/consumo semilla acumulados, lock anti-duplicado); sin scopePaths en ese caso.",inputSchema:{type:"object",properties:{profile:{type:"string",enum:["quick","standard","deep"]},scopePaths:{type:"array",items:{type:"string",minLength:1,maxLength:200},minItems:1,maxItems:50},resumeRunId:{type:"string",minLength:1,maxLength:64}},required:[],additionalProperties:false}},
- {name:"audit_preflight",description:"Diagnóstico previo SIN invocar: elegibilidad de especialistas (asignaciones BD), ventana duración/invocaciones del perfil (con override de operador si aplica), gates de la ruta real y presencia de binario. No autoriza ejecución.",inputSchema:{type:"object",properties:{profile:{type:"string",enum:["quick","standard","deep"]}},additionalProperties:false}},
+ {name:"audit_preflight",description:"Diagnóstico previo SIN invocar: por especialista asignado/habilitado/registrado/elegible/disponible/listo (guard FAMR sin registrar + rutas de contingencia autorizadas), ventana del perfil, gates y sondeo TCP del gateway si está configurado. Con resumeRunId: ventana persistida, deadline restante/expirado y presupuesto de la reanudación. No autoriza ejecución.",inputSchema:{type:"object",properties:{profile:{type:"string",enum:["quick","standard","deep"]},resumeRunId:{type:"string",minLength:1,maxLength:64}},additionalProperties:false}},
  {name:"evaluate_certification",description:"Certificador determinista: evalúa por código modalidad real, estado, validadores oficiales, finalización e integridad; rechaza simulaciones y evidencia insuficiente.",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64}},required:["runId"],additionalProperties:false}},
  {name:"audit_cancel_run",description:"Cancela un run de auditoría en curso (otra sesión): marca cancelled_by_user y el orquestador lo detecta y detiene la simulación.",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64}},required:["runId"],additionalProperties:false}},
  {name:"audit_get_run",description:"Consulta un run de auditoría persistido en la BD aislada (procedencia runtime).",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64}},required:["runId"],additionalProperties:false}},
- {name:"audit_remediation_cycle_simulated",description:"Ciclo completo de remediación/revalidación en simulación: auditoría simulada → cambio remediador → remediación vinculada → plan de revalidación → verificación focalizada con doble verificador determinista → transición verified_fixed con evidencia. Sin motores ni gasto.",inputSchema:{type:"object",properties:{},additionalProperties:false}},
+ {name:"audit_remediation_cycle_simulated",description:"Ciclo completo de remediación/revalidación en simulación: auditoría simulada → cambio remediador → remediación vinculada → plan de revalidación → verificación focalizada con doble verificador determinista → transición verified_fixed con evidencia. Con auditRunId+fingerprint: vincula el ciclo a ESE run completado y hallazgo confirmado (mismo linaje, sin crear otra auditoría). Sin motores ni gasto.",inputSchema:{type:"object",properties:{auditRunId:{type:"string",minLength:1,maxLength:64},fingerprint:{type:"string",minLength:1,maxLength:128}},additionalProperties:false}},
  {name:"audit_remediation_real",description:"Ruta productiva de remediación/revalidación: exige auditoría REAL completa con hallazgo confirmado y archivo remediado (verificado por hash); registra la remediación, prepara el plan y ejecuta la revalidación focalizada con verificador real doble cross-engine. Gates como audit_run_real.",inputSchema:{type:"object",properties:{auditRunId:{type:"string",minLength:1,maxLength:64},fingerprint:{type:"string",minLength:1,maxLength:128}},required:["auditRunId","fingerprint"],additionalProperties:false}}
 ];
 
@@ -467,7 +488,7 @@ async function call(name:unknown,a:unknown){
     // históricas a su importe EXACTO, jamás recalculadas con el presupuesto nuevo.
     const recon=reconcileAuditSegments(dbPre,resumeRunId,ledgerPre.records,currentKind==="real");
     if(recon.inconsistent)throw Error("resume_reconciliation_inconsistent: "+recon.problems.join("; ")+" (fail-closed).");
-    seedUnknownTurns=Math.max(artifactPre.unknownUsageTurns??0,recon.unknownRequests,recon.settledUnknown);
+    seedUnknownTurns=Math.max(artifactPre.unknownUsageTurns??0,recon.unknownRequests,recon.settledUnknown+recon.directSettledUnknown);
     const artifactTokens=typeof artifactPre.tokensUsed==="number"?artifactPre.tokensUsed:0;
     // Misión IX §4: acumulado por motor. El gateway solo sirve al motor
     // Claude, así que gatewayKnown debe compararse SOLO contra el artefacto
@@ -477,9 +498,13 @@ async function call(name:unknown,a:unknown){
     // opencode=resto), nunca se inventa un 0.
     const prevClaudeArtifact=typeof artifactPre.tokensByEngine?.claude==="number"?artifactPre.tokensByEngine.claude:null;
     seedTokensUsed=prevClaudeArtifact!==null?artifactTokens+Math.max(0,recon.knownTokens-prevClaudeArtifact):Math.max(artifactTokens,recon.knownTokens);
-    seedClaudeTokens=prevClaudeArtifact??Math.min(recon.knownTokens,artifactTokens);
+    // Misión X §1: el subtotal Claude de la semilla es el RECONCILIADO
+    // max(artefactoClaude, gatewayConocido). Sembrar solo el artefacto (50)
+    // cuando el gateway conoce 80 dejaba el contador en 50 y la fórmula del
+    // certificador volvía a sumar la diferencia en cada reanudación.
+    seedClaudeTokens=prevClaudeArtifact!==null?Math.max(prevClaudeArtifact,recon.knownTokens):Math.min(recon.knownTokens,artifactTokens);
     seedOpencodeTokens=typeof artifactPre.tokensByEngine?.opencode==="number"?artifactPre.tokensByEngine.opencode:Math.max(0,artifactTokens-recon.knownTokens);
-    if(recon.knownTokens>artifactTokens)seedUnknownReserved=recon.settledUnknownReservedTokens>0?recon.settledUnknownReservedTokens:seedUnknownTurns*Math.max(1,Math.floor(budgetTokens/Math.max(1,budget.maxInvocations)));
+    if(recon.knownTokens>artifactTokens)seedUnknownReserved=(recon.settledUnknownReservedTokens+recon.directSettledUnknownReservedTokens)>0?recon.settledUnknownReservedTokens+recon.directSettledUnknownReservedTokens:seedUnknownTurns*Math.max(1,Math.floor(budgetTokens/Math.max(1,budget.maxInvocations)));
     // Si manda el artefacto, su tokensUsed YA incluye la reserva histórica
     // tal como se contabilizó en su segmento: no se recalcula ni se duplica.
     if(seedTokensUsed+seedUnknownReserved>=budgetTokens)throw Error("resume_budget_exhausted_pre: la semilla histórica ("+(seedTokensUsed+seedUnknownReserved)+") ya agota el presupuesto total declarado ("+budgetTokens+"); no se invoca nada.");
@@ -546,9 +571,17 @@ async function call(name:unknown,a:unknown){
      // invocación nace fallida (fail-closed), nunca invisible.
      let invocationRecorded=false;
      try{recordSecurityAuditInvocation(getFactoryDatabase(),{instanceId:request.instanceId,runId,phase:request.phase,role:request.role,agentId:request.agentId,engine:request.engine,model:request.modelId,agentRunId:request.instanceId,handoffId:request.handoffId,verificationKind:request.verificationKind,fingerprint:request.fingerprint,discovererInstanceId:request.discovererInstanceId,crossEnginePlanned:request.crossEnginePlanned});invocationRecorded=true;}catch(e){auditDebugLog(new Date().toISOString()+" invocation_record_failed instance="+String(request.instanceId)+" error="+String(e).slice(0,300));throw e;}
-     const finishInvocationRecord=(outcome:"succeeded"|"failed"|"cancelled",sessionId:string|null,providerErrorKind:string|null)=>{
+     // Misión X §4: la evidencia (modelo EFECTIVO observado + decisión FAMR)
+     // se adjunta en el cierre cuando existe; effectiveModelId/decidedGuard
+     // ya están resueltos en este punto para todo retorno posterior al guard.
+     let invocationEvidence:{model:string|null;decisionId:number|null}|null=null;
+     const finishInvocationRecord=(outcome:"succeeded"|"failed"|"cancelled",sessionId:string|null,providerErrorKind:string|null,observedModel?:string|null)=>{
       if(!invocationRecorded)return;
-      try{setSecurityAuditInvocationSession(getFactoryDatabase(),request.instanceId,sessionId);finishSecurityAuditInvocation(getFactoryDatabase(),request.instanceId,outcome,{kind:providerErrorKind});}catch(e){auditDebugLog(new Date().toISOString()+" invocation_finish_failed instance="+String(request.instanceId)+" error="+String(e).slice(0,300));}
+      try{
+       setSecurityAuditInvocationSession(getFactoryDatabase(),request.instanceId,sessionId);
+       if(invocationEvidence&&(invocationEvidence.model||invocationEvidence.decisionId!==null))setSecurityAuditInvocationFamrEvidence(getFactoryDatabase(),request.instanceId,{effectiveModel:observedModel??invocationEvidence.model,decisionId:invocationEvidence.decisionId});
+       finishSecurityAuditInvocation(getFactoryDatabase(),request.instanceId,outcome,{kind:providerErrorKind});
+      }catch(e){auditDebugLog(new Date().toISOString()+" invocation_finish_failed instance="+String(request.instanceId)+" error="+String(e).slice(0,300));}
      };
      // B: resolver política → elegibilidad (núcleo único) → reserva, ANTES de
      // invocar a cualquier proveedor (OpenCode o Claude SDK). Sin guard ⇒ no
@@ -569,6 +602,7 @@ async function call(name:unknown,a:unknown){
       if(!claudeGatewayMode&&g.decisionId!=null&&!routerReserve(famrDbPath,g.decisionId,runId,request.agentId,reserveAmount,g.prefMaxTokensPerRun??budgetTokens))continue;
       effectiveModelId=cand;decidedGuard=g;break;
      }
+     invocationEvidence=decidedGuard?{model:effectiveModelId,decisionId:decidedGuard.decisionId??null}:null;
      if(!decidedGuard){
       auditDebugLog(new Date().toISOString()+" agent="+request.agentId+" kind=famr_blocked model="+request.modelId+" engine="+request.engine+" candidates="+famrCandidates.length);
       finishInvocationRecord("failed",null,"famr_blocked");return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:null,handoffId:request.handoffId,status:"failed",output:"",startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:{kind:"famr_blocked",status:null}};
@@ -654,7 +688,7 @@ async function call(name:unknown,a:unknown){
        }
        if(tokensUsed+unknownReservedTokens>budgetTokens)throw Error("presupuesto_excedido: uso acumulado conservador "+(tokensUsed+unknownReservedTokens)+" tokens > tope autorizado "+budgetTokens);
        {const out=String(r.text??"");auditDebugLog(JSON.stringify({ts:new Date().toISOString(),agent:request.agentId,chars:out.length,sha256:createHash("sha256").update(out).digest("hex").slice(0,16),firstChar:out.charAt(0)||null,lastChar:out.charAt(out.length-1)||null}));}
-       finishInvocationRecord("succeeded",typeof r.sessionId==="string"?r.sessionId:null,null);return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:r.sessionId,handoffId:request.handoffId,status:"succeeded",output:r.text,startedAt,finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:null};
+       finishInvocationRecord("succeeded",typeof r.sessionId==="string"?r.sessionId:null,null,typeof r.model==="string"&&r.model?r.model:null);return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:r.sessionId,handoffId:request.handoffId,status:"succeeded",output:r.text,startedAt,finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:null};
       }catch(e){
        if(gatewayCredentialPrefix)revokeGatewayCredential(famrDbPath,gatewayCredentialPrefix);
        famrSettle(null);
@@ -724,37 +758,73 @@ async function call(name:unknown,a:unknown){
   if("profile" in args&&!["quick","standard","deep"].includes(profile))throw Error("Perfil inválido; usa quick, standard o deep (fail-closed).");
   const resumeRunId=typeof args.resumeRunId==="string"&&args.resumeRunId.trim()&&args.resumeRunId.length<=64?args.resumeRunId.trim():null;
   if("resumeRunId" in args&&!resumeRunId)throw Error("resumeRunId inválido (fail-closed).");
-  const windowBudget=resolveFreshProfileBudget(profile);
-  const rows=listAssignments().filter(a=>SPECIALIST_IDS.has(a.agentId));
+  // Misión X §3: un presupuesto de entorno inválido se REPORTA, no se oculta
+  // ni se convierte en ventana inventada; la ejecución real sí lo rechaza.
+  let windowBudget:{maxDurationMs:number;maxInvocations:number}|null=null;let windowError:string|null=null;
+  try{windowBudget=resolveFreshProfileBudget(profile);}catch(e){windowError=String(e).slice(0,300);}
+  let rows:ReturnType<typeof listAssignments>=[];
+  let assignmentsError:string|null=null;
+  try{rows=listAssignments().filter(a=>SPECIALIST_IDS.has(a.agentId));}catch(e){assignmentsError="asignaciones ilegibles: "+String(e).slice(0,200);}
   const byAgent=new Map(rows.map(a=>[a.agentId,a]));
   const binaryPresent=Boolean(process.env.FACTORY_NATIVE_AUDIT_REAL_BINARY)||[join(homedir(),".opencode","bin","opencode"),...(process.env.PATH??"").split(":").map(d=>join(d,"opencode"))].some(c=>{try{readFileSync(c);return true;}catch{return false;}});
   const auxOk=auxEngineEnabled();
-  // Misión IX §3: elegibilidad AUTORITATIVA — asignación habilitada en BD Y
-  // ruta FAMR autorizada por el guard del núcleo único (record:false: sin
-  // decisión, sin reserva, sin consumo) para el modelo EXACTO asignado. Una
-  // asignación deshabilitada o un modelo ficticio jamás son elegibles; una
-  // cuota desconocida o un cooldown jamás se confirman como disponibles.
+  // Misión X §3: sondeo TCP (sin inferencia, sin credencial) al gateway LOOPBACK
+  // configurado. Inaccesible ⇒ la ruta gateway NO está lista (la configuración
+  // declarada jamás se presenta como disponibilidad comprobada).
+  let gatewayReachable:boolean|null=null;
+  const gwUrlRaw=process.env.FACTORY_NATIVE_CLAUDE_GATEWAY_URL??"";
+  if(gwUrlRaw){
+   try{
+    const u=new URL(gwUrlRaw);
+    gatewayReachable=await new Promise<boolean>((resolveProbe)=>{
+     const sock=netConnect({host:u.hostname,port:Number(u.port||(u.protocol==="https:"?443:80))});
+     const done=(v:boolean)=>{try{sock.destroy();}catch{}resolveProbe(v);};
+     sock.setTimeout(1200,()=>done(false));
+     sock.once("connect",()=>done(true));
+     sock.once("error",()=>done(false));
+    });
+   }catch{gatewayReachable=false;}
+  }
+  const tokenBudgetEnvRaw=process.env.FACTORY_NATIVE_AUDIT_BUDGET_TOKENS??null;
+  const tokenBudgetEnvValid=tokenBudgetEnvRaw===null?null:(/^\d+$/.test(tokenBudgetEnvRaw)&&Number(tokenBudgetEnvRaw)>=1&&Number(tokenBudgetEnvRaw)<=10000000);
   const sandboxRequired=sandboxEnabledFromEnv();
   const sandboxGrantOk=!sandboxRequired||(()=>{try{const gc=activeSandboxGrant(explicitReal,process.cwd());return Boolean(gc.grant&&gc.grant.access==="ro"&&!sandboxServerBlockReason(gc.grant));}catch{return false;}})();
   const specialists=(["architect","build","implementer","reviewer","tester","reverse","cloud-arbiter"] as const).map(agentId=>{
    const a=byAgent.get(agentId);
    const assigned=Boolean(a);
-   const enabled=Boolean(a&&(a as {enabled?:unknown}).enabled===1||(a as {enabled?:unknown}).enabled===true);
+   // Misión X §3 (P1): paréntesis seguros — sin asignación jamás se lee
+   // `.enabled` de undefined (crash reproducido en estado vacío).
+   const enabled=Boolean(a&&((a as {enabled?:unknown}).enabled===1||(a as {enabled?:unknown}).enabled===true));
    let routeEligible=false;let blockReason:string|null=assigned?null:"sin asignación en BD";
-   let registered=false;
+   let registered=false;let contingencyRoutes:string[]=[];
    if(assigned&&a){
     try{
      const g=routerGuard({dbPath:famrDbPath,threadId:"audit-preflight",agentId,engine:a.engine,exactModelId:a.modelId,provenance:"audit-preflight",record:false});
      routeEligible=g.allowed;
      blockReason=g.allowed?null:(g.reason??"guard denegó la ruta (fail-closed)");
      registered=!blockReason.includes("no registrado");
+     // Misión X §3: contingencia AUTORIZADA — si el modelo exacto asignado
+     // no pasa pero el núcleo FAMR ofrece rutas elegibles (seed-first),
+     // el especialista tiene ruta real; se listan las exactas autorizadas.
+     if(!routeEligible){
+      // listFamrCandidates incluye la semilla sin filtrar: la contingencia
+      // solo cuenta si el guard AUTORIZA algún candidato distinto de ella.
+      try{
+       const cands=listFamrCandidates(famrDbPath,agentId,a.engine,a.modelId,"seed-first").filter(c=>c!==a.modelId);
+       for(const cand of cands){
+        const cg=routerGuard({dbPath:famrDbPath,threadId:"audit-preflight",agentId,engine:a.engine,exactModelId:cand,provenance:"audit-preflight",record:false});
+        if(cg.allowed){contingencyRoutes.push(cand);if(contingencyRoutes.length>=3)break;}
+       }
+       if(contingencyRoutes.length){routeEligible=true;registered=true;blockReason=null;}
+      }catch{}
+     }
     }catch(e){blockReason="guard ilegible: "+String(e).slice(0,160);}
    }
    const eligible=assigned&&enabled&&routeEligible;
    const available=eligible;
-   const engineGate=a?.engine==="claude"?(Boolean(process.env.FACTORY_NATIVE_CLAUDE_QUERY_MODULE)||Boolean(process.env.FACTORY_NATIVE_CLAUDE_GATEWAY_URL)&&process.env.FACTORY_NATIVE_AUDIT_REAL==="1"):a?.engine==="opencode"?(binaryPresent&&auxOk):false;
+   const engineGate=a?.engine==="claude"?(Boolean(process.env.FACTORY_NATIVE_CLAUDE_QUERY_MODULE)||(Boolean(process.env.FACTORY_NATIVE_CLAUDE_GATEWAY_URL)&&process.env.FACTORY_NATIVE_AUDIT_REAL==="1"&&gatewayReachable===true)):a?.engine==="opencode"?(binaryPresent&&auxOk):false;
    const ready=available&&engineGate&&sandboxGrantOk;
-   return {agentId,engine:a?.engine??null,modelId:a?.modelId??null,assigned,enabled,registered,eligible,available,ready,blockReason:eligible?null:blockReason};
+   return {agentId,engine:a?.engine??null,modelId:a?.modelId??null,assigned,enabled,registered,eligible,available,ready,contingencyRoutes,blockReason:eligible?null:blockReason};
   });
   let resumeInfo:unknown=null;
   if(resumeRunId){
@@ -764,10 +834,11 @@ async function call(name:unknown,a:unknown){
     const ws=(()=>{try{return loadSecurityAuditWorkState(getFactoryDatabase(),resumeRunId);}catch{return null;}})();
     const deadlineAt=ws?.deadlineAt??null;
     const remainingMs=deadlineAt?Date.parse(deadlineAt)-Date.now():null;
-    resumeInfo={runId:resumeRunId,modality:artifact?.kind??null,windowPersisted:{maxDurationMs:artifact?.maxDurationMs??ledger.records[0]?.maxDurationMs??null,maxInvocations:artifact?.maxInvocations??ledger.records[0]?.maxInvocations??null},deadlineAt,remainingMs,expired:remainingMs!==null&&remainingMs<=0,segments:ledger.records.length};
+    const budgetExhausted=artifact&&typeof artifact.budgetTokens==="number"&&typeof artifact.tokensUsed==="number"?artifact.tokensUsed>=artifact.budgetTokens:null;
+    resumeInfo={runId:resumeRunId,modality:artifact?.kind??null,windowPersisted:{maxDurationMs:artifact?.maxDurationMs??ledger.records[0]?.maxDurationMs??null,maxInvocations:artifact?.maxInvocations??ledger.records[0]?.maxInvocations??null},deadlineAt,remainingMs,expired:remainingMs!==null&&remainingMs<=0,segments:ledger.records.length,budget:{budgetTokens:artifact?.budgetTokens??null,tokensUsed:artifact?.tokensUsed??null,tokensByEngine:artifact?.tokensByEngine??null,exhausted:budgetExhausted}};
    }catch(e){resumeInfo={runId:resumeRunId,error:"estado de reanudación ilegible (fail-closed): "+String(e).slice(0,200)};}
   }
-  return {profile,window:{maxDurationMs:windowBudget.maxDurationMs,maxInvocations:windowBudget.maxInvocations,defaults:PROFILE_BUDGETS[profile],tokenBudget:"FACTORY_NATIVE_AUDIT_BUDGET_TOKENS por corrida (≤10000000); duración total ≠ timeout por invocación ≠ validaciones ≠ cuota externa"},specialists,allSpecialistsEligible:specialists.every(x=>x.eligible),allSpecialistsReady:specialists.every(x=>x.ready),resume:resumeInfo,gates:{realRouteEnabled:process.env.FACTORY_NATIVE_AUDIT_REAL==="1",auxEngineEnabled:auxOk,contractBinaryPresent:Boolean(process.env.FACTORY_NATIVE_AUDIT_REAL_BINARY),claudeQueryModulePresent:Boolean(process.env.FACTORY_NATIVE_CLAUDE_QUERY_MODULE),gatewayUrlConfigured:Boolean(process.env.FACTORY_NATIVE_CLAUDE_GATEWAY_URL),binaryPresent,sandboxRequired,sandboxGrantRo:sandboxGrantOk},authorizesExecution:false,note:"Diagnóstico de solo lectura: ningún motor fue invocado y el guard corrió con record:false (sin decisión ni reserva). Elegible = asignación HABILITADA + ruta FAMR autorizada para el modelo exacto; disponible = elegible sin bloqueo del guard (cooldown/cuota desconocida deniegan); listo = disponible + gates de motor/sandbox. Esto no autoriza ejecución: cada invocación revalida guard, reserva y gates."};
+  return {profile,window:windowBudget?{maxDurationMs:windowBudget.maxDurationMs,maxInvocations:windowBudget.maxInvocations,defaults:PROFILE_BUDGETS[profile],tokenBudget:"FACTORY_NATIVE_AUDIT_BUDGET_TOKENS por corrida (≤10000000); duración total ≠ timeout por invocación ≠ validaciones ≠ cuota externa"}:{error:windowError,defaults:PROFILE_BUDGETS[profile]},assignmentsError,specialists,allSpecialistsEligible:specialists.every(x=>x.eligible),allSpecialistsReady:specialists.every(x=>x.ready),resume:resumeInfo,gates:{realRouteEnabled:process.env.FACTORY_NATIVE_AUDIT_REAL==="1",auxEngineEnabled:auxOk,contractBinaryPresent:Boolean(process.env.FACTORY_NATIVE_AUDIT_REAL_BINARY),claudeQueryModulePresent:Boolean(process.env.FACTORY_NATIVE_CLAUDE_QUERY_MODULE),gatewayUrlConfigured:Boolean(process.env.FACTORY_NATIVE_CLAUDE_GATEWAY_URL),gatewayReachable,binaryPresent,sandboxRequired,sandboxGrantRo:sandboxGrantOk,tokenBudgetEnvPresent:tokenBudgetEnvRaw!==null,tokenBudgetEnvValid},authorizesExecution:false,note:"Diagnóstico de solo lectura: ningún motor fue invocado, el guard corrió con record:false (sin decisión ni reserva) y el sondeo TCP no infiere nada. Elegible = asignación HABILITADA + ruta FAMR autorizada (exacta o contingencia listada); disponible = elegible sin bloqueo del guard; listo = disponible + gates comprobados (binario, gateway ALCANZABLE si aplica, grant bwrap ro). Esto no autoriza ejecución: cada invocación revalida guard, reserva y gates."};
  }
  if(name==="evaluate_certification"){
   // CERTIFICADOR DETERMINISTA (seguridad): evaluación ejecutada por código; el
@@ -793,11 +864,28 @@ async function call(name:unknown,a:unknown){
   // lo que certifica es la cobertura verificada por las efectivas; los
   // fallos históricos jamás se borran y su consumo ambiguo bloquea vía
   // consumo_conocido_completo, no vía identidad.
-  let invocationIdentity:{count:number;succeeded:number;failed:number;running:number;allSucceededIdentified:boolean;engines:string[];models:string[]}|null=null;
+  let invocationIdentity:{count:number;succeeded:number;failed:number;running:number;allSucceededIdentified:boolean;effectiveMissing:number;danglingDecisions:number;engines:string[];models:string[]}|null=null;
   try{
-   const rows=db.prepare("SELECT engine,model,outcome FROM security_audit_invocations WHERE run_id = ?").all(runId) as Array<{engine:unknown;model:unknown;outcome:unknown}>;
+   const rows=db.prepare("SELECT engine,model,outcome,effective_model,famr_decision_id FROM security_audit_invocations WHERE run_id = ?").all(runId) as Array<{engine:unknown;model:unknown;outcome:unknown;effective_model:unknown;famr_decision_id:unknown}>;
    const succ=rows.filter(r=>r.outcome==="succeeded");
-   invocationIdentity={count:rows.length,succeeded:succ.length,failed:rows.filter(r=>r.outcome==="failed").length,running:rows.filter(r=>r.outcome==="running").length,allSucceededIdentified:succ.length>0&&succ.every(r=>typeof r.engine==="string"&&typeof r.model==="string"&&r.engine&&r.model),engines:[...new Set(succ.map(r=>String(r.engine??"")))],models:[...new Set(succ.map(r=>String(r.model??"")))]};
+   // Misión X §4: toda invocación efectiva exige identidad EFECTIVA observada
+   // (no basta el modelo solicitado) y toda decisión FAMR registrada debe
+   // existir en router_decisions (sin tabla = colgantes, jamás PASS).
+   const effectiveMissing=succ.filter(r=>typeof r.effective_model!=="string"||!r.effective_model).length;
+   let danglingDecisions=0;
+   const decisionIds=rows.map(r=>r.famr_decision_id).filter((v):v is number=>typeof v==="number");
+   if(decisionIds.length){
+    try{
+     let routerDecisionsPresent=false;
+     try{const t=db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='router_decisions'").all() as Array<{name:string}>;routerDecisionsPresent=t.length>0;}catch{}
+     if(!routerDecisionsPresent)danglingDecisions=decisionIds.length;
+     else{
+      const found=new Set((db.prepare(`SELECT id FROM router_decisions WHERE id IN (${decisionIds.map(()=>"?" ).join(",")})`).all(...decisionIds) as Array<{id:number}>).map(r=>r.id));
+      danglingDecisions=decisionIds.filter(id=>!found.has(id)).length;
+     }
+    }catch{danglingDecisions=decisionIds.length;}
+   }
+   invocationIdentity={count:rows.length,succeeded:succ.length,failed:rows.filter(r=>r.outcome==="failed").length,running:rows.filter(r=>r.outcome==="running").length,allSucceededIdentified:succ.length>0&&succ.every(r=>typeof r.engine==="string"&&typeof r.model==="string"&&r.engine&&r.model),effectiveMissing,danglingDecisions,engines:[...new Set(succ.map(r=>String(r.engine??"")))],models:[...new Set(succ.map(r=>String(r.effective_model??r.model??"")))]};
   }catch{invocationIdentity=null;}
   // MVIII §1/§2: reconciliación explícita de TODOS los segmentos gateway
   // (autoridad: execution_runs.snapshot.securityAuditGateway.auditRunId +
@@ -814,8 +902,8 @@ async function call(name:unknown,a:unknown){
   const checks=[
    {criterion:"modalidad_real_persistida",pass:modeArtifact!==null&&modeArtifact.kind==="real"&&!modeArtifact.contractBinary,detail:modeArtifact===null?"SIN ARTEFACTO de modalidad (fail-closed)":modeArtifact.kind==="real"&&!modeArtifact.contractBinary?"run productivo real (artefacto runtime)":"modalidad "+modeArtifact.kind.toUpperCase()+(modeArtifact.contractBinary?" con binario de contrato":"")+" — no es evidencia productiva y jamás se reetiqueta"},
    {criterion:"consistencia_prefijo_modalidad",pass:modeArtifact!==null&&modeArtifact.kind.startsWith(runId.split("-")[0]),detail:modeArtifact===null?"sin artefacto":"prefijo="+runId.split("-")[0]+" modalidad="+modeArtifact.kind},
-   {criterion:"identidad_invocaciones",pass:invocationIdentity!==null&&invocationIdentity.allSucceededIdentified&&invocationIdentity.running===0,detail:invocationIdentity===null?"tabla de invocaciones ilegible (fail-closed)":invocationIdentity.succeeded+" efectivas identificadas (motores="+invocationIdentity.engines.join(",")+"); históricas fallidas="+invocationIdentity.failed+" (no borradas; su consumo ambiguo bloquea vía consumo_conocido_completo); running="+invocationIdentity.running},
-   {criterion:"consumo_conocido_completo",pass:(modeArtifact?.unknownUsageTurns??null)===0&&settledUnknown===0&&pendingReservations===0&&(recon?.unknownRequests??-1)===0&&recon!==null&&!recon.inconsistent,detail:"solicitudes gateway con consumo malformado desconocido="+(recon?recon.unknownRequests:"?")+"; turnos desconocidos="+(modeArtifact?.unknownUsageTurns===null||modeArtifact?.unknownUsageTurns===undefined?"sin declarar (fail-closed)":modeArtifact.unknownUsageTurns)+"; reservas settled_unknown="+settledUnknown+"; reservas pendientes="+pendingReservations+"; segmentos gateway reconciliados="+(recon?recon.execIds.length:"?")+"; inconsistente="+(recon?String(recon.inconsistent):"?")+(recon&&recon.problems.length?" ("+recon.problems.join("; ")+")":"")+" — histórico de TODOS los segmentos, jamás recalculado"},
+   {criterion:"identidad_invocaciones",pass:invocationIdentity!==null&&invocationIdentity.allSucceededIdentified&&invocationIdentity.running===0&&invocationIdentity.effectiveMissing===0&&invocationIdentity.danglingDecisions===0,detail:invocationIdentity===null?"tabla de invocaciones ilegible (fail-closed)":invocationIdentity.succeeded+" efectivas identificadas (motores="+invocationIdentity.engines.join(",")+"); efectivas sin identidad efectiva="+invocationIdentity.effectiveMissing+"; decisiones FAMR colgantes="+invocationIdentity.danglingDecisions+"; históricas fallidas="+invocationIdentity.failed+" (no borradas; su consumo ambiguo bloquea vía consumo_conocido_completo); running="+invocationIdentity.running},
+   {criterion:"consumo_conocido_completo",pass:(modeArtifact?.unknownUsageTurns??null)===0&&settledUnknown===0&&pendingReservations===0&&(recon?.directSettledUnknown??-1)===0&&(recon?.directPending??-1)===0&&(recon?.unknownRequests??-1)===0&&recon!==null&&!recon.inconsistent,detail:"reservas directas settled_unknown="+(recon?recon.directSettledUnknown:"?")+"; solicitudes gateway con consumo malformado desconocido="+(recon?recon.unknownRequests:"?")+"; turnos desconocidos="+(modeArtifact?.unknownUsageTurns===null||modeArtifact?.unknownUsageTurns===undefined?"sin declarar (fail-closed)":modeArtifact.unknownUsageTurns)+"; reservas settled_unknown="+settledUnknown+"; reservas pendientes="+pendingReservations+"; segmentos gateway reconciliados="+(recon?recon.execIds.length:"?")+"; inconsistente="+(recon?String(recon.inconsistent):"?")+(recon&&recon.problems.length?" ("+recon.problems.join("; ")+")":"")+" — histórico de TODOS los segmentos, jamás recalculado"},
    {criterion:"procedencia_segmentos",pass:provenanceOk,detail:ledger.error?"ledger ilegible: "+ledger.error:ledger.records.length===0?"sin ledger de segmentos (runs anteriores a la Misión VIII no son certificables: fail-closed)":"segmentos="+ledger.records.length+" modalidades=["+[...new Set(ledger.records.map(r=>r.kind))].join(",")+"] artefacto="+(modeArtifact?.kind??"sin artefacto")},
    {criterion:"presupuesto_dentro_del_tope",pass:budgetWithin,detail:modeArtifact?.budgetTokens==null?"sin tope declarado en el artefacto (fail-closed)":"acumulado reconciliado "+(accumulatedTokens??"?")+" (artefacto="+(modeArtifact?.tokensUsed??"?")+", gateway conocido="+(recon?recon.knownTokens:"?")+") de "+modeArtifact.budgetTokens},
    {criterion:"estado_terminal_completo",pass:row.runStatus==="complete",detail:"run_status="+row.runStatus},
@@ -987,35 +1075,64 @@ async function call(name:unknown,a:unknown){
   return {runId,cancelled:true,provenance:"runtime",note:"Marcado cancelled_by_user; el orquestador en curso lo detecta y detiene la ejecución en su siguiente punto de control."};
  }
  if(name==="audit_remediation_cycle_simulated"){
-  if(Object.keys(args).length)throw Error("Unexpected arguments");
-  const fixture=mkdtempSync(join(tmpdir(),"factory-native-remediation-fixture-"));
+  if(Object.keys(args).some(k=>k!=="auditRunId"&&k!=="fingerprint"))throw Error("Unexpected arguments");
+  const linkedRunId=typeof args.auditRunId==="string"&&args.auditRunId.trim()?args.auditRunId.trim():null;
+  const linkedFingerprint=typeof args.fingerprint==="string"&&args.fingerprint.trim()?args.fingerprint.trim():null;
+  if(Boolean(linkedRunId)!==Boolean(linkedFingerprint))throw Error("auditRunId y fingerprint deben viajar juntos para vincular el ciclo a una auditoría existente.");
+  // Misión X §4: modo VINCULADO — el ciclo opera sobre el run completado y
+  // el hallazgo confirmado indicados (mismo linaje de evidencia: la fila de
+  // remediación y la revalidación quedan bajo ESE auditRunId/fingerprint),
+  // sin fabricar auditoría nueva ni registros retrospectivos.
+  const fixture=linkedRunId?null:mkdtempSync(join(tmpdir(),"factory-native-remediation-fixture-"));
+  let cleanupFixture=true;
   try{
-   mkdirSync(join(fixture,"src","api"),{recursive:true});
-   mkdirSync(join(fixture,"src","lib"),{recursive:true});
-   writeFileSync(join(fixture,"src","api","handler.ts"),"export const handle = () => 1;\n");
-   writeFileSync(join(fixture,"src","api","util.ts"),"export const util = () => 2;\n");
-   writeFileSync(join(fixture,"src","lib","index.ts"),"export const lib = () => 3;\n");
-   writeFileSync(join(fixture,"README.md"),"readme\n");
    const db=getFactoryDatabase();
-   // 1) Auditoría simulada completa (la que produce el hallazgo confirmado)
-   const {invoker,requests}=simulatedInvoker();
-   const auditRunId="sim-"+randomUUID();
-   const auditOutcome=await runSecurityAuditOrchestrator(
-    {db,invoker,log:()=>{},isCancelled:()=>false},
-    {runId:auditRunId,projectPath:fixture,profile:"quick",intent:"full_audit",scope:{kind:"directory",scopePaths:["src/api","src/lib"]},budget:{maxInvocations:12,maxConcurrency:1,maxDurationMs:600000},sourceRef:null,sourceDirty:false,roster:rosterFor(),priorRuns:[]}
-   );
-   if(auditOutcome.status!=="complete")throw Error("La auditoría simulada no completó ("+auditOutcome.status+"); no hay base para remediar.");
-   const confirmed=listSecurityAuditFindings(db,auditRunId).find(f=>f.verdict==="confirmed");
-   if(!confirmed||typeof confirmed.fingerprint!=="string")throw Error("La simulación no produjo hallazgos confirmados; nada que remediar.");
-   const fingerprint=confirmed.fingerprint;
+   let auditRunId:string;
+   let confirmed:ReturnType<typeof listSecurityAuditFindings>[number];
+   let projectFixture:string;
+   let auditInvocations=0;
+   if(linkedRunId&&linkedFingerprint){
+    cleanupFixture=false;
+    const row=getSecurityAuditRun(db,linkedRunId);
+    if(!row)throw Error("Run vinculado inexistente: "+linkedRunId);
+    if(row.runStatus!=="complete")throw Error("El run vinculado no está completo ("+row.runStatus+"); no hay base certificable para remediar.");
+    const found=listSecurityAuditFindings(db,linkedRunId).find(f=>f.fingerprint===linkedFingerprint);
+    if(!found||found.verdict!=="confirmed")throw Error("El fingerprint vinculado no es un hallazgo confirmado de ese run (fail-closed).");
+    auditRunId=linkedRunId;confirmed=found;projectFixture=row.projectPath;
+   }else{
+    mkdirSync(join(fixture!,"src","api"),{recursive:true});
+    mkdirSync(join(fixture!,"src","lib"),{recursive:true});
+    writeFileSync(join(fixture!,"src","api","handler.ts"),"export const handle = () => 1;\n");
+    writeFileSync(join(fixture!,"src","api","util.ts"),"export const util = () => 2;\n");
+    writeFileSync(join(fixture!,"src","lib","index.ts"),"export const lib = () => 3;\n");
+    writeFileSync(join(fixture!,"README.md"),"readme\n");
+    // 1) Auditoría simulada completa (la que produce el hallazgo confirmado)
+    const {invoker,requests}=simulatedInvoker();
+    auditInvocations=requests.length;
+    auditRunId="sim-"+randomUUID();
+    const auditOutcome=await runSecurityAuditOrchestrator(
+     {db,invoker,log:()=>{},isCancelled:()=>false},
+     {runId:auditRunId,projectPath:fixture!,profile:"quick",intent:"full_audit",scope:{kind:"directory",scopePaths:["src/api","src/lib"]},budget:{maxInvocations:12,maxConcurrency:1,maxDurationMs:600000},sourceRef:null,sourceDirty:false,roster:rosterFor(),priorRuns:[]}
+    );
+    if(auditOutcome.status!=="complete")throw Error("La auditoría simulada no completó ("+auditOutcome.status+"); no hay base para remediar.");
+    const found=listSecurityAuditFindings(db,auditRunId).find(f=>f.verdict==="confirmed");
+    if(!found||typeof found.fingerprint!=="string")throw Error("La simulación no produjo hallazgos confirmados; nada que remediar.");
+    confirmed=found;projectFixture=fixture!;
+   }
+   const fingerprint=confirmed.fingerprint as string;
    // 2) Cambio remediador simulado sobre la ruta del hallazgo (archivo cambia de hash)
-   writeFileSync(join(fixture,"src","api","handler.ts"),"export const handle = () => { verifyOwnershipOrReject(); return 1; };\n");
+   const traceFile=(confirmed.payload as {trace?:Array<{file?:unknown}>}|null)?.trace?.[0]?.file;
+   const remediationRel=typeof traceFile==="string"&&traceFile&&!traceFile.startsWith("/")&&!traceFile.includes("..")?traceFile:"src/api/handler.ts";
+   const remediationAbs=join(projectFixture,remediationRel);
+   const originalContent=readFileSync(remediationAbs,"utf8");
+   const remediatedContent=originalContent.includes("export const handle = () => 1;")?originalContent.replace("export const handle = () => 1;","export const handle = () => { verifyOwnershipOrReject(); return 1; };"):"export const handle = () => { verifyOwnershipOrReject(); return 1; };\n";
+   writeFileSync(remediationAbs,remediatedContent);
    // 3) Ejecución vinculada de remediación (ledger de ejecuciones) exitosa y POSTERIOR
    // Margen temporal explícito: el contrato exige finishedAt estrictamente posterior.
    await new Promise(resolveMargin=>setTimeout(resolveMargin,120));
    const executionRunId="sim-rem-"+randomUUID();
    createExecutionRecords(
-    {id:executionRunId,threadId:null,roundNumber:1,configurationSnapshot:{securityRemediation:{auditRunId,fingerprints:[fingerprint]}} as never,continuityContext:"",projectPath:fixture,instructions:"Remediación simulada del hallazgo "+fingerprint,status:"queued",startedAt:new Date().toISOString()},
+    {id:executionRunId,threadId:null,roundNumber:1,configurationSnapshot:{securityRemediation:{auditRunId,fingerprints:[fingerprint]}} as never,continuityContext:"",projectPath:projectFixture,instructions:"Remediación simulada del hallazgo "+fingerprint,status:"queued",startedAt:new Date().toISOString()},
     []);
    updateExecutionRun(executionRunId,"succeeded",true);
    // 4) Registro de remediación y transición a in_progress
@@ -1027,7 +1144,7 @@ async function call(name:unknown,a:unknown){
    const planSha256=createHash("sha256").update(JSON.stringify(plan)).digest("hex");
    const focusedExecutionRunId="sim-foc-"+randomUUID();
    createExecutionRecords(
-    {id:focusedExecutionRunId,threadId:null,roundNumber:1,configurationSnapshot:{focusedRevalidation:{planSha256}} as never,continuityContext:"",projectPath:fixture,instructions:"Revalidación focalizada simulada del hallazgo "+fingerprint,status:"queued",startedAt:new Date().toISOString()},
+    {id:focusedExecutionRunId,threadId:null,roundNumber:1,configurationSnapshot:{focusedRevalidation:{planSha256}} as never,continuityContext:"",projectPath:projectFixture,instructions:"Revalidación focalizada simulada del hallazgo "+fingerprint,status:"queued",startedAt:new Date().toISOString()},
     []);
    // 7) Verificación focalizada con verificador determinista "fixed" (doble, cross-engine)
    const rejectedRecord={fingerprint,verdict:"rejected",title:"Reclamo descartado tras remediación simulada",description:"La ruta remediada cierra la frontera antes del cambio.",claimed_root_cause:"causa original alegada",trace:[{kind:"entrypoint",file:"src/api/handler.ts",line:1,scope:"handle",description:"Entrada de atacante."}],evidence:[{file:"src/api/handler.ts",line:1,description:"Comprobación de propiedad presente tras la remediación."}],reason:"la comprobación ahora precede al cambio"};
@@ -1057,9 +1174,9 @@ async function call(name:unknown,a:unknown){
    // 7) Transición final con evidencia real de revalidación
    if(focusedOutcome.status!=="evidence_ready")throw Error("La revalidación focalizada no produjo evidencia lista ("+focusedOutcome.status+" — "+(focusedOutcome.reason??"sin motivo")+"; intentos "+focusedOutcome.attempted+"; recibos "+focusedOutcome.receipts.length+"); no se marca verified_fixed.");
    transitionSecurityAuditRemediation(db,auditRunId,fingerprint,"verified_fixed",focusedOutcome.receipts);
-   return {simulation:true,auditRunId,fingerprint,auditInvocations:requests.length,focusedStatus:focusedOutcome.status,attempted:focusedOutcome.attempted,receipts:focusedOutcome.receipts.length,remediationState:"verified_fixed",provenance:"simulated",note:"Ciclo completo de remediación/revalidación ejecutado con los mecanismos originales y verificador determinista sobre fixture temporal; NO es una remediación real: la ejecución real sigue bloqueada.",blocked:REAL_BLOCK};
+   return {simulation:true,linkedExistingRun:Boolean(linkedRunId),auditRunId,fingerprint,auditInvocations,focusedStatus:focusedOutcome.status,attempted:focusedOutcome.attempted,receipts:focusedOutcome.receipts.length,remediationState:"verified_fixed",provenance:linkedRunId?"simulated-linked":"simulated",note:linkedRunId?"Ciclo vinculado al run completado indicado: la remediación y la revalidación focalizada quedaron registradas bajo ese auditRunId/fingerprint con los mecanismos originales y verificador determinista; el cambio remediador se aplicó sobre el proyecto del run. NO es una remediación real.":"Ciclo completo de remediación/revalidación ejecutado con los mecanismos originales y verificador determinista sobre fixture temporal; NO es una remediación real: la ejecución real sigue bloqueada.",blocked:REAL_BLOCK};
   }finally{
-   rmSync(fixture,{recursive:true,force:true});
+   if(cleanupFixture&&fixture)rmSync(fixture,{recursive:true,force:true});
   }
  }
  if(name==="audit_get_run"){
@@ -1074,7 +1191,7 @@ async function call(name:unknown,a:unknown){
   const executionMode=artifact?artifact.kind:"sin-artefacto";
   const prefixLabel=runId.split("-")[0];
   const consistency=artifact?(artifact.runId===runId&&artifact.kind.startsWith(prefixLabel==="sim"?"sim":prefixLabel==="contract"?"contract":prefixLabel==="real"?"real":"")?"consistente":"discrepante"):"sin-artefacto";
-  return {runId:row.runId,status:row.runStatus,profile:row.profile,projectPath:row.projectPath,sourceRef:row.sourceRef,sourceDirty:row.sourceDirty,executionMode,modeConsistency:consistency,budgetTokens:artifact?.budgetTokens??null,tokensUsed:artifact?.tokensUsed??null,provenance:"runtime",note:"Registro persistido por el orquestador en la BD aislada; modalidad desde el artefacto native-execution-mode.json (runtime, no reetiquetable). simulation y contract-test NO constituyen evidencia productiva."};
+  return {runId:row.runId,status:row.runStatus,profile:row.profile,projectPath:row.projectPath,sourceRef:row.sourceRef,sourceDirty:row.sourceDirty,executionMode,modeConsistency:consistency,budgetTokens:artifact?.budgetTokens??null,tokensUsed:artifact?.tokensUsed??null,tokensByEngine:artifact?.tokensByEngine??null,provenance:"runtime",note:"Registro persistido por el orquestador en la BD aislada; modalidad desde el artefacto native-execution-mode.json (runtime, no reetiquetable). simulation y contract-test NO constituyen evidencia productiva."};
  }
  throw Error("Unknown or disabled tool");
 }

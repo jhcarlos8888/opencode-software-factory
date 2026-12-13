@@ -457,6 +457,16 @@ export function initializeSecurityAuditSchema(db: DatabaseSync): void {
   if (!invocationColumns.some((column) => column.name === "cross_engine_evidence_json")) {
     db.exec("ALTER TABLE security_audit_invocations ADD COLUMN cross_engine_evidence_json TEXT");
   }
+  // Misión X §4: identidad EFECTIVA observada y decisión FAMR de la
+  // invocación (el modelo registrado al inicio es el SOLICITADO; la
+  // contingencia puede ejecutar otro). Aditivo y anulable: las filas
+  // históricas quedan sin evidencia (jamás se fabrica retrospectiva).
+  if (!invocationColumns.some((column) => column.name === "effective_model")) {
+    db.exec("ALTER TABLE security_audit_invocations ADD COLUMN effective_model TEXT");
+  }
+  if (!invocationColumns.some((column) => column.name === "famr_decision_id")) {
+    db.exec("ALTER TABLE security_audit_invocations ADD COLUMN famr_decision_id INTEGER");
+  }
   // Normalización F06: en el esquema antiguo `cross_engine = 1` solo señalaba
   // la asignación preferida (plan). Sin evidencia estructurada registrada, el
   // veredicto real pasa a 0: nunca se hereda un éxito sin evidencia.
@@ -1210,6 +1220,32 @@ export function setSecurityAuditInvocationSession(
     .run(sessionId, instanceId);
   if (Number(info.changes) === 0) {
     throw new Error(`invocación inexistente para sesión: ${instanceId}`);
+  }
+}
+
+/**
+ * Misión X §4: persiste la identidad EFECTIVA observada de una invocación
+ * (modelo realmente ejecutado tras la decisión FAMR, incluida la
+ * contingencia) y el id de la decisión del guard que la autorizó. Solo se
+ * escribe con evidencia real en el momento de la invocación; jamás se
+ * rellena retrospectivamente.
+ */
+export function setSecurityAuditInvocationFamrEvidence(
+  db: DatabaseSync,
+  instanceId: string,
+  evidence: { effectiveModel?: string | null; decisionId?: number | null },
+): void {
+  const info = db
+    .prepare(
+      "UPDATE security_audit_invocations SET effective_model = COALESCE(?, effective_model), famr_decision_id = COALESCE(?, famr_decision_id) WHERE instance_id = ?",
+    )
+    .run(
+      evidence.effectiveModel ?? null,
+      evidence.decisionId ?? null,
+      instanceId,
+    );
+  if (Number(info.changes) === 0) {
+    throw new Error(`invocación inexistente para evidencia FAMR: ${instanceId}`);
   }
 }
 
