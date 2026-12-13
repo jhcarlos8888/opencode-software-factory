@@ -85,3 +85,53 @@ del registro, activación del perfil y resumen antes del hijo interactivo).
 Pendiente solo del propietario: (1) aplicar la propuesta económica con ambos hashes;
 (2) tras el reset de cuota Go, verificar herramientas de Go-Claude/OpenCode antes de marcarlas.
 No se declara certificación integral.
+
+## §5 Cierre administrativo (sobre master `91ca0da`)
+
+RC8 se acepta como **versión experimental funcional**. No se inicia otra misión de desarrollo
+(ni RC9 ni ASE). Antes de aplicar la propuesta económica definitiva:
+
+- **Evidencia de herramientas de `opencode/muse-ember-1.1-free` revisada y suficiente**: sondeo
+  directo `opencode run --standalone` con rc=0 y herramienta de lectura observada, más la
+  delegación real `mode: real` (sesión `ses_d8e86f02affer8bQHZQZS3OEq5`) que leyó `TOKEN.txt`
+  y reprodujo su contenido exacto. Cumple el criterio existente (capacidad `tools` observada +
+  `toolsVerified`), el mismo patrón que los modelos ya verificados de la propuesta. La marca de
+  tiempo de la verificación vive en la evidencia preservada (el esquema de la propuesta no
+  admite `toolsVerifiedAt`; `validate` lo rechaza).
+- **Actualización exclusiva del modelo** en la propuesta definitiva (respaldo
+  `model-proposal-economico-definitivo.json.bak-20261213172709`): únicamente
+  `models[16].capabilities.tools=true` y `models[16].eligibility.toolsVerified=true`.
+  Diff profundo contra el respaldo: exactamente esas dos rutas. Se conservan los 27 favoritos,
+  las 7 asignaciones, el perfil `economic` predeterminado (7/7), los modelos de pago
+  deshabilitados y las asignaciones originales intactas. `validate` OK.
+- **Reserva de la delegación OpenCode**: terminó exitosamente, pero con reserva
+  `settled_unknown` de 100.000 tokens (`usage: null`, `unknown: true`). **No se declara consumo
+  exacto ni certificación integral.**
+- **Evidencias preservadas** en ubicación privada y persistente (permisos 600, sin secretos):
+  `~/.local/state/factory-gateway/acceptance-evidence-rc8-91ca0da/` (`evidence-final-4oajbuta.json`,
+  `evidence-probe-c9b7u9xb.json`, `RESUMEN.md`, `SHA256SUMS`).
+- **Preview regenerado** (sin aplicar; el registro canónico no se modificó):
+  `configHash=2c0b5145f5ba0f0004b6cf60040a9a8d6db27cd0e53a5744f0717616c21ea83c` (sin cambios),
+  `proposalHash=edce49806d104f4552f1f528206ac11c17796b50679470ff8306c1d0ea99d86d` (vigente).
+
+Aplicación humana (único gesto pendiente, en tu terminal):
+
+```bash
+python3 native/models.py import \
+  --state-dir ~/.local/state/factory-gateway \
+  --file ~/.local/state/factory-gateway/proposals/model-proposal-economico-definitivo.json \
+  --apply \
+  --expect-hash 2c0b5145f5ba0f0004b6cf60040a9a8d6db27cd0e53a5744f0717616c21ea83c \
+  --expect-proposal-hash edce49806d104f4552f1f528206ac11c17796b50679470ff8306c1d0ea99d86d
+```
+
+Arranque diario y primera sesión:
+
+```bash
+factory-claude start <tu-proyecto>   # coordinador por catálogo + gateway + perfil; verifica la línea de resumen
+```
+
+Primera sesión: crea primero una tarea **Quick** de solo lectura (sin delegación) y confirma
+en el ledger que la ronda queda registrada; después una tarea **Adaptive** pequeña (p. ej.
+`architect`+`build`) y revisa identidad de modelo, eventos `usage-tokens` y estado final antes
+de declarar éxito. Ninguna inferencia nueva se ejecutó en este cierre administrativo.
