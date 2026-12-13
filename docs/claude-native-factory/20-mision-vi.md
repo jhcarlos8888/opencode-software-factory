@@ -25,11 +25,19 @@ Corrección (`claude-adapter.mts`, colector extraído y testeable):
 - `result` no-string en un terminal «exitoso» ⇒ `sdk_result_missing`.
 - Se preservan identidades observadas por turno, `toolsUsed`, eventos y
   uso (el `usage` terminal manda; si no, suma por mensajes), con caché.
-- `structured_output` **no** existe como campo de `SDKResultSuccess` en el
-  SDK instalado (verificado en sus tipos): no se fabrica ni se extrae nada.
+- `structured_output` **sí** existe como campo opcional de
+  `SDKResultSuccess` en el SDK 0.3.322 (`structured_output?: unknown`,
+  sdk.d.ts:6202), junto a `outputFormat?: OutputFormat` en las opciones
+  (:2058). **Errata (Misión VII §6):** la afirmación original de este
+  documento («no existe») era falsa — la verificación MVI cortó la ventana
+  de tipos antes de la línea 6202. Corrección: el colector lo expone tal
+  cual (también en `ClaudeNativeResult.structuredOutput`), jamás como
+  `text` ni sustituto del `result` terminal; activar `outputFormat` pactado
+  con proveedores reales queda fuera de alcance hasta demostrar
+  compatibilidad sintética por ruta.
 - El parser estricto y el certificador no se debilitaron; no se fabrica JSON.
 
-Regresiones: `test_claude_adapter_sdk_collector` (9 casos sintéticos:
+Regresiones: `test_claude_adapter_sdk_collector` (10 casos sintéticos (el 10º, Misión VII §6: `structured_output` expuesto sin sustituir `text`):
 éxito con narración, transcript separado, identidad, sin terminal,
 truncado, error tipado, `is_error`, result no-string, finish prematuro).
 
