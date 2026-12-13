@@ -43,6 +43,13 @@ const UPSTREAMS=new Map<string,Upstream>();
 for(const p of PROVIDERS){
  const base=(process.env[`FACTORY_GATEWAY_UPSTREAM_${suffix(p)}`]??"").replace(/\/+$/,"");
  if(!base)continue;
+ // Misión final §5: LM Studio es SOLO loopback. Un upstream lmstudio no-loopback
+ // se descarta en silencio (proveedor ausente): esta excepción local jamás
+ // habilita endpoints arbitrarios ni exige/traiga clave falsa.
+ if(p==="lmstudio"){
+   let host="";try{host=new URL(base).hostname;}catch{}
+   if(host!=="127.0.0.1"&&host!=="localhost"&&host!=="::1")continue;
+ }
  const protocol=(process.env[`FACTORY_GATEWAY_PROTOCOL_${suffix(p)}`]??((p==="opencode-go"||p==="openrouter")?"anthropic":"openai")) as "anthropic"|"openai";
  UPSTREAMS.set(p,{base,keyEnv:process.env[`FACTORY_GATEWAY_KEYENV_${suffix(p)}`]??"",protocol:protocol==="anthropic"?"anthropic":"openai"});
 }
