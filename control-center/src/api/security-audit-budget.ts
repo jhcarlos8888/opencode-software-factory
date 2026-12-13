@@ -486,6 +486,19 @@ export function planSecurityAuditHuntWave(
   ledger: SecurityAuditBudgetLedger,
   unitIds: readonly string[],
   committedVerifiers = 0,
+  options?: {
+    /**
+     * Misión IX §2: continuación de UNA ola lógica entre segmentos de una MISMA
+     * auditoría reanudada. Sin esta opción el perfil quick rechaza toda ola con
+     * `wavesStarted >= 1` (una sola ola por ejecución); un run reanudado cuya
+     * primera ola quedó interrumpida jamás podría continuar (las unidades se
+     * diferían para siempre). Solo la activa el orquestador cuando el segmento
+     * actual es una reanudación del mismo run; el límite por ejecución
+     * (`wavesRun >= 1` en phaseTwoHunting) y el presupuesto total persistido se
+     * siguen aplicando, así que no amplía ni el gasto ni la ventana.
+     */
+    allowQuickWaveContinuation?: boolean;
+  },
 ): SecurityAuditWaveResult {
   if (!Array.isArray(unitIds) || unitIds.some((id) => typeof id !== "string" || id.length === 0)) {
     throw new SecurityAuditBudgetConfigError("unitIds debe ser una lista de strings no vacíos");
@@ -495,7 +508,7 @@ export function planSecurityAuditHuntWave(
   if (ledger.reserved.recon > 0) {
     return { ok: false, reason: "reconnaissance_not_completed", unitIds };
   }
-  if (ledger.profile === "quick" && ledger.wavesStarted >= 1) {
+  if (ledger.profile === "quick" && ledger.wavesStarted >= 1 && options?.allowQuickWaveContinuation !== true) {
     return { ok: false, reason: "quick_profile_single_wave", unitIds };
   }
 

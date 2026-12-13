@@ -1247,6 +1247,8 @@ interface AuditContext {
   retirementReasons: Map<string, string>;
   results: SecurityAuditInvocationResult[];
   phasesComplete: number[];
+  /** Misión IX §2: true cuando este segmento reanuda el mismo run. */
+  resumed: boolean;
   unvalidated: Set<string>;
   deferred: Set<string>;
   pendingReasons: Set<SecurityAuditIncompleteReason>;
@@ -1911,7 +1913,10 @@ function planHunterWave(ctx: AuditContext): {
       previousHunterEngine ? (previousHunterEngine === "opencode" ? "claude" : "opencode") : undefined,
     );
     ctx.cursor += 1;
-    if (!isFreshOwner(entry)) {
+    // Misión IX §2: barrido completo del pool desde el cursor (antes solo se
+    // probaba UNA opción adicional, lo que descartaba owners frescos válidos
+    // y forzaba re-caza del mismo owner con ventana `[filled, visible)`).
+    for (let step = 1; step < HUNTER_POOL.length && !isFreshOwner(entry); step += 1) {
       entry = pickRosterEntry(ctx.config.roster, HUNTER_POOL, ctx.cursor);
       ctx.cursor += 1;
     }
@@ -1932,6 +1937,10 @@ function planHunterWave(ctx: AuditContext): {
     ctx.budget,
     assignable.map((assignment) => assignment.unit.coverage_id),
     committedValidationCalls(ctx),
+    // Misión IX §2: una ola quick interrumpida en un segmento anterior del
+    // MISMO run puede continuar en la reanudación; sin esto, las unidades
+    // diferidas jamás se cazaban y la cobertura quedaba incompleta siempre.
+    { allowQuickWaveContinuation: ctx.resumed },
   );
   if (!gate.ok) {
     return {
@@ -2389,7 +2398,44 @@ async function runPostWaveCritic(ctx: AuditContext, wave: number): Promise<boole
   return true;
 }
 
+/**
+ * Misión IX §2: en la reanudación del mismo run, las unidades `deferred` por
+ * motivos de presupuesto/ola de un segmento anterior vuelven a `planned`:
+ * el presupuesto y la ventana persistidos siguen mandando (la puerta de la
+ * ola volverá a diferirlas si de verdad no hay financiación), pero ya no
+ * quedan invisibles para siempre. Otros motivos de diferimiento (p. ej.
+ * evidencia previa sin propiedad) NO se resucitan.
+ */
+const RESUMABLE_DEFERRAL_REASONS = new Set([
+  "hunt_budget_exhausted",
+  "budget_cannot_reserve_critics_and_validation",
+  "critic_budget_exhausted",
+  "quick_profile_single_wave",
+]);
+
+function resurrectDeferredUnits(ctx: AuditContext): number {
+  let count = 0;
+  for (const unit of ctx.units.values()) {
+    if (unit.status !== "deferred") continue;
+    const resumable = unit.unresolved.filter((reason) => RESUMABLE_DEFERRAL_REASONS.has(reason));
+    if (resumable.length === 0) continue;
+    unit.unresolved = unit.unresolved.filter((reason) => !RESUMABLE_DEFERRAL_REASONS.has(reason));
+    unit.status = "planned";
+    ctx.deferred.delete(unit.coverage_id);
+    count += 1;
+  }
+  if (count > 0) {
+    ctx.deps.log({
+      area: "SECURITY-AUDIT",
+      kind: "info",
+      message: `Reanudación: ${count} unidad(es) deferred por presupuesto/ola vuelven a planned (el presupuesto persistido sigue limitando la ola).`,
+    });
+  }
+  return count;
+}
+
 async function phaseTwoHunting(ctx: AuditContext): Promise<void> {
+  if (ctx.resumed) resurrectDeferredUnits(ctx);
   let wavesRun = 0;
   while (wavesRun < MAX_HUNTER_WAVES) {
     if (ctx.deps.isCancelled()) {
@@ -4071,6 +4117,7 @@ function createContext(
     retirementReasons: new Map(),
     results: [],
     phasesComplete,
+    resumed: Boolean(config.resumeRunId),
     // F03: los sets/mapas de trabajo se HIDRATAN del estado persistido antes
     // de continuar; sin snapshot empiezan vacíos (run nuevo o JSON corrupto).
     unvalidated: new Set(workState?.unvalidated ?? []),

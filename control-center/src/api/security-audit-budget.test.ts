@@ -214,6 +214,14 @@ test("quick runs exactly one hunter wave with one reserved critic", () => {
       assert.equal(second.reason, "quick_profile_single_wave");
       assert.deepEqual(second.unitIds, ["d"]);
     }
+    // Misión IX §2: la continuación explícita (solo reanudación del mismo run)
+    // permite continuar la ola lógica dentro del TOTAL persistido, sin
+    // ampliarlo; sin la opción sigue rechazando (invariante anterior).
+    const continuation = planSecurityAuditHuntWave(first.ledger, ["d"], 0, {
+      allowQuickWaveContinuation: true,
+    });
+    assert.equal(continuation.ok, true);
+    if (continuation.ok) assert.equal(continuation.launched, 1);
   }
 });
 
