@@ -145,6 +145,31 @@ Tres capas que no debes confundir: **asignación** (qué especialista usa qué m
 - Precio cero «verificado» exige reverificación; cuota incluida y coste desconocido son categorías distintas y se muestran como tales.
 - Sin autorización no hay consumo de pago adicional: nada de «Use Balance», descargas de modelos ni activación de proveedores de pago por parte de la fábrica.
 
+## Matriz económica definitiva (perfil predeterminado: `economic`)
+
+El perfil **economic** es el predeterminado del launcher (`factory-claude start`/`activate` sin perfil), de `/factory:activate` sin argumento y de proyectos nuevos; un proyecto con otro perfil explícito lo conserva. Las **asignaciones globales originales no se tocan**: la matriz se aplica como superposición del perfil.
+
+| Especialista | Motor | Modelo efectivo (perfil economic) |
+|---|---|---|
+| Architect | Claude | `opencode-go-claude/deepseek-v4.1-flash` |
+| Build | OpenCode | `opencode-go/mimo-v2.6-flash` |
+| Cloud-Arbiter | Claude | `opencode-go-claude/deepseek-v4.1-flash` |
+| Implementer | OpenCode | `opencode-go/glm-5.3-flash` |
+| Reverse | OpenCode | `opencode-go/deepseek-v4.1-flash` |
+| Reviewer | Claude | `opencode-go-claude/glm-5.3-flash` |
+| Tester | OpenCode | `opencode-go/mimo-v2.6-flash` |
+
+Coordinador principal preferido: DeepSeek V4.1 Flash vía OpenCode Go. `factory-claude start` (y `factory-claude coordinator auto`) selecciona ANTES de la sesión un coordinador autorizado **disponible** — Go si su cuota responde a un sondeo mínimo (caché 1 h) → OpenRouter Ember Free → LM Studio local — vía `--settings` por proceso (tu configuración global no se toca; si Claude Code no permite migrar una sesión activa, la recuperación es sesión nueva + contexto SessionStart: nunca se repiten peticiones ambiguas).
+
+Contingencias **persistidas** en el registro (preferencias `preferredModels` con `agent-preferred-first` + favoritos por motor; el motor jamás cambia en silencio: `allowEngineChange=false`):
+
+- **Claude Code:** Go vía Anthropic (DeepSeek/GLM/MiMo Flash, Ember Free) → OpenRouter Ember Free → Groq elegible → NVIDIA elegible → LM Studio.
+- **OpenCode:** Go del ejecutor → OpenCode Free oficial (`*-free`) → OpenRouter → Groq → NVIDIA → LM Studio.
+
+Favoritos por motor y proveedor (24 en la propuesta definitiva; favorito ≠ registrado ≠ autorizado ≠ elegible ≠ disponible ≠ observado — un favorito puede estar pendiente, p. ej. Groq/NVIDIA deshabilitados y sin verificar). Coste marginal cero en todo lo económico: **Use Balance jamás**, modelos de pago deshabilitados, herramientas Go-Claude aún `toolsVerified=false` mientras la cuota semanal Go siga agotada (la selección cae entonces a OpenRouter; detalle en el doc 29).
+
+Propuesta definitiva preparada (NO aplicada): `~/.local/state/factory-gateway/proposals/model-proposal-economico-definitivo.json` (`validate` OK; preview «Asignaciones: cambios 0»). Aplicación solo humana con doble hash (`configHash=2c0b5145f5ba0f0004b6cf60040a9a8d6db27cd0e53a5744f0717616c21ea83c`, `proposalHash=4fe61441e43133faab0f705236a5e52112ae114485d843028824645656407391`; comando exacto en el doc 29). La propuesta económica anterior (RC8) queda **superada: no aplicar**.
+
 ## LM Studio local (contingencia sin coste)
 
 LM Studio puede actuar como proveedor local gratuito tras el gateway, sin clave y **solo en loopback** (`127.0.0.1`); un upstream no-loopback descarta el proveedor (fail-closed). El gateway envía el ID desnudo del modelo y usa el `usage` que el servidor LM Studio realmente devuelve si lo devuelve (no se inventa telemetría).
@@ -187,7 +212,7 @@ Si el servidor está apagado o el modelo no está cargado, el gateway simplement
 
 > **Instancias obsoletas (RC8):** `gateway start` guarda la huella de la configuración efectiva en `$STATE/gateway-config.json`. Si ya hay un gateway en marcha con **otra** configuración (o sin huella), el arranque se niega con instrucciones de parar y rearrancar — nunca reutiliza en silencio. `gateway stop` elimina la huella.
 >
-> **Propuesta económica preparada (no aplicada):** `~/.local/state/factory-gateway/proposals/model-proposal-economico-rc8.json` — `validate` OK y `preview` con «Asignaciones: cambios 0» (solo cambios aditivos: LM Studio habilitado/activo/`toolsVerified`, plantilla `economic` 7/7, favoritos por tier). Aplicación humana con doble hash (`configHash=2c0b5145…`, `proposalHash=442e0600…`; detalle y comando exacto en el doc 28). Favoritos ≠ elegibles ≠ disponibles: un favorito solo se usa si además es elegible y está disponible en el registro.
+> **Propuesta económica (2026-12-13):** la definitiva sustituye a la de RC8 (ver «Matriz económica definitiva» arriba y el doc 29); la de RC8 no debe aplicarse — `validate` OK y `preview` con «Asignaciones: cambios 0» (solo cambios aditivos: LM Studio habilitado/activo/`toolsVerified`, plantilla `economic` 7/7, favoritos por tier). Aplicación humana con doble hash (`configHash=2c0b5145…`, `proposalHash=442e0600…`; detalle y comando exacto en el doc 28). Favoritos ≠ elegibles ≠ disponibles: un favorito solo se usa si además es elegible y está disponible en el registro.
 
 ## Manual rápido (10 pasos)
 
@@ -249,8 +274,8 @@ Empieza siempre por `/factory:doctor` y `/factory:status` dentro de Claude Code.
 Comandos reales de esta versión (resultados registrados en el [doc 24](docs/claude-native-factory/24-mision-x.md), el [doc 25](docs/claude-native-factory/25-cierre-tecnico-rc6.md) y el [doc 26](docs/claude-native-factory/26-mision-final-operativa.md)):
 
 ```bash
-python3 -m pytest native/test_pilot.py -q                                   # 76/76
-python3 -W error::ResourceWarning -m unittest native.test_pilot              # 76/76 OK
+python3 -m pytest native/test_pilot.py -q                                   # 78/78
+python3 -W error::ResourceWarning -m unittest native.test_pilot              # 78/78 OK
 python3 scripts/provision-provider-secrets.test.py                           # 8/8 OK
 bash scripts/verify-factory.sh                                               # estricto, PASS (×2)
 (cd control-center && npm run verify)                                        # orquestación 687 ✔ + tipos + estricto
