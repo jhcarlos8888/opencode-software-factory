@@ -1,6 +1,7 @@
 import {spawn} from "node:child_process";
 import {createHash} from "node:crypto";
-import {existsSync, lstatSync, readdirSync, realpathSync, statSync} from "node:fs";
+import {existsSync, lstatSync, readdirSync, realpathSync, rmSync, statSync} from "node:fs";
+import {activeSandboxGrant, buildSandboxCommand, prepareSandboxExecutorRoot, sandboxGrantsPath} from "./sandbox.mjs";
 import {homedir} from "node:os";
 import {isAbsolute, join, relative, resolve, sep} from "node:path";
 import {isSensitiveFilesystemPath} from "../../control-center/src/api/filesystem-guards.js";
@@ -96,7 +97,7 @@ function reaExecutable(): string {
   }
   return "rea";
 }
-interface RunResult { code: number | null; stdout: string; stderr: string; truncated: boolean; durationMs: number; timedOut: boolean; }
+interface RunResult { code: number | null; stdout: string; stderr: string; truncated: boolean; durationMs: number; timedOut: boolean; sandboxed?: boolean; }
 function runRea(args: string[], timeout: number, signal: AbortSignal): Promise<RunResult> {
   return new Promise((resolvePromise) => {
     const t0 = Date.now();
@@ -104,9 +105,35 @@ function runRea(args: string[], timeout: number, signal: AbortSignal): Promise<R
     for (const k of ["PATH", "HOME", "GHIDRA_INSTALL_DIR", "JAVA_HOME", "REA_APKTOOL_COMMAND", "REA_JADX_MCP_JAR"]) {
       const v = process.env[k]; if (typeof v === "string" && v) env[k] = v;
     }
+    // Misión VII §5: aislamiento efectivo opt-in vía bwrap (misma maquinaria
+    // de grants del sandbox general). FACTORY_REA_SANDBOX=1 sin estado/grant
+    // vigente es FAIL-CLOSED: REA no se ejecuta en absoluto. Sin la marca,
+    // rigen las capas propias del adaptador (confinamiento, env allowlist,
+    // límites, kill de grupo) y la evidencia lo declara.
+    let spawnFile: string, spawnArgs: string[], spawnEnv: Record<string, string>, sandboxed = false, sandboxRoot: string | null = null;
+    const cleanupSandbox = () => { if (sandboxRoot) { try { rmSync(sandboxRoot, {recursive: true, force: true}); } catch {} } };
+    try {
+      if (process.env.FACTORY_REA_SANDBOX === "1") {
+        const stateDir = process.env.FACTORY_NATIVE_STATE_DIR;
+        if (!stateDir) throw fail("FACTORY_REA_SANDBOX=1 exige FACTORY_NATIVE_STATE_DIR con un grant de sandbox vigente para el proyecto (fail-closed).");
+        const {grant, reason} = activeSandboxGrant(stateDir, ROOT);
+        if (!grant) throw fail("REA sandbox: " + reason + " (fail-closed: REA no se ejecuta).");
+        const exeAbs = (() => { const configured = reaExecutable(); if (isAbsolute(configured)) return configured;
+          for (const dir of (process.env.PATH ?? "").split(":")) { const cand = join(dir, "rea"); try { if (existsSync(cand)) return cand; } catch {} }
+          throw fail("REA sandbox: ejecutable rea no resoluble a ruta absoluta (fail-closed)."); })();
+        const executor = prepareSandboxExecutorRoot(stateDir, grant.id);
+        sandboxRoot = executor.root;
+        const sandboxEnv = {...env, HOME: executor.home, XDG_DATA_HOME: executor.data, XDG_STATE_HOME: executor.state, XDG_CACHE_HOME: executor.cache};
+        const extraRoBinds = [process.env.GHIDRA_INSTALL_DIR, process.env.JAVA_HOME].filter((v): v is string => typeof v === "string" && v.length > 0 && existsSync(v));
+        const spec = buildSandboxCommand({binary: exeAbs, args, projectPath: ROOT, executorRoot: executor.root, grant, env: sandboxEnv, extraRoBinds, forbiddenBindPrefixes: [join(stateDir, "control-center"), sandboxGrantsPath(stateDir), join(stateDir, "sandbox-receipts.jsonl")], unshareNet: true});
+        spawnFile = spec.file; spawnArgs = spec.args; spawnEnv = {}; sandboxed = true;
+      } else {
+        spawnFile = reaExecutable(); spawnArgs = args; spawnEnv = env;
+      }
+    } catch (e) { cleanupSandbox(); resolvePromise({code: null, stdout: "", stderr: String(e), truncated: false, durationMs: Date.now() - t0, timedOut: false}); return; }
     let child: ReturnType<typeof spawn>;
-    try { child = spawn(reaExecutable(), args, {env, shell: false, cwd: ROOT, detached: true, stdio: ["ignore", "pipe", "pipe"]}); }
-    catch (e) { resolvePromise({code: null, stdout: "", stderr: String(e), truncated: false, durationMs: Date.now() - t0, timedOut: false}); return; }
+    try { child = spawn(spawnFile, spawnArgs, {env: spawnEnv, shell: false, cwd: ROOT, detached: true, stdio: ["ignore", "pipe", "pipe"]}); }
+    catch (e) { cleanupSandbox(); resolvePromise({code: null, stdout: "", stderr: String(e), truncated: false, durationMs: Date.now() - t0, timedOut: false, sandboxed}); return; }
     const chunks: Buffer[] = []; let total = 0; let truncated = false; let timedOut = false; let killed = false;
     const timer = setTimeout(() => { timedOut = true; kill(); }, timeout);
     const onAbort = () => { kill(); };
@@ -133,13 +160,15 @@ function runRea(args: string[], timeout: number, signal: AbortSignal): Promise<R
       clearTimeout(timer); if (killTimer) clearTimeout(killTimer);
       try { child.stdout.destroy(); child.stderr.destroy(); } catch {}
       signal.removeEventListener("abort", onAbort);
-      resolvePromise({code: null, stdout: Buffer.concat(chunks).toString("utf8"), stderr: String(e), truncated, durationMs: Date.now() - t0, timedOut});
+      cleanupSandbox();
+      resolvePromise({code: null, stdout: Buffer.concat(chunks).toString("utf8"), stderr: String(e), truncated, durationMs: Date.now() - t0, timedOut, sandboxed});
     });
     child.on("close", (code) => {
       clearTimeout(timer); if (killTimer) clearTimeout(killTimer);
       try { child.stdout.destroy(); child.stderr.destroy(); } catch {}
       signal.removeEventListener("abort", onAbort);
-      resolvePromise({code, stdout: Buffer.concat(chunks).toString("utf8"), stderr: Buffer.concat(errChunks).toString("utf8"), truncated, durationMs: Date.now() - t0, timedOut});
+      cleanupSandbox();
+      resolvePromise({code, stdout: Buffer.concat(chunks).toString("utf8"), stderr: Buffer.concat(errChunks).toString("utf8"), truncated, durationMs: Date.now() - t0, timedOut, sandboxed});
     });
   });
 }
@@ -153,7 +182,7 @@ function evidence(tool: string, args: string[], r: RunResult, extra: Record<stri
     evidenceId: "sha256:" + digestOf(tool + "\n" + args.join("\n") + "\n" + r.stdout),
     ...(errorKind ? {error: errorKind} : {}),
     tool, command: "rea", args: args.map((a) => a === ROOT || a.startsWith(ROOT + sep) ? relative(ROOT, a) || "." : a),
-    exitCode: r.code, durationMs: r.durationMs, timedOut: r.timedOut, truncated: r.truncated,
+    exitCode: r.code, durationMs: r.durationMs, timedOut: r.timedOut, truncated: r.truncated, sandboxed: r.sandboxed === true,
     cancelled: r.code === null && !r.timedOut,
     stderr: redactText(r.stderr).slice(0, 2000) || null,
     output: parsed ?? cleanStdout.slice(0, 200_000),

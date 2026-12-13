@@ -42,6 +42,7 @@ export {modelIdentityMatches,gatewayEnvPresent,sdkChildEnv} from "./claude-subpr
 export interface ClaudeNativeResult{
  text:string;                            // SOLO respuesta final del SDK (campo result del evento terminal)
  transcriptText?:string;                // evidencia: todas las narraciones de asistente concatenadas
+ structuredOutput?:unknown;             // SDK 0.3.322: tal cual del terminal; no sustituye a text
  stopReason?:string|null;
  truncated?:boolean;
  requestedModelId:string;
@@ -67,14 +68,14 @@ export function cancelledError():Error{return Error("cancelled");}
 // El parser/exportador jamás fabrica JSON: si el stream termina sin un
 // evento terminal exitoso, finish() falla cerrado.
 export interface SdkCollected{
- text:string; transcriptText:string; resultText:string|null;
+ text:string; transcriptText:string; resultText:string|null; structuredOutput:unknown;
  stopReason:string|null; truncated:boolean; terminalOk:boolean;
  sessionId:string|null; events:string[]; toolsUsed:string[];
  observedModelId:string|null; observedModelIds:string[];
  usage:{inputTokens:number|null;outputTokens:number|null;cacheReadTokens?:number|null;cacheCreationTokens?:number|null}|null;
 }
 export function createSdkCollector(){
- let transcriptText="",resultText:string|null=null,sessionId:string|null=null,observedModelId:string|null=null;
+ let transcriptText="",resultText:string|null=null,structuredOutput:unknown=null,sessionId:string|null=null,observedModelId:string|null=null;
  let stopReason:string|null=null,terminalOk=false;
  const events:string[]=[];const toolsUsed:string[]=[];const observedModelIds:string[]=[];
  const noteModel=(m:unknown)=>{if(typeof m==="string"&&m){observedModelId=m;if(!observedModelIds.includes(m))observedModelIds.push(m);}};
@@ -110,6 +111,10 @@ export function createSdkCollector(){
    terminalOk=true;
    const rt=(msg as {result?:unknown}).result;
    resultText=typeof rt==="string"?rt:null;
+   // Misión VII §6: SDK 0.3.322 declara structured_output?:unknown en el
+   // resultado terminal. Se expone tal cual (jamás como text ni sustituto):
+   // su uso contractual exige outputFormat pactado, no activo en esta ruta.
+   if("structured_output" in msg)structuredOutput=(msg as {structured_output?:unknown}).structured_output;
    const sr=(msg as {stop_reason?:unknown}).stop_reason;
    if(typeof sr==="string")stopReason=sr;
    if(topUsage){resultUsage={inputTokens:num(topUsage.input_tokens),outputTokens:num(topUsage.output_tokens),cacheReadTokens:num(topUsage.cache_read_input_tokens),cacheCreationTokens:num(topUsage.cache_creation_input_tokens)};}
@@ -128,7 +133,7 @@ export function createSdkCollector(){
   // text = SOLO la respuesta final auténtica del SDK (campo result). El
   // transcript completo (narraciones intermedias) queda en transcriptText
   // como evidencia, jamás mezclado con la salida contractual.
-  return {text:resultText,transcriptText,resultText,stopReason,truncated,terminalOk,sessionId,events,toolsUsed,observedModelId,observedModelIds,usage};
+  return {text:resultText,transcriptText,resultText,structuredOutput,stopReason,truncated,terminalOk,sessionId,events,toolsUsed,observedModelId,observedModelIds,usage};
  };
  return {push,finish};
 }
@@ -187,7 +192,7 @@ export async function runClaudeNative(req:ClaudeNativeRequest,queryFn?:ClaudeQue
    }
    if(ac.signal.aborted)throw cancelledError();
    const c=collector.finish();
-   return {text:c.text,transcriptText:c.transcriptText,resultText:c.resultText,stopReason:c.stopReason,truncated:c.truncated,usage:c.usage,sessionId:c.sessionId,events:c.events,observedModelId:c.observedModelId,observedModelIds:c.observedModelIds,toolsUsed:c.toolsUsed};
+   return {text:c.text,transcriptText:c.transcriptText,resultText:c.resultText,structuredOutput:c.structuredOutput,stopReason:c.stopReason,truncated:c.truncated,usage:c.usage,sessionId:c.sessionId,events:c.events,observedModelId:c.observedModelId,observedModelIds:c.observedModelIds,toolsUsed:c.toolsUsed};
   };
  }
  try{
@@ -208,7 +213,7 @@ export async function runClaudeNative(req:ClaudeNativeRequest,queryFn?:ClaudeQue
   const observedIds=Array.isArray(out.observedModelIds)?out.observedModelIds.map(String).filter(Boolean):(typeof out.observedModelId==="string"&&out.observedModelId?[out.observedModelId]:[]);
   return {
    text:out.text, transcriptText:typeof out.transcriptText==="string"?out.transcriptText:out.text,
-   stopReason:typeof out.stopReason==="string"?out.stopReason:null, truncated:out.truncated===true,
+   stopReason:typeof out.stopReason==="string"?out.stopReason:null, truncated:out.truncated===true, structuredOutput:out.structuredOutput??null,
    usage, usageKnown,
    requestedModelId:req.modelId,
    observedModelId:typeof out.observedModelId==="string"?out.observedModelId:(observedIds.length?observedIds[observedIds.length-1]:null),

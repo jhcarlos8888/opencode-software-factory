@@ -2,7 +2,7 @@ import {createInterface} from "node:readline";
 import {randomUUID,createHash} from "node:crypto";
 import {homedir} from "node:os";
 import {join,resolve,dirname} from "node:path";
-import {mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync,readFileSync,existsSync,appendFileSync,chmodSync,statSync} from "node:fs";
+import {mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync,readFileSync,existsSync,appendFileSync,chmodSync,statSync,lstatSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {spawn,type ChildProcess} from "node:child_process";
 import {createServer as netServer} from "node:net";
@@ -24,6 +24,7 @@ function auditDebugLog(line:string):void{
  const path=process.env.FACTORY_AUDIT_DEBUG_LOG; if(!path)return;
  try{
   const clean=line.replace(/sk-[A-Za-z0-9_-]{8,}/g,"sk-[REDACTED]").replace(/(api[_-]?key|token|secret|password)\s*[:=]\s*\S+/gi,"$1=[REDACTED]");
+  try{const lst=lstatSync(path);if(lst.isSymbolicLink())return;}catch{}
   if(existsSync(path)){
    try{chmodSync(path,0o600);}catch{}
    try{const sz=statSync(path).size;if(sz>262144){const tail=readFileSync(path).subarray(Math.floor(sz/2)).toString();writeFileSync(path,tail,{mode:0o600});}}catch{}
@@ -139,7 +140,7 @@ function readExecutionMode(runId:string):ExecutionModeArtifact|null{
   // un artefacto movido, copiado o rehecho sobre otro run no tiene autoridad.
   if(typeof parsed.runId!=="string"||parsed.runId!==runId)return null;
   if(parsed.kind!=="simulation"&&parsed.kind!=="contract-test"&&parsed.kind!=="real")return null;
-  return {kind:parsed.kind,recordedAt:String(parsed.recordedAt??""),contractBinary:Boolean(parsed.contractBinary),budgetTokens:typeof parsed.budgetTokens==="number"&&Number.isFinite(parsed.budgetTokens)?parsed.budgetTokens:null,tokensUsed:typeof parsed.tokensUsed==="number"&&Number.isFinite(parsed.tokensUsed)?parsed.tokensUsed:null,runId};
+  return {kind:parsed.kind,recordedAt:String(parsed.recordedAt??""),contractBinary:Boolean(parsed.contractBinary),budgetTokens:typeof parsed.budgetTokens==="number"&&Number.isFinite(parsed.budgetTokens)?parsed.budgetTokens:null,tokensUsed:typeof parsed.tokensUsed==="number"&&Number.isFinite(parsed.tokensUsed)?parsed.tokensUsed:null,unknownUsageTurns:typeof parsed.unknownUsageTurns==="number"&&Number.isSafeInteger(parsed.unknownUsageTurns)&&parsed.unknownUsageTurns>=0?parsed.unknownUsageTurns:null,runId};
  }catch{return null;}
 }
 /** Roster productivo: motores y modelos AUTORITATIVOS de las asignaciones de la BD (nunca argumentos). */
@@ -220,7 +221,7 @@ async function waitForServerIdle(handle:ServerHandle,sessionId:string,timeoutMs:
 const defs=[
  {name:"audit_status",description:"Estado del flujo de auditoría de seguridad nativo (simulación disponible; real bloqueada).",inputSchema:{type:"object",properties:{},additionalProperties:false}},
  {name:"audit_run_simulated",description:"Ejecuta el orquestador real completo (reconocimiento, cobertura, hunters, críticos, verificación, consolidación, presupuestos, reportes) contra un fixture temporal con invoker determinista; sin motores ni gasto. Perfil quick, standard o deep.",inputSchema:{type:"object",properties:{profile:{type:"string",enum:["quick","standard","deep"]}},additionalProperties:false}},
- {name:"audit_run_real",description:"Ruta productiva de auditoría contra el motor OpenCode real (gates: FACTORY_NATIVE_AUDIT_REAL + presupuesto + perfil + binario; deshabilitada por defecto). Perfiles quick/standard/deep.",inputSchema:{type:"object",properties:{profile:{type:"string",enum:["quick","standard","deep"]},scopePaths:{type:"array",items:{type:"string",minLength:1,maxLength:200},minItems:1,maxItems:50}},required:["scopePaths"],additionalProperties:false}},
+ {name:"audit_run_real",description:"Ruta productiva de auditoría contra el motor OpenCode real (gates: FACTORY_NATIVE_AUDIT_REAL + presupuesto + perfil + binario; deshabilitada por defecto). Perfiles quick/standard/deep. Con resumeRunId: REANUDA un run incompleto (mismo proyecto/origen verificado por el orquestador, presupuesto/consumo semilla acumulados, lock anti-duplicado); sin scopePaths en ese caso.",inputSchema:{type:"object",properties:{profile:{type:"string",enum:["quick","standard","deep"]},scopePaths:{type:"array",items:{type:"string",minLength:1,maxLength:200},minItems:1,maxItems:50},resumeRunId:{type:"string",minLength:1,maxLength:64}},required:[],additionalProperties:false}},
  {name:"evaluate_certification",description:"Certificador determinista: evalúa por código modalidad real, estado, validadores oficiales, finalización e integridad; rechaza simulaciones y evidencia insuficiente.",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64}},required:["runId"],additionalProperties:false}},
  {name:"audit_cancel_run",description:"Cancela un run de auditoría en curso (otra sesión): marca cancelled_by_user y el orquestador lo detecta y detiene la simulación.",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64}},required:["runId"],additionalProperties:false}},
  {name:"audit_get_run",description:"Consulta un run de auditoría persistido en la BD aislada (procedencia runtime).",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64}},required:["runId"],additionalProperties:false}},
@@ -268,11 +269,15 @@ async function call(name:unknown,a:unknown){
   }
  }
  if(name==="audit_run_real"){
-  if(Object.keys(args).some(k=>k!=="profile"&&k!=="scopePaths"))throw Error("Unexpected arguments");
+  if(Object.keys(args).some(k=>k!=="profile"&&k!=="scopePaths"&&k!=="resumeRunId"))throw Error("Unexpected arguments");
   if("profile" in args&&!["quick","standard","deep"].includes(String(args.profile)))throw Error("Perfil inválido; usa quick, standard o deep (fail-closed).");
   const profile="profile" in args?String(args.profile) as "quick"|"standard"|"deep":"quick";
-  if(!Array.isArray(args.scopePaths)||!args.scopePaths.length||args.scopePaths.length>50||!args.scopePaths.every((p:unknown)=>typeof p==="string"&&p.trim()&&p.length<=200&&!p.startsWith("/")&&!p.startsWith("~")&&!p.includes("..")))throw Error("scopePaths inválido: rutas relativas del proyecto, sin traversal.");
-  const scopePaths=args.scopePaths.map((p:unknown)=>String(p));
+  // Misión VII §1: reanudación controlada. resumeRunId válido de formato; scopePaths es obligatorio SOLO para runs nuevos (en reanudación manda el alcance persistido, verificado por el orquestador).
+  const resumeRunId=typeof args.resumeRunId==="string"&&args.resumeRunId.trim()&&args.resumeRunId.length<=64?args.resumeRunId.trim():null;
+  if("resumeRunId" in args&&!resumeRunId)throw Error("resumeRunId inválido (fail-closed).");
+  if(!resumeRunId&&(!Array.isArray(args.scopePaths)||!args.scopePaths.length||args.scopePaths.length>50||!args.scopePaths.every((p:unknown)=>typeof p==="string"&&p.trim()&&p.length<=200&&!p.startsWith("/")&&!p.startsWith("~")&&!p.includes(".."))))throw Error("scopePaths inválido: rutas relativas del proyecto, sin traversal.");
+  if(resumeRunId&&"scopePaths" in args&&(!Array.isArray(args.scopePaths)||args.scopePaths.length>50||!args.scopePaths.every((p:unknown)=>typeof p==="string"&&p.trim()&&p.length<=200&&!p.startsWith("/")&&!p.startsWith("~")&&!p.includes(".."))))throw Error("scopePaths inválido en reanudación.");
+  const scopePathsArg=Array.isArray(args.scopePaths)?args.scopePaths.map((p:unknown)=>String(p)):[];
   // GATES de la ruta productiva (deshabilitada por defecto): autorización
   // humana confiable (env del operador), perfil autorizado, presupuesto
   // efectivo declarado y binario real disponible. Nunca usa el flag de simulación.
@@ -291,15 +296,52 @@ async function call(name:unknown,a:unknown){
   const invocationTimeoutMs=Number(process.env.FACTORY_NATIVE_AUDIT_INVOCATION_TIMEOUT_MS??0)>5000?Number(process.env.FACTORY_NATIVE_AUDIT_INVOCATION_TIMEOUT_MS):120000;
   const budget=PROFILE_BUDGETS[profile];
   const projectPath=realpathSync(process.cwd());
+  const reserveAmountSeed=Math.max(1,Math.floor(budgetTokens/Math.max(1,budget.maxInvocations)));
+  let scopePaths=scopePathsArg;
+  let seedTokensUsed=0,seedUnknownTurns=0,seedUnknownReserved=0,resumeLockPath:string|null=null,resumeLockToken="";
+  if(resumeRunId){
+   const dbPre=getFactoryDatabase();
+   const rowPre=getSecurityAuditRun(dbPre,resumeRunId);
+   if(!rowPre)throw Error("resume_run_missing: no existe el run a reanudar "+resumeRunId+" (fail-closed).");
+   if(rowPre.runStatus!=="incomplete")throw Error("resume_not_incomplete: estado="+rowPre.runStatus+" (solo se reanudan incompletos).");
+   if(realpathSync(rowPre.projectPath)!==projectPath)throw Error("resume_project_changed: el proyecto actual no coincide con el run original.");
+   if(rowPre.profile!==profile)throw Error("resume_profile_changed: el run original es "+rowPre.profile+"; reanuda con el mismo perfil (fail-closed).");
+   const storedScope=(rowPre.scope??{}) as {scopePaths?:unknown};
+   if(!scopePaths.length&&Array.isArray(storedScope.scopePaths))scopePaths=storedScope.scopePaths.map(String);
+   if(!scopePaths.length)throw Error("resume_scope_missing: sin alcance persistido ni scopePaths.");
+   // Semilla de consumo: reservas gateway del thread (conocido) + turnos desconocidos (artefacto/reservas), jamás perdidos.
+   const artifactPre=readExecutionMode(resumeRunId);
+   let knownSum=0,unknownRes=0;
+   try{
+    const prefixes=(dbPre.prepare("SELECT DISTINCT json_extract(snapshot_json,'$.identity.credentialPrefix') AS p FROM router_decisions WHERE thread_id = ?").all(resumeRunId) as Array<{p:unknown}>).map(r=>String(r.p??"")).filter(Boolean);
+    for(const pfx of prefixes){const u=gatewayCredentialUsage(famrDbPath,pfx);if(u){knownSum+=u.inputTokens+u.outputTokens+u.cacheReadTokens+u.cacheCreationTokens;unknownRes+=u.unknownRequests;}}
+   }catch{}
+   seedUnknownTurns=Math.max(artifactPre?.unknownUsageTurns??0,unknownRes);
+   if(knownSum>0){seedTokensUsed=knownSum;seedUnknownReserved=seedUnknownTurns*reserveAmountSeed;}
+   else if(artifactPre&&typeof artifactPre.tokensUsed==="number"){seedTokensUsed=artifactPre.tokensUsed;seedUnknownReserved=0;}
+   if(seedTokensUsed+seedUnknownReserved>=budgetTokens)throw Error("resume_budget_exhausted_pre: la semilla histórica ("+(seedTokensUsed+seedUnknownReserved)+") ya agota el presupuesto total declarado ("+budgetTokens+"); no se invoca nada.");
+   // Lock anti-duplicado: un solo segmento de reanudación a la vez por run.
+   const layoutPre=resolveSecurityAuditRunDirectory(resumeRunId,projectPath);
+   resumeLockPath=join(layoutPre.runDir,"native-resume.lock");
+   resumeLockToken=randomUUID();
+   try{
+    writeFileSync(resumeLockPath,JSON.stringify({token:resumeLockToken,pid:process.pid,at:new Date().toISOString()})+"\n",{flag:"wx",mode:0o600});
+   }catch{
+    let stale=false;
+    try{const st=statSync(resumeLockPath);stale=(Date.now()-st.mtimeMs)>budget.maxDurationMs+300000;}catch{stale=true;}
+    if(!stale)throw Error("resume_locked: ya hay un segmento de reanudación activo para "+resumeRunId+" (lock vigente); espera a que termine o cancela el run.");
+    try{rmSync(resumeLockPath,{force:true});writeFileSync(resumeLockPath,JSON.stringify({token:resumeLockToken,pid:process.pid,at:new Date().toISOString()})+"\n",{flag:"wx",mode:0o600});}catch{throw Error("resume_locked: no se pudo adquirir el lock de reanudación (fail-closed).");}
+   }
+  }
   const childEnv=await prepareFactoryOpenCodeEnvironment(explicitReal);
   let server:ServerHandle|null=null;
-  let tokensUsed=0;
-  let unknownReservedTokens=0; // C: consumo desconocido jamás es 0: se conserva el máximo reservado
-  let unknownUsageTurns=0;
+  let tokensUsed=seedTokensUsed;
+  let unknownReservedTokens=seedUnknownReserved; // C: consumo desconocido jamás es 0: se conserva el máximo reservado
+  let unknownUsageTurns=seedUnknownTurns;
   const usageLog:{agent:string;model:string;turnTokens:number|null;total:number}[]=[];
   let auditFinalStatus="failed";let auditGwId="";
   try{
-   const runId=(contractBinary?"contract-":"real-")+randomUUID();
+   const runId=resumeRunId??((contractBinary?"contract-":"real-")+randomUUID());
    // Fase B (auditor Claude): la ruta SDK en proceso HEREDABA las credenciales
    // generales y eludía el gateway — cerrada. Ahora el motor Claude solo
    // ejecuta (a) con módulo de contrato explícito del operador (en proceso,
@@ -311,7 +353,7 @@ async function call(name:unknown,a:unknown){
    // Claude no se envuelve en esta ruta (no hay servidor): fail-closed.
    const auditGatewayUrl=validateLoopbackGatewayUrl(process.env.FACTORY_NATIVE_CLAUDE_GATEWAY_URL);
    const auditClaudeQueryModule=process.env.FACTORY_NATIVE_CLAUDE_QUERY_MODULE;
-   const auditGatewayExecId="auditgw-"+runId;auditGwId=auditGatewayExecId;
+   const auditGatewayExecId="auditgw-"+runId+(resumeRunId?"-"+randomUUID().slice(0,8):"");auditGwId=auditGatewayExecId;
    let auditGatewayReady=false;
    // Fase I §I.4/I.7: paridad de sandbox con el delegador — la ruta Claude de
    // auditoría exige grant bwrap ro vigente o el reconocimiento explícito
@@ -440,7 +482,7 @@ async function call(name:unknown,a:unknown){
         usageLog.push({agent:request.agentId,model:observedEffective,turnTokens:null,total:tokensUsed+unknownReservedTokens});
        }
        if(tokensUsed+unknownReservedTokens>budgetTokens)throw Error("presupuesto_excedido: uso acumulado conservador "+(tokensUsed+unknownReservedTokens)+" tokens > tope autorizado "+budgetTokens);
-       {const out=String(r.text??"");auditDebugLog(JSON.stringify({ts:new Date().toISOString(),agent:request.agentId,chars:out.length,head:out.slice(0,240),tail:out.slice(-240)}));}
+       {const out=String(r.text??"");auditDebugLog(JSON.stringify({ts:new Date().toISOString(),agent:request.agentId,chars:out.length,sha256:createHash("sha256").update(out).digest("hex").slice(0,16),firstChar:out.charAt(0)||null,lastChar:out.charAt(out.length-1)||null}));}
        return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:r.sessionId,handoffId:request.handoffId,status:"succeeded",output:r.text,startedAt,finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:null};
       }catch(e){
        if(gatewayCredentialPrefix)revokeGatewayCredential(famrDbPath,gatewayCredentialPrefix);
@@ -477,7 +519,7 @@ async function call(name:unknown,a:unknown){
      else{famrSettle(null);unknownUsageTurns++;unknownReservedTokens+=reserveAmount;}
      usageLog.push({agent:request.agentId,model:effectiveModelId,turnTokens,total:tokensUsed+unknownReservedTokens});
      if(tokensUsed+unknownReservedTokens>budgetTokens)throw Error("presupuesto_excedido: uso acumulado conservador "+(tokensUsed+unknownReservedTokens)+" tokens > tope autorizado "+budgetTokens);
-     auditDebugLog(JSON.stringify({ts:new Date().toISOString(),agent:request.agentId,chars:text.length,head:text.slice(0,240),tail:text.slice(-240)}));
+     auditDebugLog(JSON.stringify({ts:new Date().toISOString(),agent:request.agentId,chars:text.length,sha256:createHash("sha256").update(text).digest("hex").slice(0,16),firstChar:text.charAt(0)||null,lastChar:text.charAt(text.length-1)||null}));
      return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId,handoffId:request.handoffId,status:"succeeded",output:text,startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:null};
      }catch(e){famrSettle(null);throw e;}
     }
@@ -487,7 +529,7 @@ async function call(name:unknown,a:unknown){
    const logs:{area:string;kind:string;message:string}[]=[];
    const outcome=await runSecurityAuditOrchestrator(
     {db,invoker,log:e=>{logs.push({area:e.area,kind:e.kind,message:e.message});},isCancelled:cancelled},
-    {runId,projectPath,profile,intent:"full_audit",scope:{kind:"directory",scopePaths},budget:{maxInvocations:budget.maxInvocations,maxConcurrency:1,maxDurationMs:budget.maxDurationMs},sourceRef:null,sourceDirty:false,roster,priorRuns:[]}
+    {runId,projectPath,profile,intent:"full_audit",scope:{kind:"directory",scopePaths},budget:{maxInvocations:budget.maxInvocations,maxConcurrency:1,maxDurationMs:budget.maxDurationMs},sourceRef:null,sourceDirty:false,roster,priorRuns:[],...(resumeRunId?{resumeRunId}:{})}
    );
    auditFinalStatus=outcome.status==="complete"?"succeeded":"failed";
    // A1/Fase I §I.7: modalidad persistida por el runtime; CUALQUIER componente
@@ -495,8 +537,9 @@ async function call(name:unknown,a:unknown){
    // jamás se reetiqueta como real y el certificador la rechaza siempre.
    const mode:ExecutionModeArtifact={kind:contractBinary||auditClaudeQueryModule?"contract-test":"real",recordedAt:new Date().toISOString(),contractBinary,budgetTokens,tokensUsed:tokensUsed+unknownReservedTokens,unknownUsageTurns,runId:outcome.runId};
    try{persistExecutionMode(outcome.runId,projectPath,mode);}catch{/* sin artefacto => el certificador bloquea (fail-closed) */}
-   return {executionMode:mode.kind,runId:outcome.runId,status:outcome.status,incompleteReason:outcome.incompleteReason,phasesComplete:outcome.phasesComplete,pendingUnits:outcome.pendingUnits,unvalidatedFingerprints:outcome.unvalidatedFingerprints,ledgerValidator:outcome.ledgerValidator,findingsValidator:outcome.findingsValidator,invocations:usageLog.length,budgetTokens,tokensUsed:tokensUsed+unknownReservedTokens,unknownUsageTurns,usageTail:usageLog.slice(-10),provenance:mode.kind,note:mode.kind==="real"?"Auditoría ejecutada por la ruta productiva contra el motor OpenCode real bajo gates (autorización humana, perfil, presupuesto). Los hallazgos provienen del motor; usa evaluate_certification.":"PRUEBA DE CONTRATO: ruta productiva ejercida contra binario de contrato del operador de pruebas; demuestra el cableado, NO evidencia productiva. El certificador la rechazará siempre.",logsTail:logs.slice(-10)};
+   return {executionMode:mode.kind,resumedFrom:resumeRunId,seedTokensUsed,seedUnknownUsageTurns:seedUnknownTurns,runId:outcome.runId,status:outcome.status,incompleteReason:outcome.incompleteReason,phasesComplete:outcome.phasesComplete,pendingUnits:outcome.pendingUnits,unvalidatedFingerprints:outcome.unvalidatedFingerprints,ledgerValidator:outcome.ledgerValidator,findingsValidator:outcome.findingsValidator,invocations:usageLog.length,budgetTokens,tokensUsed:tokensUsed+unknownReservedTokens,unknownUsageTurns,usageTail:usageLog.slice(-10),provenance:mode.kind,note:mode.kind==="real"?"Auditoría ejecutada por la ruta productiva contra el motor OpenCode real bajo gates (autorización humana, perfil, presupuesto). Los hallazgos provienen del motor; usa evaluate_certification.":"PRUEBA DE CONTRATO: ruta productiva ejercida contra binario de contrato del operador de pruebas; demuestra el cableado, NO evidencia productiva. El certificador la rechazará siempre.",logsTail:logs.slice(-10)};
   }finally{
+   if(resumeLockPath){try{const cur=JSON.parse(readFileSync(resumeLockPath,"utf8")) as {token?:unknown};if(cur.token===resumeLockToken)rmSync(resumeLockPath,{force:true});}catch{}}
    server?.kill();
    // Fase I §I.7: cierre de la ejecución de identidad del gateway (éxito,
    // fallo o cancelación) + revocación de TODAS sus credenciales vivas.
@@ -522,16 +565,27 @@ async function call(name:unknown,a:unknown){
   const modeArtifact=readExecutionMode(runId);
   // Identidad real de invocaciones: motor y modelo registrados por el
   // orquestador para cada invocación; todas terminales y con identidad.
-  let invocationIdentity:{count:number;allSucceeded:boolean;allIdentified:boolean;engines:string[];models:string[]}|null=null;
+  // Misión VII §2: intentos históricos (failed/cancelled de segmentos
+  // anteriores) se distinguen de las invocaciones EFECTIVAS (succeeded):
+  // lo que certifica es la cobertura verificada por las efectivas; los
+  // fallos históricos jamás se borran y su consumo ambiguo bloquea vía
+  // consumo_conocido_completo, no vía identidad.
+  let invocationIdentity:{count:number;succeeded:number;failed:number;running:number;allSucceededIdentified:boolean;engines:string[];models:string[]}|null=null;
   try{
    const rows=db.prepare("SELECT engine,model,outcome FROM security_audit_invocations WHERE run_id = ?").all(runId) as Array<{engine:unknown;model:unknown;outcome:unknown}>;
-   invocationIdentity={count:rows.length,allSucceeded:rows.length>0&&rows.every(r=>r.outcome==="succeeded"),allIdentified:rows.length>0&&rows.every(r=>typeof r.engine==="string"&&typeof r.model==="string"&&r.engine&&r.model),engines:[...new Set(rows.map(r=>String(r.engine??"")))],models:[...new Set(rows.map(r=>String(r.model??"")))]};
+   const succ=rows.filter(r=>r.outcome==="succeeded");
+   invocationIdentity={count:rows.length,succeeded:succ.length,failed:rows.filter(r=>r.outcome==="failed").length,running:rows.filter(r=>r.outcome==="running").length,allSucceededIdentified:succ.length>0&&succ.every(r=>typeof r.engine==="string"&&typeof r.model==="string"&&r.engine&&r.model),engines:[...new Set(succ.map(r=>String(r.engine??"")))],models:[...new Set(succ.map(r=>String(r.model??"")))]};
   }catch{invocationIdentity=null;}
+  // Reconciliación de reservas por credencial/hilo: consumo desconocido
+  // (settled_unknown) en cualquier segmento bloquea la certificación.
+  let settledUnknown=0;
+  try{const r=db.prepare("SELECT COUNT(*) AS n FROM router_budget_reservations WHERE thread_id = ? AND state = 'settled_unknown'").get(runId) as {n:number}|undefined;settledUnknown=typeof r?.n==="number"?r.n:0;}catch{settledUnknown=-1;}
   const budgetWithin=(modeArtifact?.budgetTokens??null)!==null&&(modeArtifact?.tokensUsed??null)!==null&&(modeArtifact!.tokensUsed!)<= (modeArtifact!.budgetTokens!);
   const checks=[
    {criterion:"modalidad_real_persistida",pass:modeArtifact!==null&&modeArtifact.kind==="real"&&!modeArtifact.contractBinary,detail:modeArtifact===null?"SIN ARTEFACTO de modalidad (fail-closed)":modeArtifact.kind==="real"&&!modeArtifact.contractBinary?"run productivo real (artefacto runtime)":"modalidad "+modeArtifact.kind.toUpperCase()+(modeArtifact.contractBinary?" con binario de contrato":"")+" — no es evidencia productiva y jamás se reetiqueta"},
    {criterion:"consistencia_prefijo_modalidad",pass:modeArtifact!==null&&modeArtifact.kind.startsWith(runId.split("-")[0]),detail:modeArtifact===null?"sin artefacto":"prefijo="+runId.split("-")[0]+" modalidad="+modeArtifact.kind},
-   {criterion:"identidad_invocaciones",pass:invocationIdentity!==null&&invocationIdentity.allSucceeded&&invocationIdentity.allIdentified,detail:invocationIdentity===null?"tabla de invocaciones ilegible (fail-closed)":invocationIdentity.count+" invocaciones; éxito total="+(invocationIdentity.allSucceeded?"sí":"no")+"; identidad completa="+(invocationIdentity.allIdentified?"sí":"no")+"; motores="+invocationIdentity.engines.join(",")},
+   {criterion:"identidad_invocaciones",pass:invocationIdentity!==null&&invocationIdentity.allSucceededIdentified&&invocationIdentity.running===0,detail:invocationIdentity===null?"tabla de invocaciones ilegible (fail-closed)":invocationIdentity.succeeded+" efectivas identificadas (motores="+invocationIdentity.engines.join(",")+"); históricas fallidas="+invocationIdentity.failed+" (no borradas; su consumo ambiguo bloquea vía consumo_conocido_completo); running="+invocationIdentity.running},
+   {criterion:"consumo_conocido_completo",pass:(modeArtifact?.unknownUsageTurns??null)===0&&settledUnknown===0,detail:"turnos desconocidos="+(modeArtifact?.unknownUsageTurns===null||modeArtifact?.unknownUsageTurns===undefined?"sin declarar (fail-closed)":modeArtifact.unknownUsageTurns)+"; reservas settled_unknown="+settledUnknown+" (histórico del hilo, incluidos segmentos reanudados)"},
    {criterion:"presupuesto_dentro_del_tope",pass:budgetWithin,detail:modeArtifact?.budgetTokens==null?"sin tope declarado en el artefacto (fail-closed)":"usado "+(modeArtifact?.tokensUsed??"?")+" de "+modeArtifact.budgetTokens},
    {criterion:"estado_terminal_completo",pass:row.runStatus==="complete",detail:"run_status="+row.runStatus},
    {criterion:"validadores_oficiales",pass:row.ledgerValidator==="pass"&&row.findingsValidator==="pass",detail:"ledger="+row.ledgerValidator+" findings="+row.findingsValidator},
