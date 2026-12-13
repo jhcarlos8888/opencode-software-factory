@@ -2,7 +2,7 @@
 
 Sistema local de ingeniería de software multiagente y multiproveedor que amplía Claude Code con planificación adaptativa, especialistas, herramientas MCP, permisos, persistencia, enrutamiento de modelos y verificación basada en evidencia.
 
-**Estado:** experimental, **no certificado integralmente** para producción (Misión II completada hasta la Fase VI; la Fase VII/ASE permanece bloqueada hasta certificar el núcleo). La edición nativa funciona como plugin de Claude Code; el Control Center web y la instalación clásica de OpenCode se conservan como modalidades separadas y alternativa de continuidad ([README-legacy.md](README-legacy.md)).
+**Estado:** experimental **0.1.0-rc.2** (Misión VI, 2026-12-13), **no certificado integralmente**: la certificación por componentes deja B (contingencia multiproveedor) y C (auditoría/remediación) bloqueados —ver la matriz— y ASE permanece bloqueado hasta certificar el núcleo. La edición nativa funciona como plugin de Claude Code; el Control Center web y la instalación clásica de OpenCode se conservan como modalidades separadas y alternativa de continuidad ([README-legacy.md](README-legacy.md)).
 
 | Identidad | Valor |
 | --- | --- |
@@ -38,22 +38,22 @@ Sistema local de ingeniería de software multiagente y multiproveedor que amplí
 
 La sesión principal de Claude Code conserva la coordinación. El plugin añade capacidades de ingeniería, no una segunda interfaz ni un coordinador redundante.
 
-Revisión del 12 de diciembre de 2026, tras la Misión II (suite nativa **52/52**, aprovisionamiento **8/8**, validación estricta del plugin ×2). Cada capacidad distingue su nivel de evidencia; las correcciones posteriores deben actualizar esta matriz:
+Revisión del 13 de diciembre de 2026, tras la Misión VI (suite nativa **59/59**, aprovisionamiento **8/8**, validación estricta del plugin ×2, `npm run verify` PASS). Cada capacidad distingue su nivel de evidencia; las correcciones posteriores deben actualizar esta matriz:
 
 | Capacidad | Estado verificado |
 | --- | --- |
-| Planificación adaptativa y selección de especialistas | Verificada localmente (contrato) |
+| Planificación adaptativa y selección de especialistas | Verificada (contrato). Modos Quick/Adaptive/Deep; la precedencia crítica (equipo completo/auditoría integral) anula Quick (Misión V §1) |
 | Siete subagentes consultivos | Carga comprobada en Claude Code; heredan el modelo de la sesión |
-| Seis servidores MCP | Integración comprobada con cliente Claude real y proveedor sintético |
+| Nueve servidores MCP (6 internos + Context7 + Playwright offline + REA-lite) | Integración comprobada con cliente Claude real y proveedor sintético; Context7 despachado por subagentes en real; Playwright jamás descarga (paquete fijado resuelto localmente); REA-lite propio con inspección fail-closed (Misión VI §5) |
 | Tareas, rondas, handoffs, historial y recuperación | Pruebas locales y de contrato |
 | Auditor de permisos y recibos (hooks) | Verificado por contrato; no equivale por sí solo a una sandbox |
 | Delegación OpenCode auxiliar | Contrato aprobado; aceptación productiva pendiente |
 | Delegación Claude por FAMR (gateway) | **Implementada y verificada en vivo** con OpenRouter gratuito (precio 0 reverificado, identidad y consumo reconciliados); deshabilitada por defecto. Groq deshabilitado (TPM free + auxiliares del CLI no reconciliables); NVIDIA no habilitado por términos (solo evaluación) |
 | Gateway multiproveedor | Identidad auténtica pre-entrega (ambos protocolos), consumo desconocido ⇒ error (jamás 0/0), presupuesto vinculante por credencial con reserva atómica, sandbox bwrap obligatorio: verificado por contrato y en el caso real anterior |
-| Auditoría Claude real | Ruta implementada con gates (identidad/uso/sandbox, ciclo de vida cerrado); remediación Claude bloqueada explícita fuera de contrato; certificación productiva pendiente |
+| Auditoría Claude real | Ruta implementada con gates (identidad/uso/sandbox, ciclo de vida cerrado). Misión VI: el adaptador entrega SOLO el `result` terminal auténtico del SDK (antes concatenaba narraciones intermedias y el parser descartaba JSON válidos —causa raíz reproducida sintéticamente—). En intentos reales acotados llegó a producir hallazgos y cobertura parcial, pero quedó `incomplete` (presupuesto de validación agotado en Quick; cooldown por rate-limit del proveedor free en standard; consumo desconocido en un turno). **No certificada**: sin cobertura completa ni consumo íntegramente conocido no hay remediación ni certificación; remediación Claude sigue bloqueada fuera de contrato |
 | Contingencia (fallback) | Verificada por contrato sintético con conteo de hits: 401/403/404/429 ⇒ una contingencia; 5xx/timeout/stream parcial ⇒ sin reintento. Sin failover entre dos proveedores reales elegibles (hoy solo hay uno) |
-| Benchmark | Batería ligera real ejecutada: 3/3 tareas (lectura/comprensión/análisis) en OpenRouter. Benchmark multiproveedor y de escritura pendiente |
-| Instalación marketplace | Estructura y validación estricta aprobadas; instalación/desinstalación E2E en perfil aislado pendiente (acción del operador) |
+| Benchmark | Batería ligera real 3/3 en OpenRouter y benchmark justo mismo-cliente (Misión IV): directo 6/8 con la mitad de invocaciones que adaptativo en tareas pequeñas. Multiproveedor y de escritura pendientes |
+| Instalación marketplace | E2E verificada en perfil aislado (Misión IV §6: init/doctor/gateway/config/recover/start/update/rollback); validación estricta PASS sobre artefacto y marketplace |
 | ASE y sustitución definitiva de la UI | Bloqueadas hasta certificar el núcleo |
 
 Las pruebas de contrato no demuestran acceso a proveedores reales. Una respuesta real de un modelo tampoco certifica el flujo completo de ingeniería.
@@ -249,6 +249,10 @@ El manifiesto MCP es `native/plugin/.mcp.json`. Los servidores se empaquetan en 
 
 **Misión IV (2026-12-12, ver [18-mision-iv.md](docs/claude-native-factory/18-mision-iv.md)):** (1) **REA-lite** propio sobre la CLI de REA (5 herramientas estáticas confinadas al proyecto, con evidencia; el dinámico queda fuera de lite bajo `ask`); (2) el Auditor **valida argumentos** (decoy fuera del proyecto, secretos en consultas Context7, URLs/subidas/capturas Playwright) y el sandbox enlaza solo `/etc` mínimo; (3) Playwright se lanza vía detector portable que **jamás descarga**; (4) Context7 **sí despacha** en hijos delegados sandbox (verificado en real); (5) `plan_task` gana modos **Quick/Adaptive/Deep** y el benchmark justo mismo-cliente no mostró ventaja adaptativa en entregas pequeñas (directo: mitad de invocaciones, mismos aciertos 6/8); (6) `models.py routes` expone la matriz de rutas por especialista y los perfiles `balanced` (canónico) y `premium` (preparado, **sin habilitar pago**) quedan guardados sin aplicar; (7) contingencia **LM Studio** preparada y deshabilitada en el registro (servidor apagado; acción exacta del operador en doctor/doc 18); (8) la auditoría Claude real por fin ejecuta (cuatro defectos corregidos: FK de identidad, ruta del adaptador por `argv[1]`, bind real del ejecutable, raíz por invocación) con fases 1–6 y validadores `pass`, pero el hunter de Ember trunca su JSON: la unidad de cobertura queda pendiente y la certificación sigue **`BLOQUEADO`**.
 
+**Misión V — Estabilización RC ([19-mision-v.md](docs/claude-native-factory/19-mision-v.md)):** precedencia crítica del planificador (fullTeam/auditoría integral anulan Quick), contención canónica en el Auditor, REA-lite endurecido (grupo de procesos, concurrencia, redacción), Playwright offline sin descargas, matriz de rutas con veredictos honestos por capa y registro declarativo deshabilitado de las asignaciones canónicas, sondeo real de LM Studio en el repo (servidor apagado) y RC `0.1.0-rc.1`. La causa del descarte JSON del hunter se atribuyó entonces al modelo; la Misión VI demostró que la causa raíz estaba en nuestro adaptador.
+
+**Misión VI — Cierre de RC2 ([20-mision-vi.md](docs/claude-native-factory/20-mision-vi.md)):** (1) el adaptador Claude entrega solo el `result` terminal auténtico del SDK —antes concatenaba todas las narraciones de la sesión y mezclaba prosa previa con el JSON final (reproducido con eventos sintéticos; 9 regresiones)— y exige evento terminal exitoso (sin él, o con `stop_reason=max_tokens`, hay error explícito); (2) intentos reales acotados de auditoría (precio 0 reverificado) llegaron a producir hallazgos/cobertura parcial pero terminaron `incomplete` por presupuesto de validación, cooldown del free tier y un turno de consumo desconocido: **sin certificación** y sin remediación (exige cobertura completa); (3) OpenCode Go verificado por su cliente oficial sin consumir inferencia; (4) LM Studio sigue apagado (una sola comprobación; contingencia no certificada); (5) REA-lite con inspección de symlinks fail-closed y rechazo de sensibles dentro del artefacto; (6) estos README actualizados.
+
 ## Flujo de trabajo
 
 Ejemplo de planificación y revisión (consultivo):
@@ -297,9 +301,11 @@ FAMR no vende modelos ni incluye una suscripción. Cada proveedor tiene sus prop
 | OpenRouter | **Elegible**: `meta/muse-ember-1.1:free` con precio 0/0 reverificado en vivo, tools e identidad verificadas, benchmark ligero 3/3. Solo datos públicos |
 | Groq | **Deshabilitado** en el registro: TPM free insuficiente para el motor Claude; vía OpenCode los `gpt-oss-*` fallan con herramientas (`search` not in request.tools) y `qwen3.8-27b` excede su ITPM gratuito; solo single-shot sin herramientas verificado. No usar como primario Claude |
 | NVIDIA | **No habilitado**: sus términos gratuitos son solo de evaluación; producción prohibida en free tier. Clave aprovisionada ≠ autorización de inferencia |
-| OpenCode Go | Suscripción del operador (vía OpenCode auxiliar); preservar cuota y saldo adicional desactivado. La CLI solo ofrece estadísticas **locales** (`opencode stats`), no la cuota remota oficial: el control de consumo propio es el ledger local de reservas, que no debe confundirse con la cuota real |
+| OpenCode Go | Suscripción del operador vía ejecutor OpenCode. Verificado por cliente oficial sin consumir inferencia: `opencode auth list` (credencial almacenada) y `opencode models` lista `opencode-go/deepseek-v4.1-flash` y `deepseek-v4-pro` (31 modelos). En FAMR esas filas están registradas **deshabilitadas** (asignación declarativa ≠ habilitación FAMR); ejecutarlas consume la suscripción del operador y no se hizo en auditorías de esta misión. Preservar cuota y saldo adicional desactivado. La CLI solo ofrece estadísticas **locales** (`opencode stats`), no la cuota remota oficial: el control de consumo propio es el ledger local de reservas, que no debe confundirse con la cuota real |
 | OpenCode Free | Alternativas solo por mecanismos autorizados de OpenCode |
 | LM Studio | Opcional y bloqueado por disponibilidad en contexto sin GUI: servidor apagado y su daemon no arranca headless (puerto 1234 sin escucha). Modelo instalado: `Qwen3-Coder-30B-A3B-Instruct` GGUF Q4_K_M (~18 GiB) sobre 60 GiB RAM + Intel Arc A770 (offload parcial viable). Sin descargas; lo inicia el operador en su sesión gráfica si lo desea |
+
+La configuración **efectiva** por especialista se consulta con `python3 native/models.py routes --state-dir "$STATE"`: expone veredictos por capa (`ejecutable` solo con proveedor habilitado y modelo activo; las asignaciones canónicas `glm-5.3`/`opencode-go/*` figuran `registrado-deshabilitado` —declarativas—; la preferencia runtime Ember free es ejecutable salvo en `implementer`). Los subagentes nativos Claude usan `model: inherit` (sesión coordinadora): la asignación no fija el modelo ejecutado.
 
 Los candidatos Groq observados en catálogo (`openai/gpt-oss-120b`, `openai/gpt-oss-20b`, `qwen/qwen3.8-27b`) no constituyen ranking medido ni garantía. Nunca activar modelos con precio, cuota, gratuidad o privacidad no verificadas, ni habilitar "Use Balance" o consumo de pago sin autorización expresa.
 
@@ -356,6 +362,8 @@ Guarda propuestas y exportaciones fuera del repositorio público. Para aplicar u
 - **Desde terminal:** `python3 native/models.py quota-view --state-dir "$STATE"` y `decisions-view` muestran consumo, cooldowns, decisiones e intentos persistidos sin inferencia.
 - **Gateway:** arranque con `scripts/run-factory-gateway.sh` o `scripts/factory-claude.sh gateway start`, salud en `GET /healthz` (loopback). Un `403` por credencial ausente/revocada con registro presente es comportamiento fail-closed correcto, no una caída.
 - **Estado unificado:** gateway, ledger/MCP, delegador, router y auditor comparten **una** SQLite vía un resolver único (`FACTORY_NATIVE_STATE_DIR` > `FACTORY_GATEWAY_STATE_DIR` > `FACTORY_STATE_DIR`); `/healthz` y `router_status` reportan `stateDir`/`stateSource`/`dbPath`. Solape o estado no canónico ⇒ fail-closed, jamás dos bases silenciosas.
+- **LM Studio apagado:** `curl 127.0.0.1:1234` rc=7 es el estado esperado hasta que el operador inicie el servidor. Cuando esté activo: `python3 scripts/lmstudio-probe.py --state-dir "$STATE"` (identidad/stream/tools/JSON/uso; jamás arranca el servidor ni reintenta resultados desconocidos).
+- **Auditoría `famr_blocked` en especialistas OpenCode:** `reverse`/`build`/`implementer` con asignación `opencode-go/*` están deshabilitados en FAMR por diseño; el log diagnóstico (`FACTORY_AUDIT_DEBUG_LOG`, 0600) lo registra. No es una caída del gateway.
 - **Errores frecuentes honestos:** `429 rate_limit_exceeded` (cuota del proveedor: aplica cooldown automático), identidad observada distinta a la autorizada (502, no se entrega contenido), uso no reportado por el upstream (502 + `settled_unknown`, jamás se inventa 0/0).
 
 ## Seguridad y certificación
@@ -366,6 +374,7 @@ Guarda propuestas y exportaciones fuera del repositorio público. Para aplicar u
 - La certificación distingue declared, runtime, observed, simulación y contrato. El evaluador rechaza evidencia insuficiente; un resultado CERTIFICABLE no sustituye aceptación humana.
 - No desactivar controles de permisos ni aprobar herramientas de forma global. No presentar capacidades pendientes como funcionales.
 - **Certificación por componentes (Misión III, 2026-12-12):** A núcleo funcional con un proveedor = PASS funcional (E2E real con OpenRouter gratuito); B contingencia multipro-proveedor = BLOQUEADO (un solo proveedor elegible); C auditoría/remediación = NO certificado (`audit_run_real` incomplete/provider_unavailable; certificador `BLOQUEADO`). La certificación integral **no** se declara y ASE sigue bloqueado hasta cumplir B y C.
+- **Actualización Misión VI:** la causa raíz del descarte JSON era nuestro adaptador (concatenaba narraciones con el `result` final); corregido y probado sintéticamente. Aun así la auditoría real acotada no completó cobertura ni consumo íntegramente conocido (Quick: `validation_budget_exhausted`; standard: cooldown del proveedor free + `settled_unknown`), por lo que **C sigue NO certificado**, sin remediación y `BLOQUEADO` el certificador. B sigue bloqueado (un solo proveedor elegible; LM Studio apagado). ASE bloqueado.
 - **Actualización Misión IV:** C sigue NO certificado, pero por causa distinta y ya diagnosticada: `audit_run_real` ejecuta de verdad (fases 1–6, `ledger/findings=pass`, presupuesto reconciliado) y queda `incomplete` solo por la salida JSON truncada del hunter de Ember (sin fingerprint no hay remediación posible); el certificador responde `BLOQUEADO` (`identidad_invocaciones`, `estado_terminal_completo`). B sigue bloqueado (un solo proveedor elegible; LM Studio preparado pero apagado/deshabilitado).
 
 ## Validación y desarrollo
@@ -381,7 +390,7 @@ claude plugin validate native/dist --strict
 git diff --check
 ```
 
-Revisión de referencia (2026-12-12, Misión IV): **57/57** pruebas nativas, **8/8** de aprovisionamiento, dos validaciones estrictas PASS y `npm run verify` del backend en PASS. El backend completo (`npm run verify`) es evidencia de la modalidad anterior, no aceptación productiva de la edición nativa. Actualiza estos números únicamente tras ejecutar la suite sobre el HEAD que se documenta. El README debe reflejar el estado real, no objetivos futuros.
+Revisión de referencia (2026-12-13, Misión VI): **59/59** pruebas nativas (también con `-W error::ResourceWarning`), **8/8** de aprovisionamiento, dos validaciones estrictas PASS y `npm run verify` del backend en PASS (rc=0). El backend completo (`npm run verify`) es evidencia de la modalidad anterior, no aceptación productiva de la edición nativa. Actualiza estos números únicamente tras ejecutar la suite sobre el HEAD que se documenta. El README debe reflejar el estado real, no objetivos futuros.
 
 Estructura: `native/` (plugin, runtime, builder y tests), `control-center/` (backend y UI histórica), `scripts/` (administración, provisioner e instalador clásico), `.opencode/` (agentes, skills y comandos clásicos), `docs/` (manuales, arquitectura y evidencia).
 
@@ -404,6 +413,8 @@ No es necesario desplegar, desinstalar ni migrar la base de datos del Control Ce
 - [Misión III: estado unificado, instalación, especialistas, certificación por componentes](docs/claude-native-factory/16-mision-iii.md)
 - [Misión III adicional: paridad MCP Context7/Playwright/REA](docs/claude-native-factory/17-mision-iii-paridad-mcp.md)
 - [Misión IV: REA-lite, validación del Auditor, benchmark justo, rutas efectivas, contingencia LM Studio y auditoría real ejecutable](docs/claude-native-factory/18-mision-iv.md)
+- [Misión V: estabilización RC, precedencia crítica, contención canónica, rutas efectivas y sondeo LM Studio](docs/claude-native-factory/19-mision-v.md)
+- [Misión VI: causa raíz del JSON (adaptador Claude), auditoría real acotada, REA-lite fail-closed y RC2](docs/claude-native-factory/20-mision-vi.md)
 - [Backlog de ingeniería adaptativa ASE](docs/claude-native-factory/06-backlog-ase.md)
 - [Licencia](LICENSE)
 
