@@ -38,7 +38,7 @@ const {getExecutionSnapshot,listAssignments,addExecutionEvent,updateExecutionAge
 const {redactSecrets}=await import("../../control-center/src/api/redaction.js");
 const {buildOpenCodePermissionRules,buildNativeReadOnlyPermissionRules}=await import("../../control-center/src/api/opencode-permissions.js");
 const {prepareFactoryOpenCodeEnvironment,factoryOpenCodeDatabasePath}=await import("../../control-center/src/api/opencode-environment.js");
-const {extractCanonicalOpenCodeAssistantText}=await import("../../control-center/src/api/orchestration.js");
+const {extractCanonicalOpenCodeAssistantText,extractOpenCodeTokenUsage,createHandoffId,prepareHandoffOutput,createHandoffDescriptor}=await import("../../control-center/src/api/orchestration.js");
 const {validateOpenCodeTurnResult}=await import("../../control-center/src/api/opencode-turn-result.js");
 
 const SPECIALISTS=new Set(["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]);
@@ -143,6 +143,7 @@ async function runClaudeContract(runId:string,agentId:string,args:Record<string,
  const ac=new AbortController();
  const poll=setInterval(()=>{try{const r=getExecutionSnapshot(runId);if(!r||!["queued","running","waiting"].includes(r.run.status))ac.abort();}catch{ac.abort();}},150);
  let attempted=false;
+ const handoffIdContract=createHandoffId(agentId,runId);
  try{
   const adapter=fileURLToPath(new URL("./claude-adapter.mjs",import.meta.url));
   const timeout=Number(process.env.FACTORY_NATIVE_CLAUDE_TIMEOUT_MS??30000);
@@ -155,7 +156,7 @@ async function runClaudeContract(runId:string,agentId:string,args:Record<string,
    const child=execFile(process.execPath,[adapter],{cwd:process.cwd(),env:childEnv,timeout,signal:ac.signal,maxBuffer:1_000_000},(err,stdout)=>err?fail(Error("Claude: proceso de contrato fallido o interrumpido.")):ok(stdout));
    attempted=true;
    child.stdin?.on("error",()=>{});
-   child.stdin?.end(JSON.stringify({prompt:instructions,modelId:agent.modelId,cwd:process.cwd(),permissionProfile:"read-only"}));
+   child.stdin?.end(JSON.stringify({prompt:instructions+"\n\nEntrega obligatoria: comienza tu respuesta EXACTAMENTE con este HANDOFF-ID (emitido por el runtime antes de tu ejecucion; no inventes otro): "+handoffIdContract,modelId:agent.modelId,cwd:process.cwd(),permissionProfile:"read-only"}));
   });
   if(ac.signal.aborted)throw Error("Claude: ronda cancelada.");
   const r=JSON.parse(result) as {text?:unknown;observedModelId?:unknown;sessionId?:unknown;usage?:{inputTokens?:unknown;outputTokens?:unknown};usageKnown?:boolean;toolsUsed?:unknown};
@@ -173,7 +174,8 @@ async function runClaudeContract(runId:string,agentId:string,args:Record<string,
   addExecutionEvent(runId,"delegate","delegation-executed","Claude contract-test; agente="+agentId+" modelo="+agent.modelId);
   addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"claude",agent:agentId,model:agent.modelId,sessionId:r.sessionId,mode:"contract-test",usage:{input:i,output:o},usageKnown:true,budgetTokens:budget}));
   addExecutionEvent(runId,"delegate","handoff-observed",safeText);
-  return {runId,agentId,engine:"claude",modelId:agent.modelId,sessionId:r.sessionId,mode:"contract-test",usage:{input:i,output:o},usageKnown:true,resultText:safeText.slice(0,4000),provenance:"observed",productionCertified:false};
+  recordRuntimeHandoff(runId,agent.id,agentId,"claude",agent.modelId,agent.modelId,String(r.sessionId),startedAt,new Date().toISOString(),safeText,handoffIdContract);
+  return {runId,agentId,engine:"claude",modelId:agent.modelId,handoffId:handoffIdContract,sessionId:r.sessionId,mode:"contract-test",usage:{input:i,output:o},usageKnown:true,resultText:safeText.slice(0,12000),provenance:"observed",productionCertified:false};
  }catch(e){
   if(attempted)routerSettle(dbPath,decisionId,null);else routerRelease(dbPath,decisionId);
   const reason=redactSecrets(String(e).slice(0,300));
@@ -303,9 +305,10 @@ async function runClaudeReal(runId:string,agentId:string,args:Record<string,unkn
   const CONTEXT7_AGENTS=new Set(["architect","build","implementer","reviewer","reverse","tester"]);
   const attachContext7=CONTEXT7_AGENTS.has(agentId)&&sandboxGrant?.network!=="none";
   const context7Tools=["mcp__context7__resolve-library-id","mcp__context7__query-docs"];
+  const handoffIdClaude=createHandoffId(agentId,runId);
   const r=await runClaudeViaAdapter({
    adapterPath,env:spawnEnv,signal:ac.signal,command,
-   request:{prompt:instructions,modelId:primaryModel,cwd:projectReal,permissionProfile:"read-only",timeoutMs,
+   request:{prompt:instructions+"\n\nEntrega obligatoria: comienza tu respuesta EXACTAMENTE con este HANDOFF-ID (emitido por el runtime antes de tu ejecución; no inventes otro): "+handoffIdClaude,modelId:primaryModel,cwd:projectReal,permissionProfile:"read-only",timeoutMs,
     ...(attachContext7?{mcpServers:{context7:{type:"http",url:"https://mcp.context7.com/mcp"}},mcpTools:context7Tools}:{})},
   });
   if(ac.signal.aborted)throw Error("Claude real: ronda cancelada.");
@@ -333,13 +336,34 @@ async function runClaudeReal(runId:string,agentId:string,args:Record<string,unkn
   addExecutionEvent(runId,"delegate","delegation-executed","Claude real vía gateway FAMR; agente="+agentId+" modelo solicitado="+agent.modelId+(effectiveModelId!==agent.modelId?" efectivo="+effectiveModelId:"")+" credencial="+credentialPrefix);
   addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"claude",agent:agentId,model:effectiveModelId,requestedModel:agent.modelId,observedModel:r.observedModelId,observedModels:observedIds,sessionId:r.sessionId,mode:"real",gateway:true,credentialPrefix,usage:{input:i,output:o},cacheReadTokens:gwUsage.cacheReadTokens,cacheCreationTokens:gwUsage.cacheCreationTokens,usageKnown:true,usageSource:"gateway-reservations",budgetTokens:budget,toolsUsed:r.toolsUsed}));
   addExecutionEvent(runId,"delegate","handoff-observed",safeText);
-  return {runId,agentId,engine:"claude",modelId:agent.modelId,effectiveModelId,observedModelId:r.observedModelId,observedModelIds:observedIds,sessionId:r.sessionId,mode:"real",mcpServersAttached:attachContext7?["context7"]:[],usage:{input:i,output:o},cacheReadTokens:gwUsage.cacheReadTokens,cacheCreationTokens:gwUsage.cacheCreationTokens,usageKnown:true,resultText:safeText.slice(0,4000),provenance:"runtime",productionCertified:false,note:"Ejecución real contra el gateway FAMR local con credencial efímera por invocación (presupuesto efectivo y modelos autorizados vinculados a la credencial); consumo reconciliado contra las reservas del gateway. Certificación productiva independiente pendiente."};
+  recordRuntimeHandoff(runId,agent.id,agentId,"claude",agent.modelId,effectiveModelId,String(r.sessionId),startedAt,new Date().toISOString(),safeText,handoffIdClaude);
+  return {runId,agentId,engine:"claude",modelId:agent.modelId,effectiveModelId,handoffId:handoffIdClaude,observedModelId:r.observedModelId,observedModelIds:observedIds,sessionId:r.sessionId,mode:"real",mcpServersAttached:attachContext7?["context7"]:[],usage:{input:i,output:o},cacheReadTokens:gwUsage.cacheReadTokens,cacheCreationTokens:gwUsage.cacheCreationTokens,usageKnown:true,resultText:safeText.slice(0,12000),provenance:"runtime",productionCertified:false,note:"Ejecución real contra el gateway FAMR local con credencial efímera por invocación (presupuesto efectivo y modelos autorizados vinculados a la credencial); consumo reconciliado contra las reservas del gateway. Certificación productiva independiente pendiente."};
  }catch(e){
   const reason=redactSecrets(String(e instanceof Error?e.message:e).slice(0,300));
   try{updateExecutionAgent(agent.id,{status:ac.signal.aborted?"cancelled":"failed",error:reason,finishedAt:new Date().toISOString()});}catch{}
   try{addExecutionEvent(runId,"delegate","delegation-failed","Claude real: "+reason);}catch{}
   throw Error(reason);
  }finally{clearInterval(poll);if(credentialPrefix)revokeGatewayCredential(dbPath,credentialPrefix,"delegate-finished");if(scratchRoot){try{rmSync(join(scratchRoot,".factory-env"),{force:true});}catch{}try{rmSync(scratchRoot,{recursive:true,force:true});}catch{}}}
+}
+
+// Handoff auténtico emitido por el runtime (P0): el ID se crea ANTES de
+// pedir su reproducción; al terminar se persiste descriptor con SHA-256,
+// longitudes, truncamiento y procedencia (handoff-recorded) conservando el
+// texto observado (handoff-observed). El destinatario es el siguiente
+// especialista del roster; si el emisor es el último (árbitro), el
+// destinatario terminal es él mismo y su veredicto es el séptimo informe.
+function recordRuntimeHandoff(runId:string,executionId:string,agentId:string,engine:"claude"|"opencode",requestedModel:string,effectiveModelId:string,sessionId:string,startedAt:string,finishedAt:string,text:string,handoffId:string):void{
+ try{
+  const snap=getExecutionSnapshot(runId);
+  const agents=((snap?.agents??[]) as Array<{id:string;agentId:string;engine:string}>);
+  const idx=agents.findIndex(a=>a.id===executionId);
+  const self=agents[idx]??{id:executionId,agentId,engine};
+  const recipient=(idx>=0?agents[idx+1]:undefined)??self;
+  const handoffOutput=prepareHandoffOutput(text,handoffId);
+  const descriptor=createHandoffDescriptor({agentRunId:executionId,agentId,engine,modelId:effectiveModelId,sessionId,status:"succeeded",startedAt,finishedAt,handoffId,output:text,handoffOutput} as never,recipient.agentId,recipient.id,recipient.engine as "claude"|"opencode");
+  updateExecutionAgent(executionId,{handoffOut:[descriptor],handoffOutput});
+  addExecutionEvent(runId,"delegate","handoff-recorded",JSON.stringify({id:handoffId,from:agentId,to:recipient.agentId,toAgentRunId:recipient.id,terminalRecipient:recipient.id===executionId,sessionId,requestedModel,effectiveModelId,sha256:handoffOutput.sha256,contentLength:handoffOutput.contentLength,sourceLength:handoffOutput.sourceLength,truncated:handoffOutput.truncated,sourceIdentityVerified:handoffOutput.sourceIdentityVerified,idAuthor:handoffOutput.idAuthor,contentIntegrityVerified:descriptor.contentIntegrityVerified,evidence:"handoff-observed conserva el texto observado; este descriptor fija integridad (SHA-256/longitudes) y procedencia del emisor"}));
+ }catch(e){try{addExecutionEvent(runId,"delegate","handoff-record-failed","El runtime no pudo registrar el descriptor del handoff "+handoffId+": "+redactSecrets(String(e).slice(0,300)));}catch{}}
 }
 
 const defs=[
@@ -592,9 +616,10 @@ async function call(name:unknown,a:unknown){
    const sessionData=session&&typeof session==="object"&&(session as {data?:unknown}).data&&typeof (session as {data?:unknown}).data==="object"?(session as {data:Record<string,unknown>}).data:(session??{}) as Record<string,unknown>;
    sessionId=String(sessionData.id??"");
    if(!sessionId)throw Error("OpenCode creó una sesión sin identificador; no se persiste una ejecución sin identidad.");
+   const handoffId=createHandoffId(agentId,runId); // emitido por el runtime ANTES de pedir su reproducción
    promptSendState="sending"; // ANTES de transmitir: si la respuesta se pierde, el resultado es DESCONOCIDO
    try{
-    await req("POST","/api/session/"+encodeURIComponent(sessionId)+"/prompt",{text:instructions+"\n\nEntrega obligatoria: comienza tu respuesta con tu HANDOFF-ID o declara su ausencia."});
+    await req("POST","/api/session/"+encodeURIComponent(sessionId)+"/prompt",{text:instructions+"\n\nEntrega obligatoria: comienza tu respuesta EXACTAMENTE con este HANDOFF-ID (emitido por el runtime antes de tu ejecución; no inventes otro):\n"+handoffId});
     promptSendState="sent"; // ejecutado: jamás reintentar en otro modelo
    }catch(perr){
     promptSendState=/OpenCode API HTTP 4\d\d/.test(String(perr))?"rejected":"unknown";
@@ -635,9 +660,12 @@ async function call(name:unknown,a:unknown){
    finalText=extractCanonicalOpenCodeAssistantText(messages)??"";
    validateOpenCodeTurnResult(finalText,messages,{rejectedPermission:false});
    const after=await req("GET","/api/session/"+encodeURIComponent(sessionId),undefined,5000).catch(()=>null);
-   const usage=after&&typeof after==="object"&&(after as {data?:{usage?:unknown}}).data?(after as {data:{usage?:unknown}}).data.usage??null:null;
-   const usageKnownBoth=Boolean(usage&&typeof usage==="object"&&typeof (usage as {input?:unknown}).input==="number"&&typeof (usage as {output?:unknown}).output==="number");
-   const normalizedUsage=usageKnownBoth&&usage?{inputTokens:Number((usage as {input:number}).input),outputTokens:Number((usage as {output:number}).output)}:null;
+   // Telemetría auténtica P0: tokens por mensaje assistant terminal (o
+   // total acumulado de sesión); session.data.usage era siempre null.
+   const telemetry=extractOpenCodeTokenUsage(messages,after);
+   const usageKnownBoth=telemetry!==null;
+   const normalizedUsage=telemetry?{inputTokens:telemetry.inputTokens,outputTokens:telemetry.outputTokens,cacheReadTokens:telemetry.cacheReadTokens,cacheWriteTokens:telemetry.cacheWriteTokens}:null;
+   const usage=telemetry?{input:telemetry.inputTokens,output:telemetry.outputTokens,reasoning:telemetry.reasoningTokens,cache:{read:telemetry.cacheReadTokens,write:telemetry.cacheWriteTokens},costUsd:telemetry.costUsd,source:telemetry.source}:null;
    // Rutas real y contract-test: presupuesto efectivo verificado contra el
    // uso observado del turno (el cableado productivo se ejercita igual en contrato).
    if(engineMode!=="controlled"){
@@ -654,10 +682,11 @@ async function call(name:unknown,a:unknown){
    addExecutionEvent(runId,"delegate","delegation-executed","Ejecución "+(engineMode==="real"?"real (productiva)":engineMode==="contract-test"?"contract-test (binario de contrato)":"controlada")+" completada (provenance runtime): engine=opencode agent="+agentId+" model="+modelId+" session="+sessionId);
    // Telemetría estructurada: evento dedicado cuyo mensaje ES JSON puro
    // (sin regex sobre texto libre para extraer métricas).
-   addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"opencode",agent:agentId,model:modelId,sessionId,mode:engineMode==="real"?"real":engineMode==="contract-test"?"contract-test":"observed-controlled",...(engineMode!=="controlled"?{budgetTokens:realBudgetTokens}:{}),usage:usage??null,usageKnown:usageKnownBoth,...(usage===null||!usageKnownBoth?{unknown:true}:{})}));
+   addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"opencode",agent:agentId,model:modelId,sessionId,mode:engineMode==="real"?"real":engineMode==="contract-test"?"contract-test":"observed-controlled",...(engineMode!=="controlled"?{budgetTokens:realBudgetTokens}:{}),usage:usage??null,usageKnown:usageKnownBoth,...(telemetry?{cacheReadTokens:telemetry.cacheReadTokens,cacheWriteTokens:telemetry.cacheWriteTokens,reasoningTokens:telemetry.reasoningTokens,usageSource:telemetry.source,messagesCounted:telemetry.messagesCounted,costUsd:telemetry.costUsd}:{}),...(usage===null||!usageKnownBoth?{unknown:true}:{})}));
    addExecutionEvent(runId,"delegate","handoff-observed",redactSecrets(finalText.slice(0,12000)));
+   recordRuntimeHandoff(runId,executionId,agentId,"opencode",snapshotModelId,modelId,sessionId,startedAt,new Date().toISOString(),redactSecrets(finalText.slice(0,12000)),handoffId);
    if(guardDecisionId!=null)routerSettle(famrDbPath,guardDecisionId,normalizedUsage);
-   return {runId,agentId,engine:"opencode",modelId,sessionId,mode:engineMode,usage,usageKnown:usageKnownBoth,budgetTokens:engineMode!=="controlled"?realBudgetTokens:undefined,provenance:"observed",resultText:finalText.slice(0,4000),note:"Salida observada por el runtime vía HTTP del proceso "+(engineMode==="real"?"real (productivo)":"controlado")+"; identidad auténtica de sesión persistida; no es certificación humana."};
+   return {runId,agentId,engine:"opencode",modelId,sessionId,handoffId,mode:engineMode,usage,usageKnown:usageKnownBoth,budgetTokens:engineMode!=="controlled"?realBudgetTokens:undefined,provenance:"observed",resultText:finalText.slice(0,12000),note:"Salida observada por el runtime vía HTTP del proceso "+(engineMode==="real"?"real (productivo)":"controlado")+"; identidad auténtica de sesión persistida; no es certificación humana."};
   }catch(error){
    // §2: fallo ANTES de enviar el prompt ⇒ no hubo efectos de inferencia;
    // se liquida la reserva (conservando el máximo) y se ejecuta el siguiente

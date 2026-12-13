@@ -402,7 +402,7 @@ class Pilot(unittest.TestCase):
             result=body(ok[0])
             self.assertEqual(result["mode"],"contract-test")  # A1: binario de contrato => contract-test, jamás "real"
             self.assertEqual(result["budgetTokens"],100000)
-            self.assertIn("HANDOFF-ID",result["resultText"])
+            self.assertTrue(result["resultText"].startswith(result["handoffId"]))
             run=rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,env_real)
             snap=body(run[0])
             usage=[e for e in snap["events"] if e["kind"]=="usage-tokens"][0]
@@ -423,6 +423,72 @@ class Pilot(unittest.TestCase):
             reviewer=[a for a in snap2["agents"] if a["agentId"]=="reviewer"][0]
             self.assertEqual(reviewer["status"],"failed")
             self.assertIn("delegation-budget-exceeded",{e["kind"] for e in snap2["events"]})
+    def test_telemetry_handoff_ledger_p0(self):
+        # P0: telemetría real (contrato v2 por mensajes), handoffs emitidos por
+        # el runtime antes de pedirlos, consolidación get_usage por modalidad
+        # sin doble conteo y cierre de reservas huérfanas al finish_run.
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_OPENCODE_REAL="1",FACTORY_NATIVE_OPENCODE_BUDGET_TOKENS="100000",FACTORY_NATIVE_OPENCODE_REAL_BINARY=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="30000")
+            first=rpc("ledger.mjs",[tool(1,"create_task",{"objective":"P0 telemetria"})],ROOT,env)
+            tid=body(first[0])["threadId"]
+            seed_assignments(d,agents=("architect","reviewer"))
+            runs=rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect","reviewer"]})],ROOT,env)
+            rid=body(runs[0])["runId"]
+            r1=body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":"Analiza el proyecto"})],ROOT,env)[0])
+            self.assertEqual(r1["mode"],"contract-test")
+            self.assertTrue(r1["usageKnown"]); self.assertEqual(r1["usage"]["input"],1234); self.assertEqual(r1["usage"]["output"],567)
+            self.assertTrue(r1["handoffId"].startswith("HANDOFF-ARCHITECT-"))
+            self.assertTrue(r1["resultText"].startswith(r1["handoffId"]))
+            # Reserva huérfana estilo route_select standalone (sin turno vinculado):
+            dbpath=os.path.join(d,"control-center","control-center.sqlite")
+            with _conn(dbpath) as conn:
+                # Esquema canónico FAMR (en legacy del piloto el guard no crea la tabla):
+                conn.execute("CREATE TABLE IF NOT EXISTS router_budget_reservations (decision_id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, max_tokens INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'reserved' CHECK (state IN ('reserved','settled','settled_unknown','released')), consumption_json TEXT, created_at TEXT NOT NULL, settled_at TEXT)")
+                conn.execute("INSERT INTO router_budget_reservations(decision_id,thread_id,agent_id,max_tokens,state,consumption_json,created_at,settled_at) VALUES(9001,?,'reviewer',60000,'reserved',NULL,'2026-01-01T00:00:00Z',NULL)",(rid,))
+                conn.execute("INSERT INTO router_budget_reservations(decision_id,thread_id,agent_id,max_tokens,state,consumption_json,created_at,settled_at) VALUES(9002,?,'architect',100000,'settled',?,'2026-01-01T00:00:00Z','2026-01-01T00:01:00Z')",(rid,json.dumps({"inputTokens":2468,"outputTokens":1134,"cacheReadTokens":200})))
+            r2=body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"reviewer","instructions":"Revisa el proyecto"})],ROOT,env)[0])
+            self.assertTrue(r2["usageKnown"])
+            fin=body(rpc("ledger.mjs",[tool(1,"finish_run",{"runId":rid,"status":"succeeded","note":"P0"})],ROOT,env)[0])
+            self.assertEqual(fin["reservationsClosedUnknown"],1)
+            with _conn(dbpath) as conn:
+                row=conn.execute("SELECT state,consumption_json FROM router_budget_reservations WHERE decision_id=9001").fetchone()
+            self.assertEqual(row[0],"settled_unknown"); self.assertIn("expiredWithoutLinkedTurn",row[1])
+            snap=body(rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,env)[0])
+            recorded=[e for e in snap["events"] if e["kind"]=="handoff-recorded"]
+            self.assertEqual(len(recorded),2)
+            fh=json.loads(recorded[0]["message"])
+            self.assertEqual(fh["from"],"architect"); self.assertEqual(fh["to"],"reviewer")
+            self.assertTrue(fh["sourceIdentityVerified"]); self.assertEqual(fh["idAuthor"],"agent")
+            self.assertEqual(len(fh["sha256"]),64); self.assertFalse(fh["truncated"])
+            self.assertEqual(fh["requestedModel"],r1["modelId"]); self.assertEqual(fh["effectiveModelId"],r1["modelId"])
+            self.assertEqual(fh["id"],r1["handoffId"])
+            usage_ev=[e for e in snap["events"] if e["kind"]=="usage-tokens"]
+            u0=json.loads(usage_ev[0]["message"])
+            self.assertEqual(u0["usageSource"],"messages"); self.assertEqual(u0["messagesCounted"],2); self.assertEqual(u0["cacheReadTokens"],100)
+            usage=body(rpc("ledger.mjs",[tool(1,"get_usage",{"threadId":tid})],ROOT,env)[0])
+            sim=usage["usageByMode"]["simulated"]
+            self.assertEqual(sim["events"],2); self.assertEqual(sim["input"],2468); self.assertEqual(sim["output"],1134); self.assertEqual(sim["cacheRead"],200)
+            self.assertEqual(usage["usageByMode"]["real"]["events"],0); self.assertEqual(usage["usageByMode"]["unknown"]["events"],0)
+            # Misma magnitud en reservas settled: jamás sumar ambas vistas.
+            self.assertEqual(usage["reservations"]["settled"]["count"],1); self.assertEqual(usage["reservations"]["settled"]["input"],2468)
+            self.assertEqual(usage["reservations"]["settledUnknown"]["count"],1); self.assertEqual(usage["reservations"]["settledUnknown"]["budgetTokens"],60000)
+            self.assertEqual(usage["reservations"]["open"]["count"],0)
+            self.assertEqual(usage["structuredUsageEvents"],2)
+            # Telemetría ausente: desconocido jamás estimado + bloqueo preventivo
+            seed_assignments(d,agents=("build","tester"))
+            runs2=rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["build","tester"]})],ROOT,env)
+            rid2=body(runs2[0])["runId"]
+            rb=body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid2,"agentId":"build","instructions":"SIN_TELEMETRIA ejecuta tu rol"})],ROOT,env)[0])
+            self.assertFalse(rb["usageKnown"]); self.assertIsNone(rb["usage"])
+            snap2=body(rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid2})],ROOT,env)[0])
+            uu=json.loads([e for e in snap2["events"] if e["kind"]=="usage-tokens"][0]["message"])
+            self.assertTrue(uu.get("unknown")); self.assertIsNone(uu.get("usage"))
+            blocked2=body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid2,"agentId":"tester","instructions":"Revisa el proyecto"})],ROOT,env)[0])
+            self.assertTrue(blocked2["blocked"]); self.assertIn("DESCONOCIDO",blocked2["reason"])
+            usage2=body(rpc("ledger.mjs",[tool(1,"get_usage",{"threadId":tid})],ROOT,env)[0])
+            self.assertEqual(usage2["usageByMode"]["unknown"]["events"],1)
+            self.assertEqual(usage2["usageByMode"]["unknown"]["budgetTokens"],100000)
     def test_orchestrated_flow(self):
         # F4 funcional: el roster del planificador determinista alimenta una ronda
         # REAL del ledger con delegaciones ejecutadas y cierre verificable.
@@ -444,7 +510,7 @@ class Pilot(unittest.TestCase):
             self.assertTrue(all(a["engine"]=="opencode" and a["modelId"]=="opencode-go/deepseek-v4.1-flash" for a in body(runs[0])["configurationSnapshot"]["assignments"]))  # B10 snapshot
             for agent in roster:
                 r=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":agent,"instructions":"Ejecuta tu rol: "+agent})],ROOT,env)
-                self.assertIn("HANDOFF-ID",body(r[0])["resultText"])
+                self.assertTrue(body(r[0])["resultText"].startswith(body(r[0])["handoffId"]))
             fin=rpc("ledger.mjs",[tool(1,"finish_run",{"runId":rid,"status":"succeeded","note":"Ronda completada según el roster del planificador"})],ROOT,env)
             self.assertEqual(body(fin[0])["status"],"succeeded")
             run=rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,env)
@@ -2820,7 +2886,7 @@ console.log(JSON.stringify(out));
             self.assertEqual(result["modelId"],"opencode-go/deepseek-v4.1-flash")
             self.assertEqual(result["sessionId"],"sess_mock_1")
             self.assertEqual(result["provenance"],"observed")
-            self.assertIn("HANDOFF-ID",result["resultText"])
+            self.assertTrue(result["resultText"].startswith(result["handoffId"]))
             # Sin flag: bloqueada con motivo explícito y persistida
             env_off=dict(os.environ,FACTORY_STATE_DIR=d)
             blocked=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":"x"})],ROOT,env_off)

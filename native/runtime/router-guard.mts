@@ -313,7 +313,7 @@ export function routerRelease(dbPath:string,decisionId:number):void{
  let db:DatabaseSync;try{db=openDb(dbPath);}catch{return;}
  try{db.exec(GUARD_DDL);db.prepare("DELETE FROM router_budget_reservations WHERE decision_id=? AND state='reserved'").run(decisionId);}catch{}finally{db.close();}
 }
-export function routerSettle(dbPath:string,decisionId:number,consumption:{inputTokens?:number;outputTokens?:number}|null):void{
+export function routerSettle(dbPath:string,decisionId:number,consumption:{inputTokens?:number;outputTokens?:number;cacheReadTokens?:number;cacheWriteTokens?:number}|null):void{
  let db:DatabaseSync;try{db=openDb(dbPath);}catch{return;}
  try{
   db.exec(GUARD_DDL);

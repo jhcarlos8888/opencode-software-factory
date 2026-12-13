@@ -48,7 +48,7 @@ const defs=[
  {name:"recover_state",description:"Recuperación de arranque: marca ejecuciones interrumpidas y recupera resúmenes de métricas.",inputSchema:{type:"object",properties:{},additionalProperties:false}},
  {name:"record_handoff",description:"Registra un handoff con descriptor original e integridad SHA-256 (contenido declarado por el modelo, integridad verificada por el runtime).",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},agentId:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},toAgent:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},content:{type:"string",minLength:1,maxLength:30000}},required:["runId","agentId","toAgent","content"],additionalProperties:false}},
  {name:"verify_integrity",description:"Integridad de la BD aislada: PRAGMA quick_check y foreign_key_check (procedencia runtime).",inputSchema:{type:"object",properties:{},additionalProperties:false}},
- {name:"get_usage",description:"Uso observado de una tarea: rondas, delegaciones ejecutadas y uso agregado de procesos controlados (procedencia runtime).",inputSchema:{type:"object",properties:{threadId:{type:"string",minLength:1,maxLength:64}},required:["threadId"],additionalProperties:false}},
+ {name:"get_usage",description:"Uso consolidado de una tarea por modalidad (real/controlada/simulada/desconocida) desde eventos usage-tokens, reconciliado con las reservas FAMR sin doble conteo (procedencia runtime).",inputSchema:{type:"object",properties:{threadId:{type:"string",minLength:1,maxLength:64}},required:["threadId"],additionalProperties:false}},
  {name:"list_grants",description:"Inventario histórico de decisiones de permiso del registro del Auditor (solo lectura; los cambios de grants son humanos).",inputSchema:{type:"object",properties:{},additionalProperties:false}},
  {name:"get_model_config",description:"Configuración de modelos de solo lectura: favoritos, asignaciones y modelo efectivo por especialista. Los cambios SOLO por CLI humana (native/models.py).",inputSchema:{type:"object",properties:{},additionalProperties:false}}
 ];
@@ -199,8 +199,12 @@ async function call(name:unknown,a:unknown){
   const runId=threadIdOf(args.runId);
   requireRunnableRun(runId);
   updateExecutionRun(runId,"cancelled",true);
-  addExecutionEvent(runId,"ledger","run-cancelled","Ronda cancelada por registro del runtime.");
-  return {runId,status:"cancelled",provenance:"runtime"};
+  // P0: sin turno posterior posible, las reservas abiertas de esta ronda se
+  // cierran como settled_unknown (jamás liberadas ni borradas).
+  let reservationsClosedUnknown=0;
+  try{reservationsClosedUnknown=Number((getFactoryDatabase().prepare("UPDATE router_budget_reservations SET state='settled_unknown',settled_at=?,consumption_json=COALESCE(consumption_json,'{\"expiredWithoutLinkedTurn\":true,\"reason\":\"reserva sin turno vinculado al cancelar la ronda; jamás liberada ni borrada\"}') WHERE thread_id=? AND state='reserved'").run(new Date().toISOString(),runId) as {changes:number}).changes);}catch{}
+  addExecutionEvent(runId,"ledger","run-cancelled","Ronda cancelada por registro del runtime."+(reservationsClosedUnknown?" Reservas sin turno vinculado cerradas como settled_unknown: "+reservationsClosedUnknown+".":""));
+  return {runId,status:"cancelled",reservationsClosedUnknown,provenance:"runtime"};
  }
  if(name==="finish_run"){
   const runId=threadIdOf(args.runId);
@@ -210,16 +214,22 @@ async function call(name:unknown,a:unknown){
   // Comprobar y cerrar bajo la misma transacción SQLite; el modelo no
   // puede declarar éxito de una ronda cuyos especialistas no terminaron.
   const db=getFactoryDatabase();
+  let reservationsClosedUnknown=0;
   db.exec("BEGIN IMMEDIATE");
   try{
    const snapshot=requireRunnableRun(runId);
    if(status==="succeeded"&&(!snapshot.agents.length||snapshot.agents.some(a=>a.status!=="succeeded")))
     throw Error("La ronda no puede finalizar succeeded: todos los especialistas deben tener éxito registrado por el runtime.");
    updateExecutionRun(runId,status,true);
-   addExecutionEvent(runId,"ledger","run-finished","Ronda cerrada por el runtime con estado "+status+(note?" — "+note:""));
+   // P0 cierre de reservas huérfanas (p. ej. route_select standalone sin
+   // turno): al terminar la ronda ya no puede ejecutarse turno alguno bajo
+   // ellas; se cierran settled_unknown conservando el consumo ambiguo —
+   // nunca se borran ni se liberan como si fueran cero.
+   try{if(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='router_budget_reservations'").get())reservationsClosedUnknown=Number((db.prepare("UPDATE router_budget_reservations SET state='settled_unknown',settled_at=?,consumption_json=COALESCE(consumption_json,'{\"expiredWithoutLinkedTurn\":true,\"reason\":\"reserva sin turno vinculado al cerrar la ronda; jamás liberada ni borrada\"}') WHERE thread_id=? AND state='reserved'").run(new Date().toISOString(),runId) as {changes:number}).changes);}catch{}
+   addExecutionEvent(runId,"ledger","run-finished","Ronda cerrada por el runtime con estado "+status+(note?" — "+note:"")+(reservationsClosedUnknown?" Reservas sin turno vinculado cerradas como settled_unknown: "+reservationsClosedUnknown+" (jamás liberadas ni borradas).":""));
    db.exec("COMMIT");
   }catch(e){db.exec("ROLLBACK");throw e;}
-  return {runId,status,provenance:"runtime"};
+  return {runId,status,reservationsClosedUnknown,provenance:"runtime"};
  }
  if(name==="recover_state"){
   if(Object.keys(args).length)throw Error("Unexpected arguments");
@@ -261,7 +271,11 @@ async function call(name:unknown,a:unknown){
   const threadId=threadIdOf(args.threadId);
   const snapshot=getWorkThreadSnapshot(threadId);
   if(!snapshot)throw Error("Tarea no encontrada.");
-  let delegations=0;let inputTotal=0;let outputTotal=0;let usageEvents=0;
+  const newBucket=()=>({events:0,input:0,output:0,cacheRead:0,cacheWrite:0});
+  const byMode={real:newBucket(),controlled:newBucket(),simulated:newBucket()};
+  const unknown={events:0,budgetTokens:0};
+  let delegations=0;
+  const num=(v:unknown)=>typeof v==="number"&&Number.isSafeInteger(v)&&v>=0?v:0;
   for(const round of snapshot.rounds){
    for(const event of round.events){
     // También protege registros históricos declarados antes del namespace.
@@ -269,18 +283,46 @@ async function call(name:unknown,a:unknown){
     if(event.kind==="delegation-executed"){delegations+=1;continue;}
     // Telemetría estructurada: el mensaje ES JSON puro (sin regex sobre texto).
     if(event.kind!=="usage-tokens")continue;
-    try{
-     const record=JSON.parse(event.message) as {mode?:unknown;usage?:{input?:unknown;output?:unknown}|null};
-     if(record.mode!=="observed-controlled")continue;
-     usageEvents+=1;
-     if(record.usage&&typeof record.usage==="object"){
-      inputTotal+=Number((record.usage as {input?:unknown}).input??0)||0;
-      outputTotal+=Number((record.usage as {output?:unknown}).output??0)||0;
-     }
-    }catch{/* telemetría ilegible: se ignora sin inventar cifras */}
+    let record:Record<string,unknown>;
+    try{record=JSON.parse(event.message) as Record<string,unknown>;}catch{continue;}
+    const usage=record.usage&&typeof record.usage==="object"?record.usage as Record<string,unknown>:null;
+    const known=record.usageKnown===true&&usage!==null&&typeof usage.input==="number"&&typeof usage.output==="number"&&Number.isSafeInteger(usage.input)&&Number.isSafeInteger(usage.output)&&(usage.input as number)>=0&&(usage.output as number)>=0;
+    if(!known){unknown.events+=1;unknown.budgetTokens+=num(record.budgetTokens);continue;}
+    const mode=String(record.mode??"");
+    const b=mode==="real"?byMode.real:(mode==="observed-controlled"?byMode.controlled:(mode==="contract-test"||mode==="simulation"||mode==="simulated"?byMode.simulated:byMode.controlled));
+    b.events+=1;b.input+=usage!.input as number;b.output+=usage!.output as number;
+    b.cacheRead+=num(record.cacheReadTokens);b.cacheWrite+=num(record.cacheWriteTokens);
    }
   }
-  return {threadId,rounds:snapshot.rounds.length,delegationsExecuted:delegations,structuredUsageEvents:usageEvents,observedUsage:{input:inputTotal,output:outputTotal},modes:{observed:"procesos controlados (JSON estructurado)",real:"bloqueado — requiere autorización de presupuesto",simulated:"sin consumo: el invoker determinista de la auditoría no gasta tokens",unknown:"no reportado"},provenance:"runtime",note:"Uso observado de procesos controlados vía eventos usage-tokens (JSON puro). Presupuestos de proveedor y de auditoría: Fase 9; nada se simula aquí."};
+  // Reconciliación FAMR (misma BD): las reservas settled son la PROYECCIÓN
+  // del mismo consumo real que los eventos usage-tokens — jamás se suman a
+  // ellos (doble conteo). settled_unknown/open = presupuesto en riesgo,
+  // NUNCA consumo cero.
+  let reservations:unknown=null;
+  try{
+   const runIds=snapshot.rounds.map(r=>r.run.id).filter((x):x is string=>typeof x==="string");
+   if(runIds.length){
+    const db=getFactoryDatabase();
+    const rows=db.prepare("SELECT state,max_tokens,consumption_json FROM router_budget_reservations WHERE thread_id IN ("+runIds.map(()=>"?").join(",")+")").all(...runIds) as Array<{state:string;max_tokens:number;consumption_json:string|null}>;
+    const agg={settled:{count:0,input:0,output:0,cacheReadTokens:0},settledUnknown:{count:0,budgetTokens:0},released:{count:0},open:{count:0,budgetTokens:0}};
+    for(const row of rows){
+     if(row.state==="settled"){agg.settled.count+=1;try{const c=row.consumption_json?JSON.parse(row.consumption_json) as Record<string,unknown>:{};agg.settled.input+=num(c.inputTokens);agg.settled.output+=num(c.outputTokens);agg.settled.cacheReadTokens+=num(c.cacheReadTokens);}catch{}}
+     else if(row.state==="settled_unknown"){agg.settledUnknown.count+=1;agg.settledUnknown.budgetTokens+=num(row.max_tokens);}
+     else if(row.state==="released"){agg.released.count+=1;}
+     else{agg.open.count+=1;agg.open.budgetTokens+=num(row.max_tokens);}
+    }
+    reservations=agg;
+   }
+  }catch{reservations=null;}
+  return {threadId,rounds:snapshot.rounds.length,delegationsExecuted:delegations,
+   structuredUsageEvents:byMode.real.events+byMode.controlled.events+byMode.simulated.events,
+   usageByMode:{real:byMode.real,controlled:byMode.controlled,simulated:byMode.simulated,unknown},
+   observedUsage:{input:byMode.controlled.input,output:byMode.controlled.output},
+   knownRealControlled:{input:byMode.real.input+byMode.controlled.input,output:byMode.real.output+byMode.controlled.output},
+   reservations,
+   reconciledNote:"Los eventos usage-tokens y las reservas FAMR settled describen el mismo consumo: no sumarlos. unknown/settled_unknown/open = presupuesto reservado sin telemetría verificada, jamás consumo cero.",
+   modes:{real:"ejecuciones reales con telemetría (gateway Claude / mensajes OpenCode)",controlled:"procesos controlados observados",simulated:"contrato/simulación sin consumo productivo",unknown:"turnos sin telemetría suficiente (presupuesto en riesgo)"},
+   provenance:"runtime",note:"Consolidación por modalidad desde eventos usage-tokens (JSON puro) reconciliada con router_budget_reservations sin doble conteo; la evidencia histórica no se modifica."};
  }
  if(name==="get_model_config"){
   if(Object.keys(args).length)throw Error("Unexpected arguments");

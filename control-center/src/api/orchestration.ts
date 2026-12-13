@@ -330,6 +330,93 @@ export function extractCanonicalOpenCodeAssistantText(payload: unknown): string 
   return finalMessages.at(-1) ?? null;
 }
 
+export interface OpenCodeTokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  costUsd: number | null;
+  source: "messages" | "session";
+  messagesCounted: number;
+}
+
+function ocSafeCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function ocUsageFrom(raw: unknown): Omit<OpenCodeTokenUsage, "costUsd" | "source" | "messagesCounted"> | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const input = ocSafeCount(r.input) ?? ocSafeCount(r.inputTokens) ?? ocSafeCount(r.tokens_input);
+  const output = ocSafeCount(r.output) ?? ocSafeCount(r.outputTokens) ?? ocSafeCount(r.tokens_output);
+  if (input === null || output === null) return null;
+  const cache = r.cache && typeof r.cache === "object" ? r.cache as Record<string, unknown> : {};
+  return {
+    inputTokens: input,
+    outputTokens: output,
+    reasoningTokens: ocSafeCount(r.reasoning) ?? ocSafeCount(r.reasoningTokens) ?? ocSafeCount(r.tokens_reasoning) ?? 0,
+    cacheReadTokens: ocSafeCount(cache.read) ?? ocSafeCount(r.cacheReadTokens) ?? ocSafeCount(r.tokens_cache_read) ?? 0,
+    cacheWriteTokens: ocSafeCount(cache.write) ?? ocSafeCount(r.cacheWriteTokens) ?? ocSafeCount(r.tokens_cache_write) ?? 0
+  };
+}
+
+/** Telemetría auténtica del ejecutor OpenCode v2 (contrato real observado en
+ * el cliente instalado): cada mensaje assistant terminal lleva `tokens`
+ * {input,output,reasoning,cache{read,write}} y `cost`; la sesión acumula los
+ * mismos totales. Se suman los mensajes assistant deduplicando por id; si el
+ * listado no trae telemetría se usa el total acumulado de la sesión. Jamás
+ * se estima: sin evidencia numérica válida devuelve null (consumo desconocido). */
+export function extractOpenCodeTokenUsage(payload: unknown, session?: unknown): OpenCodeTokenUsage | null {
+  const messages = Array.isArray(payload)
+    ? payload
+    : payload && typeof payload === "object" && Array.isArray((payload as { data?: unknown }).data)
+      ? (payload as { data: unknown[] }).data
+      : [];
+  const seen = new Set<string>();
+  let total: Omit<OpenCodeTokenUsage, "costUsd" | "source" | "messagesCounted"> | null = null;
+  let counted = 0;
+  let costSum = 0;
+  let costSeen = false;
+  for (const candidate of messages) {
+    if (!candidate || typeof candidate !== "object") continue;
+    const m = candidate as Record<string, unknown>;
+    const info = m.info && typeof m.info === "object" ? m.info as Record<string, unknown> : {};
+    const role = String(info.role ?? m.role ?? m.type ?? "");
+    if (role && role !== "assistant") continue;
+    const id = String(info.id ?? m.id ?? "");
+    if (id) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+    }
+    const dataObj = m.data && typeof m.data === "object" ? m.data as Record<string, unknown> : {};
+    const usage = ocUsageFrom(info.tokens ?? m.tokens ?? dataObj.tokens);
+    if (!usage) continue;
+    counted += 1;
+    total = total ?? { inputTokens: 0, outputTokens: 0, reasoningTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+    total.inputTokens += usage.inputTokens;
+    total.outputTokens += usage.outputTokens;
+    total.reasoningTokens += usage.reasoningTokens;
+    total.cacheReadTokens += usage.cacheReadTokens;
+    total.cacheWriteTokens += usage.cacheWriteTokens;
+    const cost = info.cost ?? m.cost ?? dataObj.cost;
+    if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0) { costSum += cost; costSeen = true; }
+  }
+  if (total && counted > 0) return { ...total, costUsd: costSeen ? costSum : null, source: "messages", messagesCounted: counted };
+  const sdata = session && typeof session === "object"
+    ? ((session as { data?: unknown }).data && typeof (session as { data?: unknown }).data === "object"
+        ? (session as { data: Record<string, unknown> }).data
+        : session as Record<string, unknown>)
+    : null;
+  if (sdata) {
+    const usage = ocUsageFrom(sdata.tokens) ?? ocUsageFrom(sdata);
+    if (usage && (usage.inputTokens > 0 || usage.outputTokens > 0)) {
+      return { ...usage, costUsd: typeof sdata.cost === "number" && Number.isFinite(sdata.cost) ? sdata.cost : null, source: "session", messagesCounted: 0 };
+    }
+  }
+  return null;
+}
+
 /** Claude SDK's result event is the canonical final text for a completed turn.
  * Assistant events are streamed content blocks and must only be used for activity logs. */
 export function extractClaudeFinalText(message: unknown): string | null {

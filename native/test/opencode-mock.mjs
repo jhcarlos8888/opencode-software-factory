@@ -34,7 +34,7 @@ const server=createServer(async (req,res)=>{
  if(sessMatch&&req.method==="GET"){
   const s=sessions.get(sessMatch[1]);
   if(!s){send(404,{error:"not_found"});return;}
-  send(200,{data:{id:s.id,projectID:s.projectID,usage:{input:1234,output:567}}});
+  send(200,{data:s.noTelemetry?{id:s.id,projectID:s.projectID}:{id:s.id,projectID:s.projectID,tokens:{input:1234,output:567,reasoning:10,cache:{read:100,write:2}}}});
   return;
  }
  if(sessMatch&&req.method==="DELETE"){sessions.delete(sessMatch[1]);send(200,{});return;}
@@ -73,9 +73,18 @@ const server=createServer(async (req,res)=>{
     return JSON.stringify({stop:true,missing_units:[],reassign_ids:[]});
    })();
    const respond=()=>{
+    // Telemetría con la forma REAL del ejecutor v2: tokens por mensaje
+    // assistant (suma 1234/567, caché 100/2). SIN_TELEMETRIA reproduce la
+    // ausencia total de telemetría (consumo desconocido, jamás estimado).
+    s.noTelemetry=text.includes("SIN_TELEMETRIA");
+    const hid=(text.match(/HANDOFF-[A-Z0-9]+-[0-9A-F]{8}/)??[])[0];
+    const report=auditPrompt?structured:((hid?hid+"\n\n":"HANDOFF-ID: ninguna (delegación simulada). ")+"Informe del especialista simulado: análisis estático completado sobre el alcance entregado. Credenciales de prueba password=mock-secret-value para verificar redacción.");
+    const t1=s.noTelemetry?undefined:{input:1000,output:500,reasoning:7,cache:{read:80,write:2}};
+    const t2=s.noTelemetry?undefined:{input:234,output:67,reasoning:3,cache:{read:20,write:0}};
     s.messages=[
      {id:"msg_user_1",info:{role:"user",finish:"stop"},parts:[{type:"text",text}]},
-     {id:"msg_assistant_1",info:{role:"assistant",finish:"stop"},parts:[{type:"text",text:auditPrompt?structured:"HANDOFF-ID: ninguna (delegación simulada). Informe del especialista simulado: análisis estático completado sobre el alcance entregado. Credenciales de prueba password=mock-secret-value para verificar redacción."}]}
+     {id:"msg_assistant_1",info:{role:"assistant",finish:"tool-calls",...(t1?{tokens:t1,cost:0}:{})},parts:[{type:"tool",tool:"read"}]},
+     {id:"msg_assistant_2",info:{role:"assistant",finish:"stop",...(t2?{tokens:t2,cost:0}:{})},parts:[{type:"text",text:report}]}
     ];
     s.prompted=true;
    };

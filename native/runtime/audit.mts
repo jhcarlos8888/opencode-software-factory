@@ -69,7 +69,7 @@ const {focusedLineSha256}=await import("../../control-center/src/api/security-au
 const {buildOpenCodePermissionRules,buildNativeReadOnlyPermissionRules}=await import("../../control-center/src/api/opencode-permissions.js");
 const {resolveSecurityAuditRunDirectory}=await import("../../control-center/src/api/security-audit-artifacts.js");
 const {prepareFactoryOpenCodeEnvironment}=await import("../../control-center/src/api/opencode-environment.js");
-const {extractCanonicalOpenCodeAssistantText}=await import("../../control-center/src/api/orchestration.js");
+const {extractCanonicalOpenCodeAssistantText,extractOpenCodeTokenUsage}=await import("../../control-center/src/api/orchestration.js");
 const {validateOpenCodeTurnResult}=await import("../../control-center/src/api/opencode-turn-result.js");
 import type {SecurityAuditAgentInvoker,SecurityAuditInvocationRequest,SecurityAuditInvocationResult,SecurityAuditRosterEntry} from "../../control-center/src/api/security-audit-orchestrator.js";
 
@@ -611,7 +611,7 @@ async function call(name:unknown,a:unknown){
       finishInvocationRecord("failed",null,"famr_blocked");return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:null,handoffId:request.handoffId,status:"failed",output:"",startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:{kind:"famr_blocked",status:null}};
      }
      let famrSettled=false;
-     const famrSettle=(u:{inputTokens:number;outputTokens:number}|null)=>{if(decidedGuard.decisionId!=null&&!famrSettled){famrSettled=true;routerSettle(famrDbPath,decidedGuard.decisionId,u);}};
+     const famrSettle=(u:{inputTokens:number;outputTokens:number;cacheReadTokens?:number;cacheWriteTokens?:number}|null)=>{if(decidedGuard.decisionId!=null&&!famrSettled){famrSettled=true;routerSettle(famrDbPath,decidedGuard.decisionId,u);}};
      // Con binario de contrato y sin módulo Claude, el motor claude se ejerce
      // contra el doble de contrato (servidor controlado) más abajo: semántica
      // contract-test histórica, jamás evidencia productiva.
@@ -728,17 +728,19 @@ async function call(name:unknown,a:unknown){
      // §3: estado de envío ANTES de transmitir; respuesta perdida ⇒ unknown (jamás repetir inferencia). La liquidación conservadora (settled_unknown) ya ocurre en el catch.
      let promptSendState="not-sent";
      promptSendState="sending";
-     try{await server.req("POST","/api/session/"+encodeURIComponent(sessionId)+"/prompt",{text:request.prompt+"\n[MODELO EFECTIVO AUTORIZADO FAMR: "+effectiveModelId+(effectiveModelId!==request.modelId?" — contingencia §2; snapshot histórico intacto":"")+"]"});promptSendState="sent";}
+     try{await server.req("POST","/api/session/"+encodeURIComponent(sessionId)+"/prompt",{text:request.prompt+"\n[MODELO EFECTIVO AUTORIZADO FAMR: "+effectiveModelId+(effectiveModelId!==request.modelId?" — contingencia §2; snapshot histórico intacto":"")+"]"+(request.handoffId?"\nEntrega obligatoria: comienza tu respuesta EXACTAMENTE con este HANDOFF-ID (emitido por el runtime): "+request.handoffId:"")});promptSendState="sent";}
      catch(perr){promptSendState=/HTTP 4\d\d/.test(String(perr))?"rejected":"unknown";throw Error(String(perr)+" [promptSendState="+promptSendState+"]");}
      await waitForServerIdle(server,sessionId,invocationTimeoutMs);
      const messages=await server.req("GET","/api/session/"+encodeURIComponent(sessionId)+"/message");
      const text=extractCanonicalOpenCodeAssistantText(messages)??"";
      validateOpenCodeTurnResult(text,messages,{rejectedPermission:false});
      const after=await server.req("GET","/api/session/"+encodeURIComponent(sessionId),undefined,5000).catch(()=>null);
-     const usage=(after&&typeof after==="object"&&(after as {data?:{usage?:{input?:unknown;output?:unknown}}}).data?(after as {data:{usage?:{input?:unknown;output?:unknown}}}).data.usage:null)??null;
-     const usageKnown=Boolean(usage&&typeof usage.input==="number"&&typeof usage.output==="number"&&Number.isFinite(usage.input)&&Number.isFinite(usage.output));
+     // Telemetría auténtica P0 (mismo extractor que delegate): tokens por
+     // mensaje assistant; session.data.usage era siempre null.
+     const telemetry=extractOpenCodeTokenUsage(messages,after);
+     const usageKnown=telemetry!==null;
      let turnTokens:number|null=null;
-     if(usageKnown&&usage){famrSettle({inputTokens:Number(usage.input),outputTokens:Number(usage.output)});turnTokens=Number(usage.input)+Number(usage.output);tokensUsed+=turnTokens;opencodeTokensUsed+=turnTokens;}
+     if(usageKnown&&telemetry){famrSettle({inputTokens:telemetry.inputTokens,outputTokens:telemetry.outputTokens,cacheReadTokens:telemetry.cacheReadTokens,cacheWriteTokens:telemetry.cacheWriteTokens});turnTokens=telemetry.inputTokens+telemetry.outputTokens;tokensUsed+=turnTokens;opencodeTokensUsed+=turnTokens;}
      else{famrSettle(null);unknownUsageTurns++;unknownReservedTokens+=reserveAmount;}
      usageLog.push({agent:request.agentId,model:effectiveModelId,turnTokens,total:tokensUsed+unknownReservedTokens});
      if(tokensUsed+unknownReservedTokens>budgetTokens)throw Error("presupuesto_excedido: uso acumulado conservador "+(tokensUsed+unknownReservedTokens)+" tokens > tope autorizado "+budgetTokens);
