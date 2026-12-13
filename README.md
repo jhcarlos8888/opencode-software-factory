@@ -185,6 +185,10 @@ Para habilitarlo en **tu** máquina (paso humano, cuando tú lo apruebes). Este 
 
 Si el servidor está apagado o el modelo no está cargado, el gateway simplemente no lo ofrece: sin telemetría inventada.
 
+> **Instancias obsoletas (RC8):** `gateway start` guarda la huella de la configuración efectiva en `$STATE/gateway-config.json`. Si ya hay un gateway en marcha con **otra** configuración (o sin huella), el arranque se niega con instrucciones de parar y rearrancar — nunca reutiliza en silencio. `gateway stop` elimina la huella.
+>
+> **Propuesta económica preparada (no aplicada):** `~/.local/state/factory-gateway/proposals/model-proposal-economico-rc8.json` — `validate` OK y `preview` con «Asignaciones: cambios 0» (solo cambios aditivos: LM Studio habilitado/activo/`toolsVerified`, plantilla `economic` 7/7, favoritos por tier). Aplicación humana con doble hash (`configHash=2c0b5145…`, `proposalHash=442e0600…`; detalle y comando exacto en el doc 28). Favoritos ≠ elegibles ≠ disponibles: un favorito solo se usa si además es elegible y está disponible en el registro.
+
 ## Manual rápido (10 pasos)
 
 Terminal = tu shell. Dentro de Claude = sesión `claude` ya abierta en el proyecto.
@@ -208,6 +212,7 @@ Terminal = tu shell. Dentro de Claude = sesión `claude` ya abierta en el proyec
 | Recuperación de activación (`SessionStart`) | Sí, en proyectos activados | Sí; además auto-activa en el primer uso (respeta una desactivación previa) |
 | Auditor pleno por proyecto | Solo en proyectos activados (RC8 §2) | Igual; en `start` el proyecto queda activado en el primer uso |
 | Variables de gateway/sandbox/delegación | Solo las que tu shell ya exportara antes de abrir `claude` | Las fija el launcher para ese proceso: `FACTORY_NATIVE_CLAUDE_REAL=1`, URL del gateway levantado, `FACTORY_SANDBOX_BWRAP=1`, estado canónico |
+| Coordinador en LM Studio (sin tocar tu config global) | — | `factory-claude coordinator lmstudio [proyecto] [-- args…]`: `--settings` **por proceso** hacia `http://127.0.0.1:1234` (modelo local en todos los slots); el coordinador es solo el modelo de sesión principal — no cambia asignaciones ni gateway. Verificado para chat/lectura MCP; la autonomía multitarea del modelo local quedó limitada en la aceptación (doc 28, CR-1e) |
 
 Consecuencia honesta: con `claude` a secas tienes plugin, MCP, hooks y activación, pero **las delegaciones reales completas** (gateway + sandbox + credenciales por ejecución) están pensadas para `factory-claude start`; las variables fijadas *después* de abrir Claude no reconfiguran sus servidores MCP ya arrancados. Los 9 servidores MCP del plugin son: `filesystem`, `planner`, `ledger`, `delegate`, `audit`, `router`, `context7`, `playwright` y `rea_lite` (compruébalo con `/factory:doctor`). Que el modelo local responda en LM Studio **no** certifica la fábrica: solo prueba ese servidor.
 
@@ -244,8 +249,8 @@ Empieza siempre por `/factory:doctor` y `/factory:status` dentro de Claude Code.
 Comandos reales de esta versión (resultados registrados en el [doc 24](docs/claude-native-factory/24-mision-x.md), el [doc 25](docs/claude-native-factory/25-cierre-tecnico-rc6.md) y el [doc 26](docs/claude-native-factory/26-mision-final-operativa.md)):
 
 ```bash
-python3 -m pytest native/test_pilot.py -q                                   # 74/74
-python3 -W error::ResourceWarning -m unittest native.test_pilot              # 74/74 OK
+python3 -m pytest native/test_pilot.py -q                                   # 76/76
+python3 -W error::ResourceWarning -m unittest native.test_pilot              # 76/76 OK
 python3 scripts/provision-provider-secrets.test.py                           # 8/8 OK
 bash scripts/verify-factory.sh                                               # estricto, PASS (×2)
 (cd control-center && npm run verify)                                        # orquestación 687 ✔ + tipos + estricto
