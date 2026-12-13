@@ -423,6 +423,7 @@ No es necesario desplegar, desinstalar ni migrar la base de datos del Control Ce
 - [Misión VIII: reconciliación por segmento (P0 `thread_id`), ledger de procedencia, lock con propiedad verificable, ventana configurable + `audit_preflight`, REA real bajo bwrap y RC4](docs/claude-native-factory/22-mision-viii.md)
 - [Misión IX: persistencia de identidad de invocaciones, cobertura reanudable, `audit_preflight` autoritativo, reconciliación por motor, aceptación integral sintética/real acotada y RC5](docs/claude-native-factory/23-mision-ix.md)
 - [Misión X: reconciliación `tokensByEngine`, clasificación de consumo del gateway, `audit_preflight` completo, identidad efectiva enlazada, aceptación real no ejecutada por bloqueo externo y RC6](docs/claude-native-factory/24-mision-x.md)
+- [Cierre técnico de RC6: identidad efectiva enlazada a decisiones del gateway, consumo ambiguo en contingencia, estabilidad de pruebas y lista de aceptación](docs/claude-native-factory/25-cierre-tecnico-rc6.md)
 - [Misión VII: auditorías reanudables (`resumeRunId`), certificador con consumo conocido completo, REA-lite bajo bwrap opt-in, errata `structured_output` y RC3](docs/claude-native-factory/21-mision-vii.md)
 - [Misión VI: causa raíz del JSON (adaptador Claude), auditoría real acotada, REA-lite fail-closed y RC2](docs/claude-native-factory/20-mision-vi.md)
 - [Backlog de ingeniería adaptativa ASE](docs/claude-native-factory/06-backlog-ase.md)
