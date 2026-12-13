@@ -168,7 +168,7 @@ Contingencias **persistidas** en el registro (preferencias `preferredModels` con
 
 Favoritos por motor y proveedor (27 en la propuesta definitiva; favorito ≠ registrado ≠ autorizado ≠ elegible ≠ disponible ≠ observado — un favorito puede estar pendiente, p. ej. Groq/NVIDIA deshabilitados y sin verificar). Coste marginal cero en todo lo económico: **Use Balance jamás**, modelos de pago deshabilitados, herramientas Go-Claude aún `toolsVerified=false` mientras la cuota semanal Go siga agotada (la selección cae entonces a OpenRouter; detalle en el doc 29).
 
-Propuesta definitiva preparada (NO aplicada): `~/.local/state/factory-gateway/proposals/model-proposal-economico-definitivo.json` (`validate` OK; preview «Asignaciones: cambios 0»). Aplicación solo humana con doble hash (`configHash=2c0b5145f5ba0f0004b6cf60040a9a8d6db27cd0e53a5744f0717616c21ea83c`, `proposalHash=b8e4ad0dfb437bcd57cc9ba5a28297239db75d050a25fff328be18623da92953`; comando exacto en el doc 29). La propuesta económica anterior (RC8) queda **superada: no aplicar**.
+Propuesta definitiva preparada (NO aplicada): `~/.local/state/factory-gateway/proposals/model-proposal-economico-definitivo.json` (`validate` OK; preview «Asignaciones: cambios 0»). Aplicación solo humana con doble hash (`configHash=2c0b5145f5ba0f0004b6cf60040a9a8d6db27cd0e53a5744f0717616c21ea83c`, `proposalHash=426066e7de4f52403bb6d812426063f30502ef57a302e50b70c26edbca589e7c`; comando exacto en el doc 31). La propuesta económica anterior (RC8) queda **superada: no aplicar**.
 
 ## LM Studio local (contingencia sin coste)
 
@@ -212,7 +212,7 @@ Si el servidor está apagado o el modelo no está cargado, el gateway simplement
 
 > **Instancias obsoletas (RC8):** `gateway start` guarda la huella de la configuración efectiva en `$STATE/gateway-config.json`. Si ya hay un gateway en marcha con **otra** configuración (o sin huella), el arranque se niega con instrucciones de parar y rearrancar — nunca reutiliza en silencio. `gateway stop` elimina la huella.
 >
-> **Propuesta económica (2026-12-13):** la definitiva sustituye a la de RC8 (ver «Matriz económica definitiva» arriba y el doc 29); la de RC8 no debe aplicarse — `validate` OK y `preview` con «Asignaciones: cambios 0» (solo cambios aditivos: LM Studio habilitado/activo/`toolsVerified`, plantilla `economic` 7/7, favoritos por tier). Aplicación humana con doble hash (`configHash=2c0b5145…`, `proposalHash=442e0600…`; detalle y comando exacto en el doc 28). Favoritos ≠ elegibles ≠ disponibles: un favorito solo se usa si además es elegible y está disponible en el registro.
+> **Propuesta económica (2026-12-13):** la definitiva sustituye a la de RC8 (ver «Matriz económica definitiva» arriba y el doc 29); la de RC8 no debe aplicarse — `validate` OK y `preview` con «Asignaciones: cambios 0» (solo cambios aditivos: LM Studio habilitado/activo/`toolsVerified`, plantilla `economic` 7/7, favoritos por tier). Aplicación humana con doble hash (vigente: `configHash=2c0b5145…`, `proposalHash=426066e7…`; detalle y comando exacto en el doc 31). Favoritos ≠ elegibles ≠ disponibles: un favorito solo se usa si además es elegible y está disponible en el registro.
 
 ## Manual rápido (10 pasos)
 

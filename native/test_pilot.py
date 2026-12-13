@@ -3769,6 +3769,16 @@ console.log(JSON.stringify(out));
             os.chmod(fake,0o755)
             env=dict(os.environ,HOME=home,PATH=fbin+":"+os.environ["PATH"],FACTORY_NATIVE_STATE_DIR=state,FAKECLAUDE_LOG=log)
             env.pop("FACTORY_STATE_DIR",None); env.pop("CLAUDE_PLUGIN_DATA",None); env.pop("OPENROUTER_API_KEY",None)
+            # §3 cierre: LM Studio de respaldo se SONDEA por catálogo; servidor mínimo local
+            import threading as _th
+            from http.server import BaseHTTPRequestHandler as _BH,ThreadingHTTPServer as _THS
+            class _LMH(_BH):
+                def do_GET(self):
+                    self.send_response(200);self.send_header("content-type","application/json");self.end_headers()
+                    self.wfile.write(b'{"data":[{"id":"qwen3-coder-30b-a3b-instruct-q4km-autoround"}]}')
+                def log_message(self,*a): pass
+            _lmsrv=_THS(("127.0.0.1",0),_LMH); _th.Thread(target=_lmsrv.serve_forever,daemon=True).start()
+            env["FACTORY_COORDINATOR_LMSTUDIO_URL"]=f"http://127.0.0.1:{_lmsrv.server_address[1]}"
             env["FACTORY_COORDINATOR_GO_URL"]="http://127.0.0.1:9"
             def runlink(*a,cwd="/"):
                 return subprocess.run([link,*a],cwd=cwd,env=env,capture_output=True,text=True,timeout=60)
@@ -3786,6 +3796,7 @@ console.log(JSON.stringify(out));
                 self.assertEqual(r.returncode,0,(r.stdout+r.stderr)[-600:])
             finally:
                 runlink("gateway","stop")
+                _lmsrv.shutdown(); _lmsrv.server_close()
             text=pathlib.Path(log).read_text()
             exec_lines=[l for l in text.splitlines() if l.startswith("FAKECLAUDE args=--plugin-dir")]
             self.assertEqual(len(exec_lines),1,text)  # una sola copia: --plugin-dir (no instalado)
@@ -3810,7 +3821,7 @@ console.log(JSON.stringify(out));
             pathlib.Path(fake).write_text("#!/usr/bin/env bash\necho \"ARGS=$*\" >> \"$FAKE_CLAUDE_LOG\"\nexit 0\n")
             os.chmod(fake,0o755)
             state=os.path.join(d,"state"); os.makedirs(state); proj=os.path.join(d,"proj"); os.makedirs(proj)
-            env=dict(os.environ,HOME=home,PATH=fbin+":"+os.environ["PATH"],FACTORY_NATIVE_STATE_DIR=state,FAKE_CLAUDE_LOG=log)
+            env=dict(os.environ,HOME=home,PATH=fbin+":"+os.environ["PATH"],FACTORY_NATIVE_STATE_DIR=state,FAKE_CLAUDE_LOG=log,FACTORY_COORDINATOR_SKIP_PROBE="1")  # §3: omisión explícita del sondeo en este fixture
             env.pop("FACTORY_STATE_DIR",None); env.pop("CLAUDE_PLUGIN_DATA",None)
             r=subprocess.run([launcher,"coordinator","lmstudio",proj,"--","-p","hola"],cwd="/",env=env,capture_output=True,text=True,timeout=60)
             self.assertEqual(r.returncode,0,r.stderr+r.stdout)
@@ -3862,8 +3873,13 @@ console.log(JSON.stringify(out));
         import threading
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         repo=ROOT.parent; launcher=str(repo/"scripts"/"factory-claude.sh")
+        posts=[]
         class H(BaseHTTPRequestHandler):
+            def do_GET(self):  # §3 cierre: sondeo por CATÁLOGO (sin inferencia)
+                self.send_response(200); self.send_header("content-type","application/json"); self.end_headers()
+                self.wfile.write(b'{"data":[{"id":"deepseek-v4.1-flash"},{"id":"qwen3-coder-30b-a3b-instruct-q4km-autoround"}]}')
             def do_POST(self):
+                posts.append(self.path)
                 body=self.rfile.read(int(self.headers.get("Content-Length",0) or 0))
                 self.send_response(200); self.send_header("content-type","application/json"); self.end_headers()
                 self.wfile.write(b'{"id":"msg_fixture","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"model":"deepseek-v4.1-flash","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}')
@@ -3878,7 +3894,7 @@ console.log(JSON.stringify(out));
                 fake=os.path.join(fbin,"claude")
                 pathlib.Path(fake).write_text("#!/usr/bin/env bash\necho \"ARGS=$*\" >> \"$FAKE_CLAUDE_LOG\"\nexit 0\n"); os.chmod(fake,0o755)
                 state=os.path.join(d,"state"); os.makedirs(state); proj=os.path.join(d,"proj"); os.makedirs(proj)
-                env=dict(os.environ,HOME=home,PATH=fbin+":"+os.environ["PATH"],FACTORY_NATIVE_STATE_DIR=state,FAKE_CLAUDE_LOG=log,FACTORY_COORDINATOR_GO_URL=f"http://127.0.0.1:{port}")
+                env=dict(os.environ,HOME=home,PATH=fbin+":"+os.environ["PATH"],FACTORY_NATIVE_STATE_DIR=state,FAKE_CLAUDE_LOG=log,FACTORY_COORDINATOR_GO_URL=f"http://127.0.0.1:{port}",FACTORY_COORDINATOR_LMSTUDIO_URL=f"http://127.0.0.1:{port}")
                 env.pop("FACTORY_STATE_DIR",None); env.pop("CLAUDE_PLUGIN_DATA",None); env.pop("OPENROUTER_API_KEY",None)
                 r=subprocess.run([launcher,"coordinator","auto",proj,"--","-p","hola"],cwd="/",env=env,capture_output=True,text=True,timeout=120)
                 self.assertEqual(r.returncode,0,(r.stdout+r.stderr)[-500:])
@@ -3887,6 +3903,7 @@ console.log(JSON.stringify(out));
                 self.assertEqual(sett["env"]["ANTHROPIC_MODEL"],"deepseek-v4.1-flash")
                 self.assertEqual(sett["env"]["ANTHROPIC_BASE_URL"],f"http://127.0.0.1:{port}")
                 self.assertNotIn("ANTHROPIC_AUTH_TOKEN",sett["env"])  # sin secreto persistido: se hereda de la sesión global
+                self.assertEqual(posts,[])  # §3: selección por catálogo SIN inferencia (cero consumo de cuota en el sondeo)
                 args_line=[l for l in pathlib.Path(log).read_text().splitlines() if "coordinator-go-settings.json" in l][0]
                 self.assertIn("--settings",args_line); self.assertIn("-p hola",args_line)
                 # La configuración global del fixture queda intacta
@@ -3901,7 +3918,7 @@ console.log(JSON.stringify(out));
                 self.assertIn("coordinador: LM Studio local",r.stdout)
                 self.assertIn("coordinator-lmstudio-settings.json",pathlib.Path(log).read_text())
         finally:
-            srv.shutdown()
+            srv.shutdown(); srv.server_close()  # §5: cierre completo del servidor de prueba (sin ResourceWarning)
 
     def test_rc9_economic_mechanism_on_copy(self):
         # RC9 §8 (mecanismo): propuesta aplicada en COPIA aislada — favoritos
@@ -3962,6 +3979,219 @@ console.log(JSON.stringify(out));
             self.assertIn("lmstudio/qwen3-coder-30b-a3b-instruct-q4km-autoround",cons)
             self.assertNotIn("openrouter/deepseek/deepseek-v4.1-flash",cons)  # de pago y deshabilitado: Claude jamás lo selecciona
             self.assertLess(cons.index("opencode-go-claude/deepseek-v4.1-flash"),cons.index("lmstudio/qwen3-coder-30b-a3b-instruct-q4km-autoround"))
+
+
+    def test_contingency_claude_seed_exhausted_synthetic(self):
+        # Cierre §1: semilla Claude no admitida (quota_kind=exhausted) ⇒ primera
+        # contingencia admitida ejecuta (evento delegation-famr-contingency,
+        # snapshot intacto); ninguna admitida ⇒ blocked SIN reclamar (agente
+        # queued, sin credencial, sin inferencia); fallo ambiguo del upstream
+        # ⇒ jamás reintenta otro candidato automáticamente (semilla jamás tocada).
+        import threading
+        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        hits={}; fail500=[]
+        class Up(BaseHTTPRequestHandler):
+            def log_message(self,*a): pass
+            def do_POST(self):
+                raw=self.rfile.read(int(self.headers.get("content-length",0)))
+                try: b=json.loads(raw)
+                except Exception: b={}
+                mid=b.get("model","synthetic-claude")
+                hits[mid]=hits.get(mid,0)+1
+                if fail500 and "contingency" in mid:
+                    self.send_response(500);self.send_header("content-type","application/json");self.end_headers()
+                    self.wfile.write(b'{"error":"synthetic upstream failure"}');return
+                if not b.get("stream"):
+                    self.send_response(200);self.send_header("content-type","application/json");self.end_headers()
+                    self.wfile.write(json.dumps({"id":"msg_syn","type":"message","role":"assistant","model":mid,"content":[{"type":"text","text":"OK contingency"}],"stop_reason":"end_turn","usage":{"input_tokens":42,"output_tokens":7}}).encode());return
+                self.send_response(200);self.send_header("content-type","text/event-stream");self.end_headers()
+                def ev(x): self.wfile.write(("data: "+json.dumps(x)+"\n\n").encode());self.wfile.flush()
+                ev({"type":"message_start","message":{"id":"msg_syn","type":"message","role":"assistant","model":mid,"content":[],"stop_reason":None,"usage":{"input_tokens":42,"output_tokens":0}}})
+                ev({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})
+                ev({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OK contingency"}})
+                ev({"type":"content_block_stop","index":0})
+                ev({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}})
+                ev({"type":"message_stop"})
+        up=ThreadingHTTPServer(("127.0.0.1",0),Up);threading.Thread(target=up.serve_forever,daemon=True).start()
+        gw=None
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                import datetime as _dt
+                state,project,db,rid,call=self._seed_claude_run(d,exact="openrouter/synthetic-claude",agents=("architect","reviewer","tester"))
+                now=_dt.datetime.now(_dt.timezone.utc).isoformat()
+                with _conn(db) as c:
+                    c.execute("INSERT INTO router_models (provider_id,model_id,exact_id,cost_class,status,eligibility_json,capabilities_json,quota_kind,updated_at) VALUES ('openrouter','contingency-claude','openrouter/contingency-claude','free','enabled',?,?,NULL,?)",(json.dumps({"priceVerifiedAt":now,"toolsVerified":True}),json.dumps({"tools":True,"streaming":True}),now))
+                    c.execute("UPDATE router_models SET quota_kind='exhausted' WHERE model_id='synthetic-claude'")  # semilla NO admitida
+                gw_env={**os.environ,"FACTORY_GATEWAY_PORT":"0","FACTORY_GATEWAY_TOKEN":"synthetic-global","FACTORY_GATEWAY_STATE_DIR":str(state),"FACTORY_GATEWAY_REQUIRE_REGISTRY":"1","FACTORY_GATEWAY_PROVIDERS":"openrouter","FACTORY_GATEWAY_UPSTREAM_OPENROUTER":f"http://127.0.0.1:{up.server_address[1]}/v1","FACTORY_GATEWAY_PROTOCOL_OPENROUTER":"anthropic","FACTORY_GATEWAY_MODELS":"openrouter/synthetic-claude,openrouter/contingency-claude","FACTORY_GATEWAY_TIMEOUT_MS":"30000"}
+                gw_env.pop("FACTORY_NATIVE_CLAUDE_QUERY_MODULE",None)
+                gw=subprocess.Popen(["node",str(PLUGIN/"runtime/gateway.mjs")],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=gw_env,cwd=str(ROOT))
+                info=json.loads(gw.stdout.readline())
+                real_env=dict(os.environ,FACTORY_STATE_DIR=str(state),FACTORY_NATIVE_CLAUDE_REAL="1",FACTORY_NATIVE_CLAUDE_GATEWAY_URL=f"http://127.0.0.1:{info['port']}",FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS="1000000",FACTORY_NATIVE_CLAUDE_TIMEOUT_MS="120000",FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL="1")
+                real_env.pop("FACTORY_NATIVE_CLAUDE_QUERY_MODULE",None);real_env.pop("FACTORY_NATIVE_CLAUDE_CONTRACT",None)
+                def deleg(ag):
+                    return call("delegate.mjs","run_delegation",{"runId":rid,"agentId":ag,"instructions":"Reply exactly: OK"},real_env)
+                def deleg_long(ag):
+                    inp=json.dumps(tool(1,"run_delegation",{"runId":rid,"agentId":ag,"instructions":"Reply exactly: OK"}))+"\n"
+                    pp=subprocess.run(["node",str(PLUGIN/"runtime"/"delegate.mjs")],input=inp,text=True,capture_output=True,cwd=str(project),timeout=120,env=dict(real_env,FACTORY_NATIVE_CLAUDE_TIMEOUT_MS="45000"))
+                    return json.loads(pp.stdout.strip().splitlines()[-1])
+                # 1) contingencia ejecuta
+                r=deleg("architect")
+                self.assertFalse(r["result"]["isError"],json.dumps(r)[:400])
+                out=body(r)
+                self.assertEqual(out["effectiveModelId"],"openrouter/contingency-claude",out)
+                self.assertEqual(out["modelId"],"openrouter/synthetic-claude")  # solicitado/semilla preservado
+                self.assertGreater(hits.get("openrouter/contingency-claude",0)+hits.get("contingency-claude",0),0)
+                self.assertEqual(hits.get("openrouter/synthetic-claude",0)+hits.get("synthetic-claude",0),0)  # semilla jamás invocada
+                with _conn(db) as c:
+                    self.assertEqual(c.execute("SELECT model_id,status FROM execution_agents WHERE agent_id='architect'").fetchone(),("openrouter/synthetic-claude","succeeded"))  # snapshot intacto
+                    kinds=[x[0] for x in c.execute("SELECT kind FROM execution_events WHERE run_id=?",(rid,)).fetchall()]
+                self.assertIn("delegation-famr-contingency",kinds)
+                # 2) ningún candidato admitido ⇒ blocked sin reclamar ni inferir
+                with _conn(db) as c:
+                    c.execute("UPDATE router_models SET quota_kind='exhausted' WHERE model_id='contingency-claude'")
+                hits_before=dict(hits)
+                r2=body(deleg("reviewer"))
+                self.assertTrue(r2.get("blocked"),json.dumps(r2)[:300])
+                self.assertIn("ningún candidato",r2.get("reason",""))
+                self.assertEqual(hits,hits_before)  # cero inferencia nueva
+                with _conn(db) as c:
+                    self.assertEqual(c.execute("SELECT status FROM execution_agents WHERE agent_id='reviewer'").fetchone()[0],"queued")  # sin reclamación
+                    self.assertEqual(c.execute("SELECT COUNT(*) FROM gateway_credentials WHERE agent_id='reviewer'").fetchone()[0],0)
+                # 3) fallo del upstream tras admitir contingencia ⇒ sin reintento automático a otro modelo
+                with _conn(db) as c:
+                    c.execute("UPDATE router_models SET quota_kind=NULL WHERE model_id='contingency-claude'")
+                fail500.append(True)
+                seed_hits_before=hits.get("synthetic-claude",0)+hits.get("openrouter/synthetic-claude",0)
+                r3=deleg_long("tester")
+                self.assertTrue(r3["result"]["isError"],json.dumps(r3)[:300])
+                self.assertEqual(hits.get("synthetic-claude",0)+hits.get("openrouter/synthetic-claude",0),seed_hits_before)  # jamás reintenta la semilla ni otro candidato
+                with _conn(db) as c:
+                    self.assertEqual(c.execute("SELECT status FROM execution_agents WHERE agent_id='tester'").fetchone()[0],"failed")
+                gw.terminate()
+                try: gw.wait(timeout=5)
+                except subprocess.TimeoutExpired: gw.kill();gw.wait()
+                if gw.stdout: gw.stdout.close()
+                if gw.stderr: gw.stderr.close()
+                gw=None
+        finally:
+            up.shutdown();up.server_close()
+            if gw:
+                gw.terminate()
+                try: gw.wait(timeout=5)
+                except subprocess.TimeoutExpired: gw.kill();gw.wait()
+                if gw.stdout: gw.stdout.close()
+                if gw.stderr: gw.stderr.close()
+
+    def test_contingency_opencode_executor_native_route(self):
+        # Cierre §2 (FAMR): proveedor ejecutor-nativo opencode-go SIN
+        # connection_ref (enabled=true) es seleccionable por el motor opencode
+        # (exención explícita acotada), jamás por claude; enabled=false sigue
+        # bloqueando (interruptor del propietario). Sin harness:any.
+        import re as _re
+        import datetime as _dt
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,FACTORY_STATE_DIR=d)
+            rpc("ledger.mjs",[tool(1,"create_task",{"objective":"EXECUTOR-NATIVE"})],ROOT,env)
+            now=_dt.datetime.now(_dt.timezone.utc).isoformat()
+            elig={"priceVerifiedAt":now,"quotaVerifiedAt":now,"additionalBillingBlocked":True,"toolsVerified":True}
+            payload={"version":1,"favorites":[],"assignments":[],
+             "providers":[{"providerId":"opencode-go","harness":"opencode","kind":"subscription","privacy":"cloud","connectionRef":None,"enabled":True}],
+             "models":[{"providerId":"opencode-go","modelId":"deepseek-v4.1-flash","exactId":"opencode-go/deepseek-v4.1-flash","costClass":"subscription","quotaKind":"known","quota":{"window":"weekly"},"capabilities":{"tools":True},"status":"active","eligibility":elig}],
+             "agentPrefs":[{"agentId":"build","preferredEngine":"opencode","preferredModels":["opencode-go/deepseek-v4.1-flash"],"providerPolicy":"subscription+free","ranking":"agent-preferred-first","allowEngineChange":False,"budget":{"maxTokensPerRun":100000}},{"agentId":"architect","preferredEngine":"claude","preferredModels":["opencode-go/deepseek-v4.1-flash"],"providerPolicy":"subscription+free","allowEngineChange":False,"budget":{"maxTokensPerRun":100000}}]}
+            pf=os.path.join(d,"famr-executor.json"); pathlib.Path(pf).write_text(json.dumps(payload))
+            pv=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",pf],capture_output=True,text=True,timeout=30)
+            self.assertEqual(pv.returncode,0,pv.stdout+pv.stderr)
+            ch=_re.search(r"configHash=([0-9a-f]{64})",pv.stdout).group(1); ph=_re.search(r"proposalHash=([0-9a-f]{64})",pv.stdout).group(1)
+            ap=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",pf,"--apply","--expect-hash",ch,"--expect-proposal-hash",ph],capture_output=True,text=True,timeout=30)
+            self.assertEqual(ap.returncode,0,ap.stdout+ap.stderr)
+            def sel(harness,agent="build"):
+                return body(rpc("router.mjs",[tool(1,"route_select",{"threadId":"t-exec","agentId":agent,"harness":harness,"budgetTokens":1000})],ROOT,env)[0])
+            s=sel("opencode")
+            self.assertEqual((s.get("selected") or {}).get("exactId"),"opencode-go/deepseek-v4.1-flash",json.dumps(s)[:500])
+            sc=sel("claude","architect")  # preferredEngine claude persistido manda sobre el argumento
+            self.assertFalse(sc.get("selected"),json.dumps(sc)[:300])  # jamás para el motor claude
+            self.assertGreaterEqual((sc["snapshot"]["exclusionReasons"] or {}).get("harness-incompatible",0),1)
+            dbp=os.path.join(d,"control-center","control-center.sqlite")
+            with _conn(dbp) as c:
+                c.execute("UPDATE router_providers SET enabled=0 WHERE provider_id='opencode-go'")
+            s2=sel("opencode")
+            self.assertFalse(s2.get("selected"),json.dumps(s2)[:300])  # interruptor del propietario manda
+
+    def test_contingency_executor_profile_auth_provisioning(self):
+        # Cierre §2 (ejecutor): el perfil aislado recibe SOLO las entradas
+        # permitidas del auth.json del anfitrión (opencode-go/openrouter por
+        # defecto), en archivo 0600; groq jamás se copia; ningún valor sale
+        # por stdout/stderr del aprovisionamiento.
+        tsx=ROOT.parent/"control-center"/"node_modules"/".bin"/"tsx"
+        if not tsx.exists(): self.skipTest("tsx ausente en control-center")
+        with tempfile.TemporaryDirectory() as d:
+            home=pathlib.Path(d,"home"); (home/".local"/"share"/"opencode").mkdir(parents=True)
+            (home/".local"/"share"/"opencode"/"auth.json").write_text(json.dumps({"opencode-go":{"type":"api","key":"fixture-go-key"},"openrouter":{"type":"api","key":"fixture-or-key"},"groq":{"type":"api","key":"fixture-groq-secret"}}))
+            state=pathlib.Path(d,"state")
+            script=pathlib.Path(d,"prov.mts")
+            script.write_text(f'import {{prepareFactoryOpenCodeEnvironment}} from {json.dumps(str(ROOT.parent/"control-center"/"src"/"api"/"opencode-environment.ts"))};\nawait prepareFactoryOpenCodeEnvironment({json.dumps(str(state))});\nconsole.log("PREPARED");\n')
+            env=dict(os.environ,HOME=str(home)); env.pop("XDG_DATA_HOME",None); env.pop("FACTORY_OPENCODE_AUTH_PROVIDERS",None)
+            r=subprocess.run([str(tsx),str(script)],env=env,capture_output=True,text=True,timeout=120,cwd=str(ROOT.parent/"control-center"))
+            self.assertEqual(r.returncode,0,(r.stdout+r.stderr)[-500:])
+            self.assertNotIn("fixture-go-key",r.stdout+r.stderr); self.assertNotIn("fixture-or-key",r.stdout+r.stderr); self.assertNotIn("fixture-groq-secret",r.stdout+r.stderr)
+            authf=state/"control-center"/"opencode-profile"/"data"/"opencode"/"auth.json"
+            self.assertTrue(authf.is_file())
+            self.assertEqual(oct(authf.stat().st_mode)[-3:],"600")
+            data=json.loads(authf.read_text())
+            self.assertEqual(set(data.keys()),{"opencode-go","openrouter"})
+            self.assertEqual(data["openrouter"]["key"],"fixture-or-key")
+            self.assertNotIn("fixture-groq-secret",authf.read_text())
+
+    def test_coordinator_openrouter_temp_settings_and_none_available(self):
+        # Cierre §3: selección OpenRouter con --settings TEMPORAL que contiene
+        # SOLO la clave OpenRouter (jamás la credencial global del fixture) y
+        # se borra al terminar; sin ninguna ruta ⇒ diagnóstico y salida sin
+        # lanzar claude (tampoco gateway en start).
+        import threading
+        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        repo=ROOT.parent; launcher=str(repo/"scripts"/"factory-claude.sh")
+        class ORH(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200);self.send_header("content-type","application/json");self.end_headers()
+                self.wfile.write(b'{"data":{"id":"meta/muse-ember-1.1:free","pricing":{"prompt":"0","completion":"0"}}}')
+            def log_message(self,*a): pass
+        srv=ThreadingHTTPServer(("127.0.0.1",0),ORH);threading.Thread(target=srv.serve_forever,daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                home=os.path.join(d,"home"); os.makedirs(os.path.join(home,".claude"))
+                pathlib.Path(home,".claude","settings.json").write_text(json.dumps({"env":{"ANTHROPIC_AUTH_TOKEN":"fixture-go-token-DO-NOT-SEND","ANTHROPIC_BASE_URL":"http://127.0.0.1:9/go"}}))
+                fbin=os.path.join(d,"fakebin"); os.makedirs(fbin); log=os.path.join(d,"claude.log")
+                fake=os.path.join(fbin,"claude")
+                pathlib.Path(fake).write_text("#!/usr/bin/env bash\nprev=\"\"\nfor a in \"$@\"; do\n  if [[ \"$prev\" == \"--settings\" ]]; then cp \"$a\" \"$FAKE_CLAUDE_LOG.settings\"; echo \"SETTINGS_PATH=$a\" >> \"$FAKE_CLAUDE_LOG\"; fi\n  prev=\"$a\"\ndone\nexit 0\n"); os.chmod(fake,0o755)
+                state=os.path.join(d,"state"); os.makedirs(state); proj=os.path.join(d,"proj"); os.makedirs(proj)
+                env=dict(os.environ,HOME=home,PATH=fbin+":"+os.environ["PATH"],FACTORY_NATIVE_STATE_DIR=state,FAKE_CLAUDE_LOG=log,FACTORY_COORDINATOR_GO_URL="http://127.0.0.1:9",FACTORY_COORDINATOR_OPENROUTER_URL=f"http://127.0.0.1:{srv.server_address[1]}",FACTORY_COORDINATOR_LMSTUDIO_URL="http://127.0.0.1:9",OPENROUTER_API_KEY="fixture-or-key-ONLY")
+                env.pop("FACTORY_STATE_DIR",None); env.pop("CLAUDE_PLUGIN_DATA",None); env.pop("FACTORY_COORDINATOR_SKIP_PROBE",None)
+                r=subprocess.run([launcher,"coordinator","auto",proj,"--","-p","hola"],cwd="/",env=env,capture_output=True,text=True,timeout=120)
+                self.assertEqual(r.returncode,0,(r.stdout+r.stderr)[-600:])
+                self.assertIn("OpenRouter Muse Ember Free",r.stdout)
+                sett=json.loads(pathlib.Path(log+".settings").read_text())
+                self.assertEqual(sett["env"]["ANTHROPIC_AUTH_TOKEN"],"fixture-or-key-ONLY")
+                self.assertEqual(sett["env"]["ANTHROPIC_BASE_URL"],"https://openrouter.ai/api")
+                self.assertNotIn("fixture-go-token-DO-NOT-SEND",pathlib.Path(log+".settings").read_text())  # jamás la credencial global
+                spath=[l.split("=",1)[1] for l in pathlib.Path(log).read_text().splitlines() if l.startswith("SETTINGS_PATH=")][0]
+                self.assertFalse(os.path.exists(spath),spath)  # temporal borrado al terminar la sesión
+                # Sin ninguna ruta: diagnóstico, cero invocaciones de claude
+                state2=os.path.join(d,"state2"); os.makedirs(state2); log2=os.path.join(d,"claude2.log")
+                env2=dict(env,FACTORY_NATIVE_STATE_DIR=state2,FAKE_CLAUDE_LOG=log2,FACTORY_COORDINATOR_OPENROUTER_URL="http://127.0.0.1:9")
+                env2.pop("OPENROUTER_API_KEY",None)
+                r=subprocess.run([launcher,"coordinator","auto",proj,"--","-p","hola"],cwd="/",env=env2,capture_output=True,text=True,timeout=120)
+                self.assertNotEqual(r.returncode,0)
+                self.assertIn("sin coordinador disponible",r.stdout+r.stderr)
+                self.assertFalse(os.path.exists(log2))
+                # start sin coordinador: no arranca gateway ni sesión
+                state3=os.path.join(d,"state3"); os.makedirs(state3); log3=os.path.join(d,"claude3.log")
+                env3=dict(env2,FACTORY_NATIVE_STATE_DIR=state3,FAKE_CLAUDE_LOG=log3)
+                r=subprocess.run([launcher,"start",proj],cwd="/",env=env3,capture_output=True,text=True,timeout=120)
+                self.assertNotEqual(r.returncode,0,(r.stdout+r.stderr)[-400:])
+                self.assertFalse(os.path.exists(os.path.join(state3,"gateway.port")))
+                self.assertFalse(os.path.exists(log3))
+        finally:
+            srv.shutdown();srv.server_close()
 
 
 DRIVER='import {collectSdkMessages, createSdkCollector} from ADAPTER_PATH;\nconst FINAL=\'{"candidates":[]}\';\nconst asst=(t)=>({type:"assistant",session_id:"s",message:{model:"m1",content:t?[{type:"text",text:t}]:[]}});\nconst ok=(extra={})=>({type:"result",subtype:"success",is_error:false,session_id:"s",result:FINAL,stop_reason:"end_turn",usage:{input_tokens:10,output_tokens:5},...extra});\nasync function* g(evts){for(const e of evts)yield e;}\nlet pass=0,fail=0;\nconst chk=(name,cond)=>{cond?pass++:fail++;console.log((cond?"PASS":"FAIL"),name);};\n// éxito con narración previa\nlet c=await collectSdkMessages(g([asst("narro"),asst(FINAL),ok()]));\nchk("éxito: text==result final",c.text===FINAL);\nchk("éxito: transcript conserva narración",c.transcriptText==="narro"+FINAL);\nchk("éxito: identidad observada",c.observedModelId==="m1"&&c.observedModelIds.includes("m1"));\n// sin terminal -> error\ntry{await collectSdkMessages(g([asst(FINAL)]));chk("sin terminal: throws",false);}catch(e){chk("sin terminal: throws sdk_terminal_missing",String(e.message).includes("sdk_terminal_missing"));}\n// truncado max_tokens (terminal con stop_reason)\ntry{await collectSdkMessages(g([asst(FINAL),ok({stop_reason:"max_tokens"})]));chk("truncado: throws",false);}catch(e){chk("truncado: throws sdk_truncated",String(e.message).includes("sdk_truncated"));}\n// error tipado\ntry{await collectSdkMessages(g([asst(FINAL),{type:"result",subtype:"error_during_execution",is_error:true,result:"boom"}]));chk("error: throws",false);}catch(e){chk("error: sdk_result_not_success",String(e.message).includes("sdk_result_not_success"));}\n// result no-string pese a success\ntry{await collectSdkMessages(g([asst(FINAL),{type:"result",subtype:"success",is_error:false,session_id:"s",result:123,usage:{}}]));chk("result no-string: throws",false);}catch(e){chk("result no-string: sdk_result_missing",String(e.message).includes("sdk_result_missing"));}\n// is_error true con subtype success\ntry{await collectSdkMessages(g([asst(FINAL),ok({is_error:true})]));chk("is_error: throws",false);}catch(e){chk("is_error: sdk_result_not_success",String(e.message).includes("sdk_result_not_success"));}\n// colector incremental: push parcial no entrega hasta finish\nconst col=createSdkCollector(); col.push(asst("x"));\ntry{col.finish();chk("finish prematuro: throws",false);}catch(e){chk("finish prematuro: throws",true);}\n// Misión VII §6: structured_output del terminal se expone tal cual, sin sustituir a text\nlet c2=await collectSdkMessages(g([asst("narro"),ok({structured_output:{candidates:[]}})]));\nchk("structured_output expuesto sin sustituir text", c2.text===FINAL && JSON.stringify(c2.structuredOutput)===\'{\"candidates\":[]}\');\nconsole.log(`TOTAL pass=${pass} fail=${fail}`);\nprocess.exit(fail?1:0);\n'
