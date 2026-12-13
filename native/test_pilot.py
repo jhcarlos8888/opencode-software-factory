@@ -34,7 +34,7 @@ class Pilot(unittest.TestCase):
         self.assertEqual(len(inv["skills"]),13)
         for k,v in inv["sha256"].items(): self.assertEqual(hashlib.sha256((PLUGIN/k).read_bytes()).hexdigest(),v)
         self.assertEqual(len(list((PLUGIN/"agents").glob("*.md"))),7)
-        self.assertEqual(sorted(p.name for p in (PLUGIN/"commands").glob("*.md")),["assign.md","benchmark.md","build.md","certify.md","config.md","doctor.md","favorites.md","gateway.md","models.md","profile.md","providers.md","quota.md","resume.md","reverse.md","review.md","router.md","security.md","test.md","usage.md"])
+        self.assertEqual(sorted(p.name for p in (PLUGIN/"commands").glob("*.md")),["activate.md","assign.md","benchmark.md","build.md","certify.md","config.md","deactivate.md","doctor.md","favorites.md","gateway.md","models.md","profile.md","providers.md","quota.md","resume.md","reverse.md","review.md","router.md","security.md","setup.md","test.md","usage.md"])
         for skill in ("plan","status","workflow"): self.assertTrue((PLUGIN/"skills"/skill/"SKILL.md").is_file())
         hooks=json.loads((PLUGIN/"hooks"/"hooks.json").read_text())
         pre=hooks["hooks"]["PreToolUse"][0]
@@ -42,6 +42,9 @@ class Pilot(unittest.TestCase):
         post=hooks["hooks"]["PostToolUse"][0]
         self.assertEqual(post["matcher"],"*")  # recibos auténticos tras cada ejecución
         self.assertEqual(pre["hooks"][0]["onFailure"],"block")  # fail-closed ante fallo del runner
+        self.assertIn("SessionStart",hooks["hooks"])  # recuperación por proyecto (§2.4)
+        mcp=json.loads((PLUGIN/".mcp.json").read_text()); self.assertEqual(len(mcp["mcpServers"]),9)
+        self.assertNotIn("/home/",json.dumps(mcp["mcpServers"]["rea_lite"]["env"]))  # sin rutas de un computador concreto (§8.7)
         marketplace=json.loads((PLUGIN.parent/".claude-plugin"/"marketplace.json").read_text())
         self.assertEqual(marketplace["plugins"][0]["source"],"./factory")  # estructura oficial de marketplace
         self.assertIn("Uninstall / rollback",(PLUGIN/"README.md").read_text())
@@ -3457,6 +3460,181 @@ console.log(JSON.stringify(out));
             r=subprocess.run(["node",str(drv)],capture_output=True,text=True,timeout=120)
             self.assertEqual(r.returncode,0,r.stdout+r.stderr)
             self.assertIn("TOTAL pass=10 fail=0",r.stdout)
+
+
+    def test_mission_final_project_activation(self):
+        # Misión final §2.3/2.4: activación persistente por proyecto (raíz canónica,
+        # subdirectorios, worktrees enlazados, sin Git), idempotente, reversible
+        # conservando preferencias; hook SessionStart fail-open y silencioso si inactivo.
+        act=str(PLUGIN/"runtime"/"project-activation.mjs"); hook=str(PLUGIN/"runtime"/"session-start.mjs")
+        with tempfile.TemporaryDirectory() as d:
+            state=os.path.join(d,"state"); os.makedirs(state)
+            env=dict(os.environ,FACTORY_NATIVE_STATE_DIR=state); env.pop("CLAUDE_PLUGIN_DATA",None)
+            repo=os.path.join(d,"repo"); sub=os.path.join(repo,"a","b"); os.makedirs(sub)
+            other=os.path.join(d,"other"); os.makedirs(other)
+            def git(*a):
+                r=subprocess.run(["git",*a],cwd=repo,capture_output=True,text=True)
+                self.assertEqual(r.returncode,0,r.stderr)
+            git("init","-q"); git("config","user.email","t@t"); git("config","user.name","t")
+            pathlib.Path(repo,"f.txt").write_text("x"); git("add","."); git("commit","-qm","init")
+            wt=os.path.join(d,"wt"); git("worktree","add","-q",wt,"HEAD")
+            real_repo=os.path.realpath(repo)
+            def cli(args,project):
+                r=subprocess.run(["node",act]+args+["--project",project],capture_output=True,text=True,env=env,timeout=30)
+                self.assertEqual(r.returncode,0,r.stderr)
+                return json.loads(r.stdout)
+            self.assertFalse(cli(["status"],repo)["activated"])
+            st=cli(["activate"],sub)
+            self.assertTrue(st["activated"]); self.assertEqual(st["canonicalRoot"],real_repo); self.assertEqual(st["profile"],"balanced")
+            st2=cli(["status"],wt)
+            self.assertTrue(st2["activated"]); self.assertEqual(st2["canonicalRoot"],real_repo)
+            st3=cli(["status"],other)
+            self.assertFalse(st3["activated"]); self.assertEqual(st3["canonicalRoot"],os.path.realpath(other))
+            self.assertEqual(cli(["activate","--profile","economic"],repo)["profile"],"economic")
+            dbp=os.path.join(state,"control-center","control-center.sqlite")
+            db=sqlite3.connect(dbp); rows=db.execute("SELECT canonical_root,profile,active FROM factory_project_activations").fetchall(); db.close()
+            self.assertEqual(rows,[(real_repo,"economic",1)])
+            def run_hook(proj,payload=None):
+                inp=payload if payload is not None else json.dumps({"cwd":proj,"source":"startup"})
+                return subprocess.run(["node",hook],input=inp,text=True,capture_output=True,env=dict(env,CLAUDE_PROJECT_DIR=proj),timeout=30)
+            h=run_hook(sub); self.assertEqual(h.returncode,0,h.stderr)
+            ctx=json.loads(h.stdout)["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("ESTÁ ACTIVA",ctx); self.assertIn("economic",ctx); self.assertIn(real_repo,ctx)
+            self.assertEqual(run_hook(other).stdout,"")
+            bad=run_hook(other,"esto no es json"); self.assertEqual(bad.returncode,0); self.assertEqual(bad.stdout,"")
+            cli(["deactivate"],repo)
+            std=cli(["status"],sub)
+            self.assertFalse(std["activated"]); self.assertEqual(std["activation"]["profile"],"economic")
+            db=sqlite3.connect(dbp); rows=db.execute("SELECT canonical_root,profile,active FROM factory_project_activations").fetchall(); db.close()
+            self.assertEqual(rows,[(real_repo,"economic",0)])
+            self.assertEqual(run_hook(sub).stdout,"")
+            self.assertTrue(cli(["activate","--profile","economic"],repo)["activated"])
+
+    def test_mission_final_state_remap(self):
+        # §8.6: el FACTORY_STATE_DIR por defecto del plugin se remapea al estado
+        # canónico SOLO cuando este existe; sin canónico, se usa plugin-data.
+        with tempfile.TemporaryDirectory() as d:
+            home=os.path.join(d,"home"); pdata=os.path.join(d,"pdata"); os.makedirs(pdata)
+            canon=os.path.join(home,".local","state","factory-gateway")
+            os.makedirs(os.path.join(canon,"control-center"))
+            sqlite3.connect(os.path.join(canon,"control-center","control-center.sqlite")).close()
+            env=dict(os.environ,HOME=home,CLAUDE_PLUGIN_DATA=pdata,FACTORY_STATE_DIR=os.path.join(pdata,"ledger-state"))
+            env.pop("FACTORY_NATIVE_STATE_DIR",None); env.pop("FACTORY_GATEWAY_STATE_DIR",None)
+            res=rpc("router.mjs",[msg(1,"initialize"),tool(2,"router_status",{})],d,env)
+            st=body(res[1])
+            self.assertEqual(st["stateDir"],canon); self.assertIn("canonical",st["stateSource"])
+            home2=os.path.join(d,"home2"); os.makedirs(home2)
+            rpc("ledger.mjs",[tool(1,"create_task",{"objective":"x"})],d,dict(env,HOME=home2))
+            self.assertTrue(os.path.isfile(os.path.join(pdata,"ledger-state","control-center","control-center.sqlite")))
+
+    def test_mission_final_lmstudio_gateway(self):
+        # §5: LM Studio local sin clave y solo loopback; identidad bare upstream,
+        # usage honesta del servidor, y fail-closed ante upstream no-loopback.
+        import threading
+        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        class QuietSrv(ThreadingHTTPServer):
+            def handle_error(self,request,client_address): pass
+        seen={}
+        class Up(BaseHTTPRequestHandler):
+            def log_message(self,*a): pass
+            def do_POST(self):
+                try: self._h()
+                except (BrokenPipeError,ConnectionResetError): pass
+            def _h(self):
+                raw=self.rfile.read(int(self.headers.get("content-length",0)))
+                b=json.loads(raw or b"{}"); seen["model"]=b.get("model"); seen["auth"]=self.headers.get("authorization")
+                body=json.dumps({"id":"chatcmpl-x","model":"qwen3-coder-30b-a3b-instruct-q4km-autoround","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":5,"total_tokens":16}}).encode()
+                self.send_response(200); self.send_header("content-type","application/json"); self.send_header("content-length",str(len(body))); self.end_headers(); self.wfile.write(body)
+        stub=QuietSrv(("127.0.0.1",0),Up); stub.daemon_threads=True
+        threading.Thread(target=stub.serve_forever,daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                exact="lmstudio/qwen3-coder-30b-a3b-instruct-q4km-autoround"
+                state,project,db,rid,_c=self._seed_claude_run(d,exact=exact,agents=("architect",))
+                c=sqlite3.connect(db); c.execute("UPDATE router_models SET capabilities_json=?",(json.dumps({"tools":True,"streaming":True}),))
+                thread_id=c.execute("SELECT thread_id FROM execution_runs WHERE id=?",(rid,)).fetchone()[0]
+                token="fgw_"+"y"*43
+                import datetime as _dt,hashlib as _hl
+                try: c.execute("ALTER TABLE gateway_credentials ADD COLUMN policy_json TEXT")
+                except Exception: pass
+                now=_dt.datetime.now(_dt.timezone.utc).isoformat(); exp=(_dt.datetime.now(_dt.timezone.utc)+_dt.timedelta(hours=2)).isoformat()
+                c.execute("INSERT INTO gateway_credentials (token_hash,token_prefix,agent_id,run_id,thread_id,created_at,expires_at,revoked,policy_json) VALUES (?,?,?,?,?,?,?,0,?)",(_hl.sha256(token.encode()).hexdigest(),_hl.sha256(token.encode()).hexdigest()[:12],"architect",rid,thread_id,now,exp,json.dumps({"maxTokens":1000000,"allowedModels":[exact],"modality":"audit-gateway"})))
+                c.commit(); c.close()
+                genv=dict(os.environ,FACTORY_NATIVE_STATE_DIR=str(state),FACTORY_GATEWAY_TOKEN=token,FACTORY_GATEWAY_REQUIRE_REGISTRY="1",FACTORY_GATEWAY_PROVIDERS="lmstudio",FACTORY_GATEWAY_UPSTREAM_LMSTUDIO=f"http://127.0.0.1:{stub.server_address[1]}/v1",FACTORY_GATEWAY_MODELS=exact,FACTORY_GATEWAY_FALLBACKS="",FACTORY_GATEWAY_TIMEOUT_MS="8000",FACTORY_GATEWAY_MAX_TOKENS_PER_REQUEST="200000")
+                for k in ("FACTORY_STATE_DIR","FACTORY_GATEWAY_STATE_DIR","CLAUDE_PLUGIN_DATA"): genv.pop(k,None)
+                def start_gw(envx):
+                    gw=subprocess.Popen(["node",str(PLUGIN/"runtime"/"gateway.mjs")],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,env=envx)
+                    j={}; lines=[]
+                    while gw.stdout is not None:
+                        line=gw.stdout.readline()
+                        if not line: break
+                        lines.append(line.strip())
+                        try:
+                            jj=json.loads(line)
+                            if jj.get("gateway")=="factory-anthropic-messages": j=jj; break
+                        except Exception: pass
+                    return gw,j
+                def stop_gw(gw):
+                    gw.terminate()
+                    try: gw.wait(timeout=10)
+                    except Exception: gw.kill(); gw.wait(timeout=10)
+                    if gw.stdout is not None: gw.stdout.close()
+                gw,j=start_gw(genv)
+                try:
+                    self.assertIn("lmstudio",j["providers"])
+                    import http.client
+                    conn=http.client.HTTPConnection("127.0.0.1",j["port"],timeout=15)
+                    conn.request("POST","/v1/messages",json.dumps({"model":exact,"max_tokens":64,"messages":[{"role":"user","content":"hola"}]}),{"content-type":"application/json","authorization":f"Bearer {token}"})
+                    resp=conn.getresponse(); data=resp.read(); status=resp.status; resp.close(); conn.close()
+                    self.assertEqual(status,200,data[:300])
+                    out=json.loads(data); self.assertEqual(out["content"][0]["text"],"ok"); self.assertEqual(out["model"],"qwen3-coder-30b-a3b-instruct-q4km-autoround")
+                    self.assertEqual(seen.get("model"),"qwen3-coder-30b-a3b-instruct-q4km-autoround")
+                    self.assertIsNone(seen.get("auth"))
+                    cc=sqlite3.connect(db); stt,cons=cc.execute("SELECT state,consumption_json FROM router_budget_reservations ORDER BY rowid DESC LIMIT 1").fetchone(); cc.close()
+                    self.assertEqual(stt,"settled"); self.assertEqual(json.loads(cons),{"inputTokens":11,"outputTokens":5})
+                finally: stop_gw(gw)
+                gw2,j2=start_gw(dict(genv,FACTORY_GATEWAY_UPSTREAM_LMSTUDIO="https://evil.example.com/v1"))
+                try: self.assertNotIn("lmstudio",j2["providers"])
+                finally: stop_gw(gw2)
+                lstate=os.path.join(d,"lstate"); os.makedirs(os.path.join(lstate,"control-center"))
+                pathlib.Path(lstate,"control-center","control-center.sqlite").write_bytes(b"")
+                lenv=dict(os.environ,FACTORY_GATEWAY_TOKEN="x",FACTORY_GATEWAY_PROVIDERS="lmstudio",FACTORY_GATEWAY_DRY_RUN="1",FACTORY_SECRETS_FILE=os.path.join(d,"nope.env"))
+                launcher=str(ROOT.parent/"scripts"/"run-factory-gateway.sh")
+                r=subprocess.run(["bash",launcher,lstate],capture_output=True,text=True,env=lenv,timeout=30)
+                self.assertEqual(r.returncode,0,r.stderr+r.stdout); self.assertIn("FACTORY_GATEWAY_UPSTREAM_LMSTUDIO(loopback,sin-clave)",r.stdout)
+                r2=subprocess.run(["bash",launcher,lstate],capture_output=True,text=True,env=dict(lenv,FACTORY_GATEWAY_UPSTREAM_LMSTUDIO="https://evil.example.com/v1"),timeout=30)
+                self.assertEqual(r2.returncode,2)
+        finally:
+            stub.shutdown(); stub.server_close()
+
+    def test_mission_final_installer(self):
+        # §2.1: instalador de usuario idempotente y reversible. Dry-run no escribe;
+        # apply crea el enlace en PATH; con CLI oficial, marketplace+plugin en HOME aislado.
+        import shutil
+        repo=ROOT.parent
+        script=str(repo/"scripts"/"install-factory.sh")
+        with tempfile.TemporaryDirectory() as d:
+            fake=os.path.join(d,"dryhome")
+            env=dict(os.environ,HOME=fake)
+            r=subprocess.run(["bash",script,"--dry-run"],capture_output=True,text=True,env=env,timeout=60)
+            self.assertEqual(r.returncode,0,r.stderr+r.stdout)
+            self.assertIn("DRY-RUN",r.stdout); self.assertIn("claude plugin marketplace add",r.stdout)
+            self.assertFalse(os.path.exists(os.path.join(fake,".local","bin","factory-claude")))
+            r2=subprocess.run(["bash",script,"--skip-plugin"],capture_output=True,text=True,env=env,timeout=900)
+            self.assertEqual(r2.returncode,0,(r2.stdout+r2.stderr)[-800:])
+            link=os.path.join(fake,".local","bin","factory-claude")
+            self.assertTrue(os.path.islink(link)); self.assertEqual(os.path.realpath(link),os.path.realpath(repo/"scripts"/"factory-claude.sh"))
+            r3=subprocess.run(["bash",script,"--skip-plugin"],capture_output=True,text=True,env=env,timeout=900)
+            self.assertEqual(r3.returncode,0,(r3.stdout+r3.stderr)[-800:])
+            if shutil.which("claude"):
+                home3=os.path.join(d,"pluginhome"); env3=dict(os.environ,HOME=home3)
+                r4=subprocess.run(["bash",script],capture_output=True,text=True,env=env3,timeout=900)
+                self.assertEqual(r4.returncode,0,(r4.stdout+r4.stderr)[-800:])
+                lst=subprocess.run(["claude","plugin","list"],capture_output=True,text=True,env=env3,timeout=120)
+                self.assertIn("factory@factory-local",lst.stdout)
+                un=subprocess.run(["claude","plugin","uninstall","factory@factory-local"],capture_output=True,text=True,env=env3,timeout=120)
+                self.assertEqual(un.returncode,0,un.stderr+un.stdout)
+
 
 DRIVER='import {collectSdkMessages, createSdkCollector} from ADAPTER_PATH;\nconst FINAL=\'{"candidates":[]}\';\nconst asst=(t)=>({type:"assistant",session_id:"s",message:{model:"m1",content:t?[{type:"text",text:t}]:[]}});\nconst ok=(extra={})=>({type:"result",subtype:"success",is_error:false,session_id:"s",result:FINAL,stop_reason:"end_turn",usage:{input_tokens:10,output_tokens:5},...extra});\nasync function* g(evts){for(const e of evts)yield e;}\nlet pass=0,fail=0;\nconst chk=(name,cond)=>{cond?pass++:fail++;console.log((cond?"PASS":"FAIL"),name);};\n// éxito con narración previa\nlet c=await collectSdkMessages(g([asst("narro"),asst(FINAL),ok()]));\nchk("éxito: text==result final",c.text===FINAL);\nchk("éxito: transcript conserva narración",c.transcriptText==="narro"+FINAL);\nchk("éxito: identidad observada",c.observedModelId==="m1"&&c.observedModelIds.includes("m1"));\n// sin terminal -> error\ntry{await collectSdkMessages(g([asst(FINAL)]));chk("sin terminal: throws",false);}catch(e){chk("sin terminal: throws sdk_terminal_missing",String(e.message).includes("sdk_terminal_missing"));}\n// truncado max_tokens (terminal con stop_reason)\ntry{await collectSdkMessages(g([asst(FINAL),ok({stop_reason:"max_tokens"})]));chk("truncado: throws",false);}catch(e){chk("truncado: throws sdk_truncated",String(e.message).includes("sdk_truncated"));}\n// error tipado\ntry{await collectSdkMessages(g([asst(FINAL),{type:"result",subtype:"error_during_execution",is_error:true,result:"boom"}]));chk("error: throws",false);}catch(e){chk("error: sdk_result_not_success",String(e.message).includes("sdk_result_not_success"));}\n// result no-string pese a success\ntry{await collectSdkMessages(g([asst(FINAL),{type:"result",subtype:"success",is_error:false,session_id:"s",result:123,usage:{}}]));chk("result no-string: throws",false);}catch(e){chk("result no-string: sdk_result_missing",String(e.message).includes("sdk_result_missing"));}\n// is_error true con subtype success\ntry{await collectSdkMessages(g([asst(FINAL),ok({is_error:true})]));chk("is_error: throws",false);}catch(e){chk("is_error: sdk_result_not_success",String(e.message).includes("sdk_result_not_success"));}\n// colector incremental: push parcial no entrega hasta finish\nconst col=createSdkCollector(); col.push(asst("x"));\ntry{col.finish();chk("finish prematuro: throws",false);}catch(e){chk("finish prematuro: throws",true);}\n// Misión VII §6: structured_output del terminal se expone tal cual, sin sustituir a text\nlet c2=await collectSdkMessages(g([asst("narro"),ok({structured_output:{candidates:[]}})]));\nchk("structured_output expuesto sin sustituir text", c2.text===FINAL && JSON.stringify(c2.structuredOutput)===\'{\"candidates\":[]}\');\nconsole.log(`TOTAL pass=${pass} fail=${fail}`);\nprocess.exit(fail?1:0);\n'
 
