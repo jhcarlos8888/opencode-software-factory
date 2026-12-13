@@ -219,11 +219,26 @@ async function runClaudeReal(runId:string,agentId:string,args:Record<string,unkn
  const dbPath=join(explicitReal,"control-center","control-center.sqlite");
  const threadId=snap.run.threadId;
  if(!threadId)return blocked("Claude real: thread de ejecución ausente.");
- // Validación FAMR sin reserva (record:false): el gateway es la única
- // reserva (por petición Messages) liquidada contra el mismo pref.
- const guard=routerGuard({dbPath,threadId,agentId,engine:"claude",exactModelId:agent.modelId,provenance:"delegate-claude-real",record:false});
- if(!guard.allowed||guard.legacy||!guard.hasPref)return blocked("Claude real: FAMR exige registro y política persistida: "+(guard.reason??"sin política"));
- const prefMax=guard.prefMaxTokensPerRun;
+ // Cierre contingencias §1 (antes de reclamar ejecución): se evalúan semilla
+ // y candidatos FAMR (record:false; el gateway es la única reserva, por
+ // petición Messages, liquidada contra el mismo pref). Si la semilla no es
+ // admitida, la PRIMERA contingencia admitida manda; ningún admitido ⇒
+ // bloqueo con razones, sin reclamación (el agente sigue queued), sin
+ // credencial y sin inferencia. authorizedModels = solo admitidos (semilla
+ // primero si lo es); la credencial vincula ese conjunto explícito.
+ const seedGuard=routerGuard({dbPath,threadId,agentId,engine:"claude",exactModelId:agent.modelId,provenance:"delegate-claude-real",record:false});
+ const evalOrder=[agent.modelId];
+ for(const cand of listFamrCandidates(dbPath,agentId,"claude",agent.modelId,"seed-first"))if(!evalOrder.includes(cand))evalOrder.push(cand);
+ const admittedModels:string[]=[];const rejected:string[]=[];let seedRejectReason="";let prefMax:number|undefined;
+ for(const cand of evalOrder){
+  const g=cand===agent.modelId?seedGuard:routerGuard({dbPath,threadId,agentId,engine:"claude",exactModelId:cand,provenance:"delegate-claude-real-candidate",record:false});
+  if(g.allowed&&!g.legacy&&g.hasPref){admittedModels.push(cand);if(prefMax===undefined)prefMax=g.prefMaxTokensPerRun;}
+  else{const why=g.reason??(g.legacy?"legacy":"sin política persistida");rejected.push(cand+" ("+why+")");if(cand===agent.modelId)seedRejectReason=why;}
+ }
+ if(!admittedModels.length)return blocked("Claude real: FAMR no admite ningún candidato (semilla "+agent.modelId+": "+(seedRejectReason||"sin política")+"); contingencias evaluadas: "+rejected.join("; ")+". Sin reclamación, sin credencial y sin inferencia.");
+ const primaryModel=admittedModels[0];
+ const authorizedModels=admittedModels;
+ // prefMax proviene de la primera decisión admitida (mismo pref persistido).
  if(typeof prefMax!=="number"||!Number.isSafeInteger(prefMax)||prefMax<=0)return blocked("Claude real: el pref persistido no declara un presupuesto por run positivo; sin tope verificable no se ejecuta.");
  if(budget>prefMax)return blocked("Claude real: el presupuesto efectivo ("+budget+") supera el tope persistido del pref ("+prefMax+"); no se eleva por entorno del ejecutor.");
  // Fase I §I.4: SANDBOX OBLIGATORIO para la ruta productiva. Solo cede si el
@@ -251,15 +266,10 @@ async function runClaudeReal(runId:string,agentId:string,args:Record<string,unkn
  const poll=setInterval(()=>{try{const r=getExecutionSnapshot(runId);if(!r||!["queued","running","waiting"].includes(r.run.status))ac.abort();}catch{ac.abort();}},150);
  let credentialPrefix="";let scratchRoot="";
  try{
-  // Fase I §I.3: conjunto EXPLÍCITO de contingencias autorizadas = candidatos
-  // FAMR que la guardia admite (record:false); el primario manda. La credencial
-  // vincula presupuesto de invocación + modelos: el gateway aplica el mínimo.
-  const authorizedModels=[agent.modelId];
-  for(const cand of listFamrCandidates(dbPath,agentId,"claude",agent.modelId,"seed-first")){
-   if(authorizedModels.includes(cand))continue;
-   const g2=routerGuard({dbPath,threadId,agentId,engine:"claude",exactModelId:cand,provenance:"delegate-claude-real-candidate",record:false});
-   if(g2.allowed&&!g2.legacy&&g2.hasPref)authorizedModels.push(cand);
-  }
+  // Fase I §I.3: conjunto EXPLÍCITO de contingencias autorizadas (evaluado
+  // antes de reclamar; ver arriba). La credencial vincula presupuesto de
+  // invocación + modelos admitidos: el gateway aplica el mínimo.
+  if(primaryModel!==agent.modelId)addExecutionEvent(runId,"delegate","delegation-famr-contingency","Contingencia FAMR (Claude): semilla "+agent.modelId+" no admitida ("+seedRejectReason+"); se ejecuta "+primaryModel+". Snapshot histórico intacto: "+agent.modelId+".");
   const cred=issueGatewayCredential(dbPath,{agentId,runId,threadId,ttlMs:timeoutMs+60000,policy:{maxTokens:budget,allowedModels:authorizedModels,modality:"delegate-real"}});
   if(!cred)throw Error("Claude real: no se pudo emitir la credencial efímera de ejecución del gateway.");
   credentialPrefix=cred.prefix;
@@ -279,7 +289,7 @@ async function runClaudeReal(runId:string,agentId:string,args:Record<string,unkn
    const specEnv={...childEnv,...(claudeExe?{FACTORY_CLAUDE_CODE_EXECUTABLE:realpathSync(claudeExe)}:{})};
    const spec=buildSandboxCommand({binary:process.execPath,args:[adapterPath],projectPath:projectReal,executorRoot:scratch.root,grant:sandboxGrant,env:specEnv,extraRoBinds:extraBinds,forbiddenBindPrefixes:[join(explicitReal,"control-center"),sandboxGrantsPath(explicitReal),join(explicitReal,"sandbox-receipts.jsonl")],envFileKeys:["ANTHROPIC_API_KEY"]});
    command={file:spec.file,args:spec.args};spawnEnv={};
-   appendSandboxReceipt(explicitReal,{kind:"delegate-claude-real",agentId,model:agent.modelId,projectPath:projectReal,access:sandboxGrant.access,network:sandboxGrant.network,unshareNet:spec.unshareNet,envKeys:spec.envKeys,binary:process.execPath,grantId:sandboxGrant.id,executorRoot:spec.executorRoot});
+   appendSandboxReceipt(explicitReal,{kind:"delegate-claude-real",agentId,model:primaryModel,projectPath:projectReal,access:sandboxGrant.access,network:sandboxGrant.network,unshareNet:spec.unshareNet,envKeys:spec.envKeys,binary:process.execPath,grantId:sandboxGrant.id,executorRoot:spec.executorRoot});
   }
   // Paridad MCP (Misión III §7): Context7 se ADJUNTA por agente en el hijo
   // SDK salvo grant network=none (sin red sería inalcanzable). Evidencia
@@ -295,7 +305,7 @@ async function runClaudeReal(runId:string,agentId:string,args:Record<string,unkn
   const context7Tools=["mcp__context7__resolve-library-id","mcp__context7__query-docs"];
   const r=await runClaudeViaAdapter({
    adapterPath,env:spawnEnv,signal:ac.signal,command,
-   request:{prompt:instructions,modelId:agent.modelId,cwd:projectReal,permissionProfile:"read-only",timeoutMs,
+   request:{prompt:instructions,modelId:primaryModel,cwd:projectReal,permissionProfile:"read-only",timeoutMs,
     ...(attachContext7?{mcpServers:{context7:{type:"http",url:"https://mcp.context7.com/mcp"}},mcpTools:context7Tools}:{})},
   });
   if(ac.signal.aborted)throw Error("Claude real: ronda cancelada.");
@@ -320,7 +330,7 @@ async function runClaudeReal(runId:string,agentId:string,args:Record<string,unkn
   const safeText=redactSecrets(r.text).slice(0,12000);
   const done=db.prepare("UPDATE execution_agents SET status='succeeded',session_id=?,finished_at=? WHERE id=? AND status='running' AND EXISTS (SELECT 1 FROM execution_runs WHERE id=? AND status IN ('queued','running','waiting'))").run(r.sessionId,new Date().toISOString(),agent.id,runId);
   if(Number(done.changes)!==1)throw Error("Claude real: ronda cerrada durante ejecución.");
-  addExecutionEvent(runId,"delegate","delegation-executed","Claude real vía gateway FAMR; agente="+agentId+" modelo="+agent.modelId+" credencial="+credentialPrefix);
+  addExecutionEvent(runId,"delegate","delegation-executed","Claude real vía gateway FAMR; agente="+agentId+" modelo solicitado="+agent.modelId+(effectiveModelId!==agent.modelId?" efectivo="+effectiveModelId:"")+" credencial="+credentialPrefix);
   addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"claude",agent:agentId,model:effectiveModelId,requestedModel:agent.modelId,observedModel:r.observedModelId,observedModels:observedIds,sessionId:r.sessionId,mode:"real",gateway:true,credentialPrefix,usage:{input:i,output:o},cacheReadTokens:gwUsage.cacheReadTokens,cacheCreationTokens:gwUsage.cacheCreationTokens,usageKnown:true,usageSource:"gateway-reservations",budgetTokens:budget,toolsUsed:r.toolsUsed}));
   addExecutionEvent(runId,"delegate","handoff-observed",safeText);
   return {runId,agentId,engine:"claude",modelId:agent.modelId,effectiveModelId,observedModelId:r.observedModelId,observedModelIds:observedIds,sessionId:r.sessionId,mode:"real",mcpServersAttached:attachContext7?["context7"]:[],usage:{input:i,output:o},cacheReadTokens:gwUsage.cacheReadTokens,cacheCreationTokens:gwUsage.cacheCreationTokens,usageKnown:true,resultText:safeText.slice(0,4000),provenance:"runtime",productionCertified:false,note:"Ejecución real contra el gateway FAMR local con credencial efímera por invocación (presupuesto efectivo y modelos autorizados vinculados a la credencial); consumo reconciliado contra las reservas del gateway. Certificación productiva independiente pendiente."};

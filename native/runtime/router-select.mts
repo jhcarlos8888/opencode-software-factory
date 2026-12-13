@@ -41,6 +41,17 @@ export function timestampFreshness(value:unknown,atMs:number):Freshness{
  return "fresh";
 }
 export const CHAIN=["subscription","free","local","other"];
+/** Proveedores NATIVOS del ejecutor OpenCode (cierre contingencias §2): el
+ *  binario habla su propio protocolo con su propia autenticación (perfil
+ *  aislado aprovisionado), sin upstream del gateway ni secreto del registro.
+ *  La exención es EXPLÍCITA y acotada: solo motor opencode, solo estos
+ *  proveedores verificados en el catálogo del ejecutor; jamás harness:any
+ *  genérico ni reutilización entre motores. El flag enabled del registro
+ *  sigue siendo el interruptor del propietario TAMBIÉN para esta ruta (la
+ *  propuesta lo fija a true solo para estos proveedores); lo que se exime
+ *  es únicamente el connection_ref/credencial de gateway. La ruta exige
+ *  además modelo activo y el resto de reglas de elegibilidad. */
+export const EXECUTOR_NATIVE_PROVIDERS=new Set(["opencode-go","opencode"]);
 export interface ProviderRow{provider_id:string;harness:string;kind:string;privacy:string;connection_ref:string|null;enabled:number}
 export interface ModelRow{provider_id:string;model_id:string;exact_id:string;capabilities_json:string;eligibility_json?:string;cost_class:string;quota_kind:string;status:string;cooldown_until:string|null;cost_input_per_1m?:number|null;cost_output_per_1m?:number|null}
 export interface EligibilityContext{
@@ -106,7 +117,8 @@ export function evaluateEligibility(m:ModelRow,ctx:EligibilityContext):Eligibili
  const p=ctx.providers.get(m.provider_id);
  if(!p)return {ok:false,reason:"provider-missing"};
  if(p.harness!==ctx.harness&&p.harness!=="any")return {ok:false,reason:"harness-incompatible"};
- if(!p.enabled||!p.connection_ref)return {ok:false,reason:"provider-not-authorized"};
+ const executorNative=ctx.harness==="opencode"&&EXECUTOR_NATIVE_PROVIDERS.has(p.provider_id);
+ if(!p.enabled||(!executorNative&&!p.connection_ref))return {ok:false,reason:"provider-not-authorized"};
  if(ctx.anchorProvider&&m.provider_id!==ctx.anchorProvider)return {ok:false,reason:"provider-change-not-allowed"};
  if(ctx.providerCooldowns.has(m.provider_id))return {ok:false,reason:"provider-cooldown"};
  const policyKinds=POLICY_KINDS[ctx.policy]??POLICY_KINDS["subscription+free"];

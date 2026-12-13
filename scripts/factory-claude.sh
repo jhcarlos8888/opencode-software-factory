@@ -80,51 +80,178 @@ try:
 except Exception: pass' 2>/dev/null || true
 }
 
-coordinator_probe_go() { # $1=state → ok|ko. Caché 1h (FACTORY_COORDINATOR_PROBE_TTL) sin secretos.
-  local state="$1" cache="$state/coordinator-probe.json" ttl="${FACTORY_COORDINATOR_PROBE_TTL:-3600}" cached=""
-  if [[ -f "$cache" ]]; then
-    cached="$(FACTORY_PROBE_FILE="$cache" FACTORY_PROBE_TTL="$ttl" python3 -c 'import json,os,time
+probe_cache_read() { # $1=file → ok|ko|"" (solo caché fresca)
+  local cache="$1" ttl="${FACTORY_COORDINATOR_PROBE_TTL:-3600}"
+  [[ -f "$cache" ]] || return 0
+  FACTORY_PROBE_FILE="$cache" FACTORY_PROBE_TTL="$ttl" python3 -c 'import json,os,time
 try:
     d=json.load(open(os.environ["FACTORY_PROBE_FILE"]))
     print(("ok" if d.get("ok") else "ko") if time.time()-float(d.get("checkedAt",0))<int(os.environ["FACTORY_PROBE_TTL"]) else "")
-except Exception: print("")' 2>/dev/null || true)"
-    [[ -n "$cached" ]] && { echo "$cached"; return 0; }
-  fi
-  local base="${FACTORY_COORDINATOR_GO_URL:-https://opencode.ai/inference/go/anthropic}" tok code ok=false
+except Exception: print("")' 2>/dev/null || true
+}
+
+probe_cache_write() { # $1=file $2=ok:true|false $3=http $4=nota $5=kind
+  FACTORY_PROBE_FILE="$1" FACTORY_PROBE_OK="$2" FACTORY_PROBE_CODE="${3:-}" FACTORY_PROBE_NOTE="${4:-}" FACTORY_PROBE_KIND="${5:-}" python3 -c 'import json,os,time; json.dump({"checkedAt":time.time(),"ok":os.environ["FACTORY_PROBE_OK"]=="true","http":os.environ.get("FACTORY_PROBE_CODE",""),"note":os.environ.get("FACTORY_PROBE_NOTE",""),"kind":os.environ.get("FACTORY_PROBE_KIND","")},open(os.environ["FACTORY_PROBE_FILE"],"w"),indent=2)' 2>/dev/null || true
+}
+
+coordinator_probe_go() { # $1=state → ok|ko. Cierre §3: por defecto SOLO catálogo
+  # (GET /v1/models, sin inferencia ni consumo de cuota). La inferencia de
+  # 1 token queda solo tras FACTORY_COORDINATOR_PROBE_INFERENCE=1 explícito
+  # del operador. Caché 1h sin secretos.
+  local state="$1" cache="$state/coordinator-probe-go.json" cached=""
+  cached="$(probe_cache_read "$cache")"
+  [[ -n "$cached" ]] && { echo "$cached"; return 0; }
+  local base="${FACTORY_COORDINATOR_GO_URL:-https://opencode.ai/inference/go/anthropic}" tok="" code="" ok=false note="catalogo"
   tok="$(coordinator_go_token)"
+  local bodyf=""
   if [[ -n "$tok" ]] && command -v curl >/dev/null 2>&1; then
-    code="$(curl -s -o /dev/null -w '%{http_code}' -m 15 -A "Claude-Code/1.0" -H "Authorization: Bearer $tok" -H "anthropic-version: 2023-06-01" -H "x-opencode-session: factory-coordinator" -H "content-type: application/json" -d '{"model":"deepseek-v4.1-flash","max_tokens":1,"messages":[{"role":"user","content":"ok"}]}' "${base%/}/v1/messages" 2>/dev/null || true)"
-    [[ "$code" == "200" ]] && ok=true
+    bodyf="$(mktemp "$state/.go-models.XXXXXX.json" 2>/dev/null || echo "$state/.go-models.json")"
+    code="$(curl -s -o "$bodyf" -w '%{http_code}' -m 15 -A "Claude-Code/1.0" -H "Authorization: Bearer $tok" -H "anthropic-version: 2023-06-01" "${base%/}/v1/models" 2>/dev/null || true)"
+    if [[ "$code" == "200" ]] && grep -q "${FACTORY_COORDINATOR_GO_MODEL:-deepseek-v4.1-flash}" "$bodyf" 2>/dev/null; then ok=true; fi
+    if $ok && [[ "${FACTORY_COORDINATOR_PROBE_INFERENCE:-}" == "1" ]]; then
+      note="catalogo+inferencia-1tok"
+      local icode
+      icode="$(curl -s -o /dev/null -w '%{http_code}' -m 15 -A "Claude-Code/1.0" -H "Authorization: Bearer $tok" -H "anthropic-version: 2023-06-01" -H "x-opencode-session: factory-coordinator" -H "content-type: application/json" -d '{"model":"deepseek-v4.1-flash","max_tokens":1,"messages":[{"role":"user","content":"ok"}]}' "${base%/}/v1/messages" 2>/dev/null || true)"
+      [[ "$icode" == "200" ]] || ok=false
+      code="$code/$icode"
+    fi
   fi
+  [[ -n "$bodyf" ]] && rm -f "$bodyf"
   unset tok
-  FACTORY_PROBE_FILE="$cache" FACTORY_PROBE_OK="$ok" FACTORY_PROBE_CODE="${code:-}" python3 -c 'import json,os,time; json.dump({"checkedAt":time.time(),"ok":os.environ["FACTORY_PROBE_OK"]=="true","http":os.environ.get("FACTORY_PROBE_CODE",""),"kind":"go-deepseek-flash","note":"sondeo minimo de 1 token; sin secretos"},open(os.environ["FACTORY_PROBE_FILE"],"w"),indent=2)' 2>/dev/null || true
+  $ok || note="catalogo-ko"
+  probe_cache_write "$cache" "$ok" "${code:-}" "$note" "go-deepseek-flash"
   if $ok; then echo ok; else echo ko; fi
 }
 
-pick_coordinator_settings() { # $1=state → COORD_FILE/COORD_KIND (orden §5: Go→OpenRouter→LM Studio)
+coordinator_probe_openrouter() { # $1=state → ok|ko. Catálogo público sin clave ni inferencia:
+  # exige HTTP 200 y precio 0/0 declarado del modelo gratuito.
+  local state="$1" cache="$state/coordinator-probe-openrouter.json" cached=""
+  cached="$(probe_cache_read "$cache")"
+  [[ -n "$cached" ]] && { echo "$cached"; return 0; }
+  local base="${FACTORY_COORDINATOR_OPENROUTER_URL:-https://openrouter.ai/api/v1}" code="" ok=false note="catalogo-ko"
+  if command -v curl >/dev/null 2>&1; then
+    local bodyf; bodyf="$(mktemp "$state/.or-models.XXXXXX.json" 2>/dev/null || echo "$state/.or-models.json")"
+    code="$(curl -s -o "$bodyf" -w '%{http_code}' -m 15 "${base%/}/models/meta/muse-ember-1.1:free" 2>/dev/null || true)"
+    if [[ "$code" == "200" ]] && FACTORY_PROBE_BODY="$bodyf" python3 -c 'import json,os,sys
+try:
+    d=json.load(open(os.environ["FACTORY_PROBE_BODY"]))
+    p=(d.get("data") or {}).get("pricing") or {}
+    # tolera tanto el detalle individual como la lista /models
+    if not p and isinstance(d.get("data"),list):
+        m=next((x for x in d["data"] if x.get("id")=="meta/muse-ember-1.1:free"),None)
+        p=(m or {}).get("pricing") or {}
+    ok = str(p.get("prompt")) in ("0","0.0") and str(p.get("completion")) in ("0","0.0")
+except Exception: ok=False
+sys.exit(0 if ok else 1)' 2>/dev/null; then ok=true; note="catalogo-gratuito-verificado"; fi
+    rm -f "$bodyf"
+  fi
+  probe_cache_write "$cache" "$ok" "${code:-}" "$note" "openrouter-ember-free"
+  if $ok; then echo ok; else echo ko; fi
+}
+
+coordinator_probe_lmstudio() { # $1=state → ok|ko. Catálogo local sin inferencia.
+  local state="$1" cache="$state/coordinator-probe-lmstudio.json" cached=""
+  cached="$(probe_cache_read "$cache")"
+  [[ -n "$cached" ]] && { echo "$cached"; return 0; }
+  local base="${FACTORY_COORDINATOR_LMSTUDIO_URL:-http://127.0.0.1:1234}" model="${FACTORY_COORDINATOR_LMSTUDIO_MODEL:-qwen3-coder-30b-a3b-instruct-q4km-autoround}" code="" ok=false note="catalogo-ko"
+  if command -v curl >/dev/null 2>&1; then
+    local bodyf; bodyf="$(mktemp "$state/.lm-models.XXXXXX.json" 2>/dev/null || echo "$state/.lm-models.json")"
+    code="$(curl -s -o "$bodyf" -w '%{http_code}' -m 15 "${base%/}/v1/models" 2>/dev/null || true)"
+    if [[ "$code" == "200" ]]; then
+      if grep -q "$model" "$bodyf" 2>/dev/null; then ok=true; note="catalogo-modelo-configurado";
+      elif grep -q '"id"' "$bodyf" 2>/dev/null; then ok=true; note="catalogo-modelo-generico"; fi
+    fi
+    rm -f "$bodyf"
+  fi
+  probe_cache_write "$cache" "$ok" "${code:-}" "$note" "lmstudio"
+  if $ok; then echo ok; else echo ko; fi
+}
+
+coordinator_diagnostic() { # $1=state: diagnóstico por ruta SIN secretos (caché de sondeos)
+  local state="$1" f=""
+  info "sin coordinador disponible: ninguna ruta superó su comprobación sin inferencia."
+  for f in "$state/coordinator-probe-go.json" "$state/coordinator-probe-openrouter.json" "$state/coordinator-probe-lmstudio.json"; do
+    if [[ -f "$f" ]]; then
+      FACTORY_PROBE_FILE="$f" python3 -c 'import json,os
+try:
+    d=json.load(open(os.environ["FACTORY_PROBE_FILE"]))
+    print("  - %s: http=%s nota=%s" % (d.get("kind","?"), d.get("http",""), d.get("note","")))' 2>/dev/null || true
+    fi
+  done
+  info "acciones: Go → verifica cuota/sesión (o FACTORY_COORDINATOR_PROBE_INFERENCE=1 para sondeo con inferencia autorizada); OpenRouter → define OPENROUTER_API_KEY (solo entorno/secrets del operador); LM Studio → ábrelo, carga el modelo y arranca el servidor local. Para omitir sondeos: FACTORY_COORDINATOR_SKIP_PROBE=1."
+}
+
+coordinator_or_key() { # clave SOLO en memoria del proceso; jamás se imprime ni persiste (salvo el archivo temporal 0600 de la sesión OpenRouter, §3)
+  local k="${OPENROUTER_API_KEY:-}"
+  if [[ -z "$k" && -f "$HOME/.config/software-factory/secrets/providers.env" ]] && grep -q '^OPENROUTER_API_KEY=' "$HOME/.config/software-factory/secrets/providers.env" 2>/dev/null; then
+    k="$(sed -n 's/^OPENROUTER_API_KEY=//p' "$HOME/.config/software-factory/secrets/providers.env" | head -n 1)"
+  fi
+  printf '%s' "$k"
+}
+
+pick_coordinator_settings() { # $1=state → COORD_FILE/COORD_KIND/COORD_TEMP; retorno 1 = sin ruta (diagnóstico ya impreso)
+  # Orden §5: Go → OpenRouter Ember Free → LM Studio. §3: disponibilidad por
+  # catálogo (sin inferencia salvo opt-in expreso); OpenRouter usa archivo
+  # --settings temporal 0600 con SOLO la clave OpenRouter (borrado al terminar
+  # la sesión vía run_claude_session) porque el env de ~/.claude/settings.json
+  # del operador tiene precedencia sobre el entorno del shell y jamás debe
+  # enviarse la credencial Go a OpenRouter (ni viceversa).
   local state="$1"
+  COORD_FILE=""; COORD_KIND=""; COORD_TEMP=""
   mkdir -p "$state"
-  if [[ "$(coordinator_probe_go "$state")" == "ok" ]]; then
+  local skip=0; [[ "${FACTORY_COORDINATOR_SKIP_PROBE:-}" == "1" ]] && skip=1
+  if [[ $skip == 1 || "$(coordinator_probe_go "$state")" == "ok" ]]; then
     COORD_FILE="$state/coordinator-go-settings.json"; COORD_KIND="go-deepseek-flash"
     write_coordinator_settings "$COORD_FILE" "${FACTORY_COORDINATOR_GO_URL:-https://opencode.ai/inference/go/anthropic}" "${FACTORY_COORDINATOR_GO_MODEL:-deepseek-v4.1-flash}" ""
-    info "coordinador: OpenCode Go DeepSeek V4.1 Flash (cuota incluida disponible; sin clave en el archivo: se hereda la de tu sesión de Claude Code). Capas separadas: el coordinador no cambia asignaciones de especialistas."
+    info "coordinador: OpenCode Go DeepSeek V4.1 Flash (catálogo Go verificado sin inferencia${FACTORY_COORDINATOR_PROBE_INFERENCE:+; inferencia de sondeo autorizada}; la credencial se hereda de tu sesión de Claude Code: el archivo NO lleva clave). Capas separadas: el coordinador no cambia asignaciones de especialistas."
     return 0
   fi
-  local _orkey="${OPENROUTER_API_KEY:-}"
-  if [[ -z "$_orkey" && -f "$HOME/.config/software-factory/secrets/providers.env" ]] && grep -q '^OPENROUTER_API_KEY=' "$HOME/.config/software-factory/secrets/providers.env" 2>/dev/null; then
-    _orkey="$(sed -n 's/^OPENROUTER_API_KEY=//p' "$HOME/.config/software-factory/secrets/providers.env" | head -n 1)"
-  fi
-  if [[ -n "$_orkey" ]]; then
-    COORD_FILE="$state/coordinator-openrouter-settings.json"; COORD_KIND="openrouter-ember-free"
-    write_coordinator_settings "$COORD_FILE" "https://openrouter.ai/api" "meta/muse-ember-1.1:free" ""
-    export ANTHROPIC_AUTH_TOKEN="$_orkey"; unset ANTHROPIC_API_KEY
+  local _orkey=""; _orkey="$(coordinator_or_key)"
+  if [[ -n "$_orkey" ]] && { [[ $skip == 1 ]] || [[ "$(coordinator_probe_openrouter "$state")" == "ok" ]]; }; then
+    local tmpf; tmpf="$(mktemp "$state/coordinator-openrouter.XXXXXX.json")"
+    COORD_FILE="$tmpf"; COORD_KIND="openrouter-ember-free"; COORD_TEMP="$tmpf"
+    write_coordinator_settings "$COORD_FILE" "https://openrouter.ai/api" "meta/muse-ember-1.1:free" "$_orkey"
     unset _orkey
-    info "coordinador: OpenRouter Muse Ember Free (gratuito verificado; la clave viaja solo en el entorno de este proceso, jamás en archivos). Capas separadas: el coordinador no cambia asignaciones de especialistas."
+    info "coordinador: OpenRouter Muse Ember Free (gratuito verificado por catálogo; SOLO la clave OpenRouter viaja en el --settings temporal 0600 de esta sesión, borrado al terminar; jamás la credencial global). Capas separadas: el coordinador no cambia asignaciones de especialistas."
     return 0
   fi
-  COORD_FILE="$state/coordinator-lmstudio-settings.json"; COORD_KIND="lmstudio"
-  write_coordinator_settings "$COORD_FILE" "${FACTORY_COORDINATOR_LMSTUDIO_URL:-http://127.0.0.1:1234}" "${FACTORY_COORDINATOR_LMSTUDIO_MODEL:-qwen3-coder-30b-a3b-instruct-q4km-autoround}" "lmstudio-local"
-  info "coordinador: LM Studio local (OpenCode Go sin cuota/inalcanzable y sin clave OpenRouter en este entorno). Capas separadas: el coordinador no cambia asignaciones de especialistas."
+  unset _orkey
+  if [[ $skip == 1 || "$(coordinator_probe_lmstudio "$state")" == "ok" ]]; then
+    COORD_FILE="$state/coordinator-lmstudio-settings.json"; COORD_KIND="lmstudio"
+    write_coordinator_settings "$COORD_FILE" "${FACTORY_COORDINATOR_LMSTUDIO_URL:-http://127.0.0.1:1234}" "${FACTORY_COORDINATOR_LMSTUDIO_MODEL:-qwen3-coder-30b-a3b-instruct-q4km-autoround}" "lmstudio-local"
+    info "coordinador: LM Studio local (Go sin catálogo utilizable y OpenRouter sin clave/catálogo gratuito en este entorno). Capas separadas: el coordinador no cambia asignaciones de especialistas."
+    return 0
+  fi
+  coordinator_diagnostic "$state"
+  return 1
+}
+
+run_claude_session() { # args de claude…: hijo (no exec) para limpiar COORD_TEMP siempre; propaga el código de salida
+  local rc=0
+  if [[ -n "${COORD_TEMP:-}" ]]; then
+    trap 'rm -f "${COORD_TEMP:-}"' EXIT INT TERM
+  fi
+  claude "$@" || rc=$?
+  if [[ -n "${COORD_TEMP:-}" ]]; then rm -f "$COORD_TEMP"; trap - EXIT INT TERM; fi
+  return $rc
+}
+
+gw_derive_from_registry() { # $1=state → imprime "providers<TAB>models" desde el registro persistido
+  # Solo proveedores gateway utilizables: enabled + connection_ref + harness claude,
+  # con modelos en estado activo. Sin registro legible o sin filas: vacío (el
+  # llamador conserva los defaults históricos). §4: start no debe depender de
+  # que el operador recuerde variables manuales.
+  FACTORY_GW_DB="$1/control-center/control-center.sqlite" python3 -c 'import sqlite3,os,sys
+p=os.environ["FACTORY_GW_DB"]
+try:
+    c=sqlite3.connect("file:%s?mode=ro"%p,uri=True)
+    provs=[r[0] for r in c.execute("SELECT provider_id FROM router_providers WHERE enabled=1 AND connection_ref IS NOT NULL AND harness='\''claude'\'' ORDER BY provider_id")]
+    if provs:
+        ph=",".join("?"*len(provs))
+        models=[r[0] for r in c.execute("SELECT exact_id FROM router_models WHERE status IN ('\''active'\'','\''enabled'\'') AND provider_id IN (%s) ORDER BY provider_id, exact_id"%ph,provs)]
+        if models: print("\t".join([",".join(provs),",".join(models)]))
+    c.close()
+except Exception: pass' 2>/dev/null || true
 }
 
 cmd_coordinator() { # coordinator [lmstudio] [PROYECTO] [-- args...]
@@ -137,14 +264,22 @@ cmd_coordinator() { # coordinator [lmstudio] [PROYECTO] [-- args...]
   local state="${FACTORY_NATIVE_STATE_DIR:-$STATE_DEFAULT}"
   mkdir -p "$state"
   if [[ "$mode" == "auto" ]]; then
-    pick_coordinator_settings "$state"
+    if ! pick_coordinator_settings "$state"; then
+      err "coordinator auto: sin ruta disponible; no se inicia una sesión destinada a fallar (diagnóstico arriba; FACTORY_COORDINATOR_SKIP_PROBE=1 omite los sondeos bajo tu responsabilidad)."
+    fi
     cd "$project"
     export FACTORY_NATIVE_STATE_DIR="$state" FACTORY_STATE_DIR="$state"
+    local rc=0
     if [[ "${FACTORY_CLAUDE_USE_INSTALLED:-}" == "1" ]] || plugin_is_installed; then
-      exec claude --settings "$COORD_FILE" "${extra_args[@]}"
+      run_claude_session --settings "$COORD_FILE" "${extra_args[@]}" || rc=$?
     else
-      exec claude --settings "$COORD_FILE" --plugin-dir "$DIST/factory" "${extra_args[@]}"
+      run_claude_session --settings "$COORD_FILE" --plugin-dir "$DIST/factory" "${extra_args[@]}" || rc=$?
     fi
+    exit "$rc"
+  fi
+  if [[ "${FACTORY_COORDINATOR_SKIP_PROBE:-}" != "1" ]] && [[ "$(coordinator_probe_lmstudio "$state")" != "ok" ]]; then
+    coordinator_diagnostic "$state"
+    err "coordinator lmstudio: LM Studio no responde en su catálogo; no se inicia una sesión destinada a fallar (arranca el servidor local o usa FACTORY_COORDINATOR_SKIP_PROBE=1 bajo tu responsabilidad)."
   fi
   local model="${FACTORY_COORDINATOR_LMSTUDIO_MODEL:-qwen3-coder-30b-a3b-instruct-q4km-autoround}"
   local base="${FACTORY_COORDINATOR_LMSTUDIO_URL:-http://127.0.0.1:1234}"
@@ -154,11 +289,13 @@ cmd_coordinator() { # coordinator [lmstudio] [PROYECTO] [-- args...]
   info "capas: este coordinador es SOLO el modelo de la sesión principal (y el heredado por subagentes nativos); las asignaciones de especialistas y las contingencias FAMR del gateway no cambian."
   cd "$project"
   export FACTORY_NATIVE_STATE_DIR="$state" FACTORY_STATE_DIR="$state"
+  local rc=0
   if [[ "${FACTORY_CLAUDE_USE_INSTALLED:-}" == "1" ]] || plugin_is_installed; then
-    exec claude --settings "$f" "${extra_args[@]}"
+    run_claude_session --settings "$f" "${extra_args[@]}" || rc=$?
   else
-    exec claude --settings "$f" --plugin-dir "$DIST/factory" "${extra_args[@]}"
+    run_claude_session --settings "$f" --plugin-dir "$DIST/factory" "${extra_args[@]}" || rc=$?
   fi
+  exit "$rc"
 }
 
 rpc_once() { # runtime.mjs toolName jsonArgs stateDir [cwd]
@@ -302,6 +439,45 @@ cmd_start() {
   local project="${1:-$PWD}" state="${FACTORY_NATIVE_STATE_DIR:-$STATE_DEFAULT}"
   [[ -d "$project" ]] || err "proyecto inexistente: $project"
   [[ -f "$(db_path "$state")" ]] || cmd_init "$state"
+  # §4 orden operativo: perfil → coordinador → proveedores/modelos del
+  # gateway → gateway → activación → resumen → sesión. El coordinador se
+  # resuelve PRIMERO: sin ruta disponible se muestra el diagnóstico y NO se
+  # arranca gateway ni sesión destinada a fallar (§3).
+  local _ast; _ast="$(FACTORY_NATIVE_STATE_DIR="$state" node "$DIST/factory/runtime/project-activation.mjs" status --project "$project" 2>/dev/null || true)"
+  local _prof_eff="sin-activar"
+  if [[ -n "$_ast" ]]; then
+    _prof_eff="$(printf '%s' "$_ast" | python3 -c 'import json,sys
+try:
+    d=json.load(sys.stdin); a=d.get("activation") or {}
+    print(a.get("profile") or ("desactivado" if d.get("activation") is not None else "sin-activar"))
+except Exception: print("sin-activar")' 2>/dev/null || echo sin-activar)"
+  fi
+  if ! pick_coordinator_settings "$state"; then
+    err "start: sin coordinador disponible; no se inicia gateway ni sesión (diagnóstico arriba). Nada quedó en marcha por este intento."
+  fi
+  # §4: proveedores/modelos del gateway derivados del registro persistido
+  # (enabled + connection_ref + harness claude + modelos activos), salvo que
+  # el operador fije FACTORY_GATEWAY_PROVIDERS/MODELS expresamente (mandan).
+  local _derived=""
+  if [[ -z "${FACTORY_GATEWAY_PROVIDERS:-}" || -z "${FACTORY_GATEWAY_MODELS:-}" ]]; then
+    _derived="$(gw_derive_from_registry "$state")"
+  fi
+  local _gw_provs="${FACTORY_GATEWAY_PROVIDERS:-openrouter}" _gw_models="${FACTORY_GATEWAY_MODELS:-}"
+  if [[ -n "$_derived" ]]; then
+    local _dprovs="${_derived%%$'\t'*}" _dmodels="${_derived#*$'\t'}"
+    [[ -z "${FACTORY_GATEWAY_PROVIDERS:-}" ]] && _gw_provs="$_dprovs"
+    [[ -z "${FACTORY_GATEWAY_MODELS:-}" ]] && _gw_models="$_dmodels"
+  fi
+  if [[ -n "${FACTORY_GATEWAY_PROVIDERS:-}" && -z "${FACTORY_GATEWAY_MODELS:-}" && -n "$_gw_models" ]]; then
+    _gw_models="$(FACTORY_GW_MODELS="$_gw_models" FACTORY_GW_PROVS="$_gw_provs" python3 -c 'import os
+provs=set(os.environ["FACTORY_GW_PROVS"].split(","))
+ms=[m for m in os.environ["FACTORY_GW_MODELS"].split(",") if m.split("/",1)[0] in provs]
+print(",".join(ms))')"
+  fi
+  [[ -z "$_gw_models" ]] && _gw_models="$(gw_default_models "$_gw_provs")"
+  export FACTORY_GATEWAY_PROVIDERS="$_gw_provs" FACTORY_GATEWAY_MODELS="$_gw_models"
+  local _gw_src="registro persistido"
+  [[ -n "${_derived:-}" ]] || _gw_src="defaults del launcher (registro sin filas gateway utilizables)"
   cmd_gateway_start "$state" >/dev/null
   local port; port="$(cat "$state/gateway.port")"
   if [[ -n "${FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL:-}" ]]; then
@@ -320,28 +496,24 @@ cmd_start() {
   # activación, `start` (gesto expreso del operador) lo activa con el perfil
   # FACTORY_ACTIVATION_PROFILE (def. economic: perfil predeterminado del propietario). Si fue DESACTIVADO antes, se
   # respeta la desactivación: reactivar es un gesto separado (activate).
-  local _ast; _ast="$(FACTORY_NATIVE_STATE_DIR="$state" node "$DIST/factory/runtime/project-activation.mjs" status --project "$project" 2>/dev/null || true)"
   if [[ "$(printf '%s' "$_ast" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("none" if d.get("activation") is None else ("active" if d.get("activated") else "inactive_declared"))' 2>/dev/null || echo none)" == "none" ]]; then
     local _prof="${FACTORY_ACTIVATION_PROFILE:-economic}"
     FACTORY_NATIVE_STATE_DIR="$state" node "$DIST/factory/runtime/project-activation.mjs" activate --project "$project" --profile "$_prof" >/dev/null \
-      && info "proyecto activado por primera vez (perfil $_prof)" || info "AVISO: no se pudo auto-activar; usa factory-claude activate"
+      && { info "proyecto activado por primera vez (perfil $_prof)"; _prof_eff="$_prof"; } || info "AVISO: no se pudo auto-activar; usa factory-claude activate"
   elif [[ "$(printf '%s' "$_ast" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("1" if d.get("activated") else "0")' 2>/dev/null || echo 0)" != "1" ]]; then
     info "AVISO: el proyecto está DESACTIVADO (decisión previa conservada); la fábrica no regirá esta sesión salvo orden "/factory:activate"."
   fi
   cd "$project"
-  # Coordinador autorizado DISPONIBLE (§5): Go (si su cuota/sondeo responde)
-  # → OpenRouter Ember Free → LM Studio local. La elección usa --settings
-  # por proceso (la configuración global no se toca) y queda anunciada. Sin
-  # migración de sesión activa: si el coordinador elegido difiere del de una
-  # sesión previa, el contexto se recupera por SessionStart en la sesión nueva.
-  pick_coordinator_settings "$state"
-  # Nunca cargar dos copias del plugin: si está instalado oficialmente, la
-  # sesión lo usa a él (sin --plugin-dir); si no, se inyecta el artefacto.
+  # §4 resumen previo a la sesión (una sola copia del plugin: si está
+  # instalado oficialmente se usa él sin --plugin-dir; si no, el artefacto).
+  info "start: proyecto=$project perfil efectivo=$_prof_eff coordinador=$COORD_KIND (--settings $COORD_FILE) gateway=http://127.0.0.1:$port providers=$_gw_provs models=$_gw_models (fuente: $_gw_src)"
+  local rc=0
   if [[ "${FACTORY_CLAUDE_USE_INSTALLED:-}" == "1" ]] || plugin_is_installed; then
-    exec claude --settings "$COORD_FILE"
+    run_claude_session --settings "$COORD_FILE" || rc=$?
   else
-    exec claude --plugin-dir "$DIST/factory" --settings "$COORD_FILE"
+    run_claude_session --plugin-dir "$DIST/factory" --settings "$COORD_FILE" || rc=$?
   fi
+  exit "$rc"
 }
 
 cmd_config() {

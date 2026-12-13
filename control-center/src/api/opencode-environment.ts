@@ -1,7 +1,7 @@
 import { delimiter, dirname, join, resolve } from "node:path";
 import { lstatSync, realpathSync, accessSync, constants } from "node:fs";
 import { homedir } from "node:os";
-import { mkdir, lstat, realpath, chmod } from "node:fs/promises";
+import { mkdir, lstat, realpath, chmod, readFile, writeFile } from "node:fs/promises";
 
 /** Keep Node, OpenCode and the user's toolchain available to shell subprocesses. */
 export function buildOpenCodeChildPath(
@@ -62,6 +62,43 @@ export async function prepareFactoryOpenCodeEnvironment(stateRoot: string): Prom
         (typeof process.getuid === "function" && info.uid !== process.getuid())))
       throw new Error("Base aislada de OpenCode no segura: " + path);
     if (info) await chmod(path, 0o600);
+  }
+  // Cierre contingencias §2: aprovisionar en el perfil aislado SOLO las
+  // entradas de autenticación del ejecutor (formato oficial de OpenCode:
+  // auth.json) de los proveedores en la lista permitida por el operador
+  // (FACTORY_OPENCODE_AUTH_PROVIDERS; defecto: rutas ejecutoras verificadas
+  // opencode-go/opencode + openrouter). Se copian desde el almacén de
+  // autenticación del anfitrión del mismo usuario; los valores jamás se
+  // registran, devuelven ni exponen en eventos. Sin almacén anfitrión, el
+  // aprovisionamiento es un no-op honesto (el ejecutor fallará por candidato
+  // y la contingencia FAMR avanzará). Archivo de perfil 0600.
+  {
+    const allow = new Set((process.env.FACTORY_OPENCODE_AUTH_PROVIDERS ?? "opencode-go,opencode,openrouter")
+      .split(",").map((s) => s.trim()).filter(Boolean));
+    if (allow.size) {
+      const hostData = process.env.XDG_DATA_HOME && process.env.XDG_DATA_HOME !== env.XDG_DATA_HOME
+        ? process.env.XDG_DATA_HOME : join(homedir(), ".local", "share");
+      const hostAuthPath = join(hostData, "opencode", "auth.json");
+      const profileAuthPath = join(root, "data", "opencode", "auth.json");
+      try {
+        const hostAuth: unknown = JSON.parse(await readFile(hostAuthPath, "utf8"));
+        if (hostAuth && typeof hostAuth === "object" && !Array.isArray(hostAuth)) {
+          const picked: Record<string, unknown> = {};
+          for (const [provider, entry] of Object.entries(hostAuth as Record<string, unknown>)) {
+            if (allow.has(provider) && entry && typeof entry === "object") picked[provider] = entry;
+          }
+          if (Object.keys(picked).length) {
+            let existing: Record<string, unknown> = {};
+            try {
+              const parsed: unknown = JSON.parse(await readFile(profileAuthPath, "utf8"));
+              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) existing = parsed as Record<string, unknown>;
+            } catch { existing = {}; }
+            await writeFile(profileAuthPath, JSON.stringify({ ...existing, ...picked }), { mode: 0o600 });
+            await chmod(profileAuthPath, 0o600);
+          }
+        }
+      } catch { /* sin almacén anfitrión legible: no-op (sin valores en registros) */ }
+    }
   }
   return env;
 }
