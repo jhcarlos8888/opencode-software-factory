@@ -525,6 +525,57 @@ class Pilot(unittest.TestCase):
             self.assertEqual(remBody["focusedStatus"],"evidence_ready")
             self.assertEqual(remBody["remediationState"],"verified_fixed")
             self.assertEqual(remBody["receipts"],2)
+    def test_audit_resume_and_certifier_unknown_consumption(self):
+        # Misión VII §1/§2: reanudación controlada de un run incompleto (sin
+        # reiniciar) + criterio de certificación consumo_conocido_completo.
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        with tempfile.TemporaryDirectory() as d:
+            fixture=os.path.join(d,"proj")
+            os.makedirs(os.path.join(fixture,"src","api")); os.makedirs(os.path.join(fixture,"src","lib"))
+            pathlib.Path(fixture,"src","api","handler.ts").write_text("export const handle = () => 1;\n")
+            pathlib.Path(fixture,"src","api","util.ts").write_text("export const util = () => 2;\n")
+            pathlib.Path(fixture,"src","lib","index.ts").write_text("export const lib = () => 3;\n")
+            pathlib.Path(fixture,"README.md").write_text("readme\n")
+            env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_AUDIT_REAL="1",FACTORY_NATIVE_AUDIT_BUDGET_TOKENS="1000000",FACTORY_NATIVE_AUDIT_REAL_BINARY=mock,FACTORY_NATIVE_AUDIT_INVOCATION_TIMEOUT_MS="30000")
+            rpc("audit.mjs",[tool(1,"audit_status",{})],fixture,env)
+            db=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
+            db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES ('reviewer','claude','anthropic/claude-sonnet-4-5','read-only','manual',1,datetime('now'))")
+            for agent in ("architect","build","implementer","tester","reverse","cloud-arbiter"):
+                db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES (?,'opencode','opencode-go/deepseek-v4.1-flash','read-only','manual',1,datetime('now'))",(agent,))
+            db.commit(); db.close()
+            # Segmento 1: presupuesto ridículo -> incompleto, jamás "complete" fingido
+            env_tiny=dict(env,FACTORY_NATIVE_AUDIT_BUDGET_TOKENS="10")
+            r1=rpc("audit.mjs",[tool(1,"audit_run_real",{"profile":"quick","scopePaths":["src/api","src/lib"]})],fixture,env_tiny)
+            first=body(r1[0]); run_id=first["runId"]
+            self.assertEqual(first["status"],"incomplete",str(first)[:500])
+            # Negativas de reanudación (fail-closed, sin invocar nada)
+            bad_profile=rpc("audit.mjs",[tool(1,"audit_run_real",{"profile":"deep","resumeRunId":run_id})],fixture,env)
+            self.assertTrue(bad_profile[0]["result"]["isError"]); self.assertIn("resume_profile_changed",bad_profile[0]["result"]["content"][0]["text"])
+            missing=rpc("audit.mjs",[tool(1,"audit_run_real",{"profile":"quick","resumeRunId":"contract-00000000-0000-0000-0000-000000000000"})],fixture,env)
+            self.assertTrue(missing[0]["result"]["isError"]); self.assertIn("resume_run_missing",missing[0]["result"]["content"][0]["text"])
+            # Segmento 2: reanuda el MISMO runId con presupuesto suficiente, sin scopePaths
+            r2=rpc("audit.mjs",[tool(1,"audit_run_real",{"profile":"quick","resumeRunId":run_id})],fixture,env)
+            second=body(r2[0])
+            self.assertEqual(second.get("resumedFrom"),run_id,str(second)[:600])
+            self.assertEqual(second["runId"],run_id)
+            self.assertIn("seedTokensUsed",second)
+            self.assertEqual(second["status"],"complete",str(second)[:600])
+            # Reanudar un run ya completo: rechazado
+            again=rpc("audit.mjs",[tool(1,"audit_run_real",{"profile":"quick","resumeRunId":run_id})],fixture,env)
+            self.assertTrue(again[0]["result"]["isError"]); self.assertIn("resume_not_incomplete",again[0]["result"]["content"][0]["text"])
+            # §2: el certificador evalúa identidad EFECTIVA y consumo conocido completo
+            cert=rpc("audit.mjs",[tool(1,"evaluate_certification",{"runId":run_id})],fixture,env)
+            certBody=body(cert[0])
+            checks={c["criterion"]:c["pass"] for c in certBody["checks"]}
+            self.assertIn("consumo_conocido_completo",checks)
+            self.assertIn("identidad_invocaciones",checks)
+            # Coherencia §2: el criterio pasa SOLO si artefacto declara 0 turnos
+            # desconocidos Y el detalle reconcilia 0 settled_unknown del hilo.
+            artifact=json.loads(pathlib.Path(d,"security-audits",run_id,"native-execution-mode.json").read_text())
+            detail=[c["detail"] for c in certBody["checks"] if c["criterion"]=="consumo_conocido_completo"][0]
+            expected=(artifact.get("unknownUsageTurns")==0 and "reservas settled_unknown=0" in detail)
+            self.assertEqual(checks["consumo_conocido_completo"],expected,detail)
+
     def test_remediation_cycle(self):
         with tempfile.TemporaryDirectory() as d:
             env=dict(os.environ,FACTORY_STATE_DIR=d)
@@ -2827,6 +2878,48 @@ console.log(JSON.stringify(out));
         if r.returncode==0: self.assertTrue(json.loads(r.stdout)["mcpEntry"].endswith("@playwright/mcp/cli.js"))
         else: self.assertIn("no encontrado localmente",r.stderr)
 
+    def test_rea_lite_sandbox_failclosed_and_bwrap(self):
+        # Misión VII §5: máximo aislamiento efectivo compatible de REA-lite:
+        # bwrap opt-in fail-closed (sin estado/grant vigente NO hay ejecución).
+        rea_lite=PLUGIN/"runtime"/"rea-lite.mjs"
+        self.assertTrue(rea_lite.is_file())
+        self.assertTrue(pathlib.Path("/usr/bin/bwrap").is_file())
+        with tempfile.TemporaryDirectory() as td:
+            root=pathlib.Path(td); proj=root/"proj"; (proj/"app").mkdir(parents=True)
+            (proj/"app"/"app.js").write_text("console.log(1);\n"); (proj/"app"/"package.json").write_text('{"name":"fixture","main":"app.js"}\n')
+            fake=root/"fake-rea.mjs"
+            fake.write_text("#!/usr/bin/env node\nimport {writeFileSync} from 'node:fs';\nlet wrote=false;\ntry{writeFileSync('marker-sandbox.txt','x');wrote=true;}catch{}\nconsole.log(JSON.stringify({fake:true,wrote}));\n")
+            fake.chmod(0o755)
+            state=root/"state"; state.mkdir()
+            grants={"version":1,"grants":[{"id":"rea-test-1","projectPath":str(proj.resolve()),"access":"ro","network":"none","createdAt":"2026-01-01T00:00:00.000Z","expiresAt":"2099-01-01T00:00:00.000Z","revoked":False}]}
+            (state/"sandbox-grants.json").write_text(json.dumps(grants))
+            def run_rea(extra_env):
+                env=dict(os.environ); env["FACTORY_REA_PROJECT_ROOT"]=str(proj); env["FACTORY_REA_EXECUTABLE"]=str(fake); env.pop("FACTORY_NATIVE_STATE_DIR",None); env.pop("FACTORY_REA_SANDBOX",None); env.update(extra_env)
+                proc=subprocess.Popen(["node",str(rea_lite)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=env,cwd=str(proj))
+                try:
+                    proc.stdin.write(json.dumps({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})+"\n"); proc.stdin.flush(); proc.stdout.readline()
+                    proc.stdin.write(json.dumps({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rea_analyze_javascript","arguments":{"input_path":"app"}}})+"\n"); proc.stdin.flush()
+                    return json.loads(json.loads(proc.stdout.readline())["result"]["content"][0]["text"])
+                finally:
+                    proc.terminate()
+                    try: proc.wait(timeout=10)
+                    except Exception: proc.kill(); proc.wait(timeout=10)
+                    for _f in (proc.stdin,proc.stdout,proc.stderr):
+                        try: _f.close()
+                        except Exception: pass
+            # 1) Sandbox pedido SIN estado/grant: fail-closed, el fake jamás corre
+            ev=run_rea({"FACTORY_REA_SANDBOX":"1"})
+            self.assertTrue(ev["isError"] if "isError" in ev else ev.get("exitCode")!=0, str(ev)[:400])
+            self.assertIn("FACTORY_NATIVE_STATE_DIR", ev.get("stderr") or "")
+            self.assertFalse((proj/"marker-sandbox.txt").exists())
+            # 2) Con grant ro vigente: corre bajo bwrap; el proyecto es READ-ONLY dentro
+            ev=run_rea({"FACTORY_REA_SANDBOX":"1","FACTORY_NATIVE_STATE_DIR":str(state)})
+            self.assertTrue(ev.get("sandboxed"), str(ev)[:600])
+            self.assertEqual(ev["exitCode"],0,str(ev)[:600])
+            self.assertEqual(ev["output"].get("fake"),True)
+            self.assertFalse(ev["output"].get("wrote"), "el bind ro debe impedir escribir el proyecto dentro del sandbox")
+            self.assertFalse((proj/"marker-sandbox.txt").exists())
+
     def test_lmstudio_probe_server_off(self):
         # Misión V §3: con el servidor apagado el sondeo falla cerrado (rc=2) con acción humana; jamás arranca ni reintenta.
         script=str(ROOT.parent/"scripts"/"lmstudio-probe.py")
@@ -2845,8 +2938,8 @@ console.log(JSON.stringify(out));
             drv.write_text(DRIVER.replace("ADAPTER_PATH",json.dumps(adapter)))
             r=subprocess.run(["node",str(drv)],capture_output=True,text=True,timeout=120)
             self.assertEqual(r.returncode,0,r.stdout+r.stderr)
-            self.assertIn("TOTAL pass=9 fail=0",r.stdout)
+            self.assertIn("TOTAL pass=10 fail=0",r.stdout)
 
-DRIVER='import {collectSdkMessages, createSdkCollector} from ADAPTER_PATH;\nconst FINAL=\'{"candidates":[]}\';\nconst asst=(t)=>({type:"assistant",session_id:"s",message:{model:"m1",content:t?[{type:"text",text:t}]:[]}});\nconst ok=(extra={})=>({type:"result",subtype:"success",is_error:false,session_id:"s",result:FINAL,stop_reason:"end_turn",usage:{input_tokens:10,output_tokens:5},...extra});\nasync function* g(evts){for(const e of evts)yield e;}\nlet pass=0,fail=0;\nconst chk=(name,cond)=>{cond?pass++:fail++;console.log((cond?"PASS":"FAIL"),name);};\n// éxito con narración previa\nlet c=await collectSdkMessages(g([asst("narro"),asst(FINAL),ok()]));\nchk("éxito: text==result final",c.text===FINAL);\nchk("éxito: transcript conserva narración",c.transcriptText==="narro"+FINAL);\nchk("éxito: identidad observada",c.observedModelId==="m1"&&c.observedModelIds.includes("m1"));\n// sin terminal -> error\ntry{await collectSdkMessages(g([asst(FINAL)]));chk("sin terminal: throws",false);}catch(e){chk("sin terminal: throws sdk_terminal_missing",String(e.message).includes("sdk_terminal_missing"));}\n// truncado max_tokens (terminal con stop_reason)\ntry{await collectSdkMessages(g([asst(FINAL),ok({stop_reason:"max_tokens"})]));chk("truncado: throws",false);}catch(e){chk("truncado: throws sdk_truncated",String(e.message).includes("sdk_truncated"));}\n// error tipado\ntry{await collectSdkMessages(g([asst(FINAL),{type:"result",subtype:"error_during_execution",is_error:true,result:"boom"}]));chk("error: throws",false);}catch(e){chk("error: sdk_result_not_success",String(e.message).includes("sdk_result_not_success"));}\n// result no-string pese a success\ntry{await collectSdkMessages(g([asst(FINAL),{type:"result",subtype:"success",is_error:false,session_id:"s",result:123,usage:{}}]));chk("result no-string: throws",false);}catch(e){chk("result no-string: sdk_result_missing",String(e.message).includes("sdk_result_missing"));}\n// is_error true con subtype success\ntry{await collectSdkMessages(g([asst(FINAL),ok({is_error:true})]));chk("is_error: throws",false);}catch(e){chk("is_error: sdk_result_not_success",String(e.message).includes("sdk_result_not_success"));}\n// colector incremental: push parcial no entrega hasta finish\nconst col=createSdkCollector(); col.push(asst("x"));\ntry{col.finish();chk("finish prematuro: throws",false);}catch(e){chk("finish prematuro: throws",true);}\nconsole.log(`TOTAL pass=${pass} fail=${fail}`);\nprocess.exit(fail?1:0);\n'
+DRIVER='import {collectSdkMessages, createSdkCollector} from ADAPTER_PATH;\nconst FINAL=\'{"candidates":[]}\';\nconst asst=(t)=>({type:"assistant",session_id:"s",message:{model:"m1",content:t?[{type:"text",text:t}]:[]}});\nconst ok=(extra={})=>({type:"result",subtype:"success",is_error:false,session_id:"s",result:FINAL,stop_reason:"end_turn",usage:{input_tokens:10,output_tokens:5},...extra});\nasync function* g(evts){for(const e of evts)yield e;}\nlet pass=0,fail=0;\nconst chk=(name,cond)=>{cond?pass++:fail++;console.log((cond?"PASS":"FAIL"),name);};\n// éxito con narración previa\nlet c=await collectSdkMessages(g([asst("narro"),asst(FINAL),ok()]));\nchk("éxito: text==result final",c.text===FINAL);\nchk("éxito: transcript conserva narración",c.transcriptText==="narro"+FINAL);\nchk("éxito: identidad observada",c.observedModelId==="m1"&&c.observedModelIds.includes("m1"));\n// sin terminal -> error\ntry{await collectSdkMessages(g([asst(FINAL)]));chk("sin terminal: throws",false);}catch(e){chk("sin terminal: throws sdk_terminal_missing",String(e.message).includes("sdk_terminal_missing"));}\n// truncado max_tokens (terminal con stop_reason)\ntry{await collectSdkMessages(g([asst(FINAL),ok({stop_reason:"max_tokens"})]));chk("truncado: throws",false);}catch(e){chk("truncado: throws sdk_truncated",String(e.message).includes("sdk_truncated"));}\n// error tipado\ntry{await collectSdkMessages(g([asst(FINAL),{type:"result",subtype:"error_during_execution",is_error:true,result:"boom"}]));chk("error: throws",false);}catch(e){chk("error: sdk_result_not_success",String(e.message).includes("sdk_result_not_success"));}\n// result no-string pese a success\ntry{await collectSdkMessages(g([asst(FINAL),{type:"result",subtype:"success",is_error:false,session_id:"s",result:123,usage:{}}]));chk("result no-string: throws",false);}catch(e){chk("result no-string: sdk_result_missing",String(e.message).includes("sdk_result_missing"));}\n// is_error true con subtype success\ntry{await collectSdkMessages(g([asst(FINAL),ok({is_error:true})]));chk("is_error: throws",false);}catch(e){chk("is_error: sdk_result_not_success",String(e.message).includes("sdk_result_not_success"));}\n// colector incremental: push parcial no entrega hasta finish\nconst col=createSdkCollector(); col.push(asst("x"));\ntry{col.finish();chk("finish prematuro: throws",false);}catch(e){chk("finish prematuro: throws",true);}\n// Misión VII §6: structured_output del terminal se expone tal cual, sin sustituir a text\nlet c2=await collectSdkMessages(g([asst("narro"),ok({structured_output:{candidates:[]}})]));\nchk("structured_output expuesto sin sustituir text", c2.text===FINAL && JSON.stringify(c2.structuredOutput)===\'{\"candidates\":[]}\');\nconsole.log(`TOTAL pass=${pass} fail=${fail}`);\nprocess.exit(fail?1:0);\n'
 
 if __name__=="__main__": unittest.main()
