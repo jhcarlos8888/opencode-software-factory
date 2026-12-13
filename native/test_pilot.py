@@ -3794,6 +3794,64 @@ console.log(JSON.stringify(out));
             self.assertTrue(st["activated"]); self.assertEqual(st["activation"]["profile"],"balanced")
 
 
+
+    def test_rc8_coordinator_lmstudio_fixture(self):
+        # RC8 §1: el launcher ofrece el coordinador en LM Studio por --settings
+        # de proceso (configuración global intacta), sin gateway ni credenciales
+        # globales; las capas (coordinador/subagentes/asignaciones) no se mezclan.
+        repo=ROOT.parent; launcher=str(repo/"scripts"/"factory-claude.sh")
+        with tempfile.TemporaryDirectory() as d:
+            home=os.path.join(d,"home"); os.makedirs(home)
+            fbin=os.path.join(d,"fakebin"); os.makedirs(fbin)
+            log=os.path.join(d,"claude.log")
+            fake=os.path.join(fbin,"claude")
+            pathlib.Path(fake).write_text("#!/usr/bin/env bash\necho \"ARGS=$*\" >> \"$FAKE_CLAUDE_LOG\"\nexit 0\n")
+            os.chmod(fake,0o755)
+            state=os.path.join(d,"state"); os.makedirs(state); proj=os.path.join(d,"proj"); os.makedirs(proj)
+            env=dict(os.environ,HOME=home,PATH=fbin+":"+os.environ["PATH"],FACTORY_NATIVE_STATE_DIR=state,FAKE_CLAUDE_LOG=log)
+            env.pop("FACTORY_STATE_DIR",None); env.pop("CLAUDE_PLUGIN_DATA",None)
+            r=subprocess.run([launcher,"coordinator","lmstudio",proj,"--","-p","hola"],cwd="/",env=env,capture_output=True,text=True,timeout=60)
+            self.assertEqual(r.returncode,0,r.stderr+r.stdout)
+            self.assertIn("configuración global de Claude Code NO se toca",r.stdout)
+            args_line=[l for l in pathlib.Path(log).read_text().splitlines() if "coordinator-lmstudio-settings.json" in l][0]
+            self.assertIn("--settings",args_line); self.assertIn("-p hola",args_line)
+            sett=json.loads(pathlib.Path(state,"coordinator-lmstudio-settings.json").read_text())
+            envb=sett["env"]
+            self.assertEqual(envb["ANTHROPIC_BASE_URL"],"http://127.0.0.1:1234")
+            for k in ("ANTHROPIC_MODEL","ANTHROPIC_DEFAULT_OPUS_MODEL","ANTHROPIC_DEFAULT_SONNET_MODEL","ANTHROPIC_DEFAULT_HAIKU_MODEL","CLAUDE_CODE_SUBAGENT_MODEL"):
+                self.assertEqual(envb[k],"qwen3-coder-30b-a3b-instruct-q4km-autoround",k)
+            self.assertFalse(os.path.exists(os.path.join(home,".claude","settings.json")))
+
+    def test_rc8_gateway_config_fingerprint(self):
+        # RC8 §3: un gateway en marcha con otra configuración NO se reutiliza en
+        # silencio (error con instrucción de parada); stop limpia la huella.
+        repo=ROOT.parent; launcher=str(repo/"scripts"/"factory-claude.sh")
+        with tempfile.TemporaryDirectory() as d:
+            home=os.path.join(d,"home"); os.makedirs(home)
+            state=os.path.join(d,"state"); os.makedirs(state)
+            env=dict(os.environ,HOME=home,FACTORY_NATIVE_STATE_DIR=state,FACTORY_SECRETS_FILE=os.path.join(d,"nope.env"))
+            env.pop("FACTORY_STATE_DIR",None); env.pop("CLAUDE_PLUGIN_DATA",None); env.pop("FACTORY_GATEWAY_PROVIDERS",None); env.pop("FACTORY_GATEWAY_MODELS",None)
+            def run(*a,extra_env=None):
+                e=dict(env); e.update(extra_env or {})
+                return subprocess.run([launcher,*a],env=e,capture_output=True,text=True,timeout=120)
+            try:
+                r=run("init"); self.assertEqual(r.returncode,0,(r.stdout+r.stderr)[-400:])
+                rpc("router.mjs",[msg(1,"initialize"),tool(2,"router_status",{})],d,env)
+                r=run("gateway","start"); self.assertEqual(r.returncode,0,(r.stdout+r.stderr)[-400:])
+                cfg=pathlib.Path(state,"gateway-config.json"); self.assertTrue(cfg.is_file())
+                fp1=json.loads(cfg.read_text())["fingerprint"]; self.assertEqual(len(fp1),64)
+                r=run("gateway","start"); self.assertEqual(r.returncode,0,r.stderr); self.assertIn("MISMA configuración",r.stdout)
+                r=run("gateway","start",extra_env={"FACTORY_GATEWAY_PROVIDERS":"lmstudio"})
+                self.assertNotEqual(r.returncode,0); self.assertIn("OTRA configuración",r.stderr+r.stdout)
+                r=run("gateway","stop"); self.assertEqual(r.returncode,0,r.stderr); self.assertFalse(cfg.exists())
+                r=run("gateway","start",extra_env={"FACTORY_GATEWAY_PROVIDERS":"lmstudio"})
+                self.assertEqual(r.returncode,0,(r.stdout+r.stderr)[-400:])
+                self.assertIn('"lmstudio"',r.stdout)
+                fp2=json.loads(cfg.read_text())["fingerprint"]; self.assertNotEqual(fp1,fp2)
+            finally:
+                run("gateway","stop")
+
+
 DRIVER='import {collectSdkMessages, createSdkCollector} from ADAPTER_PATH;\nconst FINAL=\'{"candidates":[]}\';\nconst asst=(t)=>({type:"assistant",session_id:"s",message:{model:"m1",content:t?[{type:"text",text:t}]:[]}});\nconst ok=(extra={})=>({type:"result",subtype:"success",is_error:false,session_id:"s",result:FINAL,stop_reason:"end_turn",usage:{input_tokens:10,output_tokens:5},...extra});\nasync function* g(evts){for(const e of evts)yield e;}\nlet pass=0,fail=0;\nconst chk=(name,cond)=>{cond?pass++:fail++;console.log((cond?"PASS":"FAIL"),name);};\n// éxito con narración previa\nlet c=await collectSdkMessages(g([asst("narro"),asst(FINAL),ok()]));\nchk("éxito: text==result final",c.text===FINAL);\nchk("éxito: transcript conserva narración",c.transcriptText==="narro"+FINAL);\nchk("éxito: identidad observada",c.observedModelId==="m1"&&c.observedModelIds.includes("m1"));\n// sin terminal -> error\ntry{await collectSdkMessages(g([asst(FINAL)]));chk("sin terminal: throws",false);}catch(e){chk("sin terminal: throws sdk_terminal_missing",String(e.message).includes("sdk_terminal_missing"));}\n// truncado max_tokens (terminal con stop_reason)\ntry{await collectSdkMessages(g([asst(FINAL),ok({stop_reason:"max_tokens"})]));chk("truncado: throws",false);}catch(e){chk("truncado: throws sdk_truncated",String(e.message).includes("sdk_truncated"));}\n// error tipado\ntry{await collectSdkMessages(g([asst(FINAL),{type:"result",subtype:"error_during_execution",is_error:true,result:"boom"}]));chk("error: throws",false);}catch(e){chk("error: sdk_result_not_success",String(e.message).includes("sdk_result_not_success"));}\n// result no-string pese a success\ntry{await collectSdkMessages(g([asst(FINAL),{type:"result",subtype:"success",is_error:false,session_id:"s",result:123,usage:{}}]));chk("result no-string: throws",false);}catch(e){chk("result no-string: sdk_result_missing",String(e.message).includes("sdk_result_missing"));}\n// is_error true con subtype success\ntry{await collectSdkMessages(g([asst(FINAL),ok({is_error:true})]));chk("is_error: throws",false);}catch(e){chk("is_error: sdk_result_not_success",String(e.message).includes("sdk_result_not_success"));}\n// colector incremental: push parcial no entrega hasta finish\nconst col=createSdkCollector(); col.push(asst("x"));\ntry{col.finish();chk("finish prematuro: throws",false);}catch(e){chk("finish prematuro: throws",true);}\n// Misión VII §6: structured_output del terminal se expone tal cual, sin sustituir a text\nlet c2=await collectSdkMessages(g([asst("narro"),ok({structured_output:{candidates:[]}})]));\nchk("structured_output expuesto sin sustituir text", c2.text===FINAL && JSON.stringify(c2.structuredOutput)===\'{\"candidates\":[]}\');\nconsole.log(`TOTAL pass=${pass} fail=${fail}`);\nprocess.exit(fail?1:0);\n'
 
 if __name__=="__main__": unittest.main()
