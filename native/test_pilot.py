@@ -652,6 +652,119 @@ class Pilot(unittest.TestCase):
             self.assertIn("reservas settled_unknown=1",checks2["consumo_conocido_completo"]["detail"])
             self.assertFalse(checks2["consumo_conocido_completo"]["pass"])
 
+    def test_missionIX_integral_synthetic_acceptance(self):
+        # Misión IX §5: aceptación sintética INTEGRAL de extremo a extremo:
+        # preflight autoritativo → ejecución persistida → parcial por
+        # presupuesto → negativas fail-closed (fuente cambiada, presupuesto
+        # agotado) → reanudación → completitud → certificación determinista →
+        # remediación sintética → recertificación. Todo con el doble de
+        # contrato; jamás evidencia productiva.
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        with tempfile.TemporaryDirectory() as d:
+            fixture=os.path.join(d,"proj")
+            os.makedirs(os.path.join(fixture,"src","api")); os.makedirs(os.path.join(fixture,"src","lib"))
+            handler=os.path.join(fixture,"src","api","handler.ts")
+            pathlib.Path(handler).write_text("export const handle = () => 1;\n")
+            pathlib.Path(fixture,"src","api","util.ts").write_text("export const util = () => 2;\n")
+            pathlib.Path(fixture,"src","lib","index.ts").write_text("export const lib = () => 3;\n")
+            pathlib.Path(fixture,"README.md").write_text("readme\n")
+            env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_AUDIT_REAL="1",FACTORY_NATIVE_AUDIT_BUDGET_TOKENS="1000000",FACTORY_NATIVE_AUDIT_REAL_BINARY=mock,FACTORY_NATIVE_AUDIT_INVOCATION_TIMEOUT_MS="30000")
+            rpc("audit.mjs",[tool(1,"audit_status",{})],fixture,env)
+            dbp=os.path.join(d,"control-center","control-center.sqlite")
+            db=sqlite3.connect(dbp)
+            db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES ('reviewer','claude','anthropic/claude-sonnet-4-5','read-only','manual',1,datetime('now'))")
+            for agent in ("architect","build","implementer","tester","reverse","cloud-arbiter"):
+                db.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES (?,'opencode','opencode-go/deepseek-v4.1-flash','read-only','manual',1,datetime('now'))",(agent,))
+            db.commit()
+            # Registro FAMR mínimo (sin tablas el guard cae a legacy del arnés
+            # y nada es denegable): proveedores/modelos elegibles reales.
+            db.execute("CREATE TABLE IF NOT EXISTS router_providers (provider_id TEXT PRIMARY KEY, harness TEXT NOT NULL DEFAULT 'opencode', display_name TEXT, kind TEXT NOT NULL, privacy TEXT NOT NULL DEFAULT 'cloud', connection_ref TEXT, enabled INTEGER NOT NULL DEFAULT 0, notes TEXT, updated_at TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS router_agent_prefs (agent_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS router_models (provider_id TEXT NOT NULL, model_id TEXT NOT NULL, exact_id TEXT NOT NULL, capabilities_json TEXT NOT NULL DEFAULT '{}', eligibility_json TEXT NOT NULL DEFAULT '{}', cost_class TEXT NOT NULL DEFAULT 'free', quota_kind TEXT, status TEXT NOT NULL DEFAULT 'enabled', cooldown_until TEXT, cost_input_per_1m REAL, cost_output_per_1m REAL, updated_at TEXT NOT NULL, PRIMARY KEY (provider_id, model_id))")
+            db.execute("CREATE TABLE IF NOT EXISTS router_provider_cooldowns (provider_id TEXT NOT NULL, scope_key TEXT NOT NULL, cooldown_until TEXT NOT NULL, reason TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (provider_id, scope_key))")
+            db.execute("INSERT INTO router_providers VALUES ('opencode-go','opencode',NULL,'free','cloud','env:FAKE',1,NULL,'2026-01-01')")
+            db.execute("INSERT INTO router_providers VALUES ('anthropic','claude',NULL,'subscription','cloud','env:FAKE',1,NULL,'2026-01-01')")
+            db.execute("INSERT INTO router_models (provider_id,model_id,exact_id,cost_class,eligibility_json,updated_at) VALUES ('opencode-go','deepseek-v4.1-flash','opencode-go/deepseek-v4.1-flash','free','{\"toolsVerified\":true,\"priceVerifiedAt\":\"2026-12-01\"}','2026-01-01')")
+            db.execute("INSERT INTO router_models (provider_id,model_id,exact_id,cost_class,eligibility_json,updated_at) VALUES ('anthropic','claude-sonnet-4-5','anthropic/claude-sonnet-4-5','free','{\"toolsVerified\":true,\"priceVerifiedAt\":\"2026-12-01\"}','2026-01-01')")
+            db.commit()
+            # NEGATIVA §3: asignación DESHABILITADA jamás elegible
+            db.execute("UPDATE agent_assignments SET enabled=0 WHERE agent_id='tester'"); db.commit()
+            preoff=body(rpc("audit.mjs",[tool(1,"audit_preflight",{"profile":"quick"})],fixture,env)[0])
+            t=[x for x in preoff["specialists"] if x["agentId"]=="tester"][0]
+            self.assertFalse(t["enabled"]); self.assertFalse(t["eligible"]); self.assertFalse(preoff["allSpecialistsEligible"])
+            db.execute("UPDATE agent_assignments SET enabled=1 WHERE agent_id='tester'"); db.commit()
+            # NEGATIVA §3: modelo ficticio jamás elegible (guard lo niega)
+            db.execute("UPDATE agent_assignments SET model_id='noexistente/modelo-fantasma' WHERE agent_id='tester'"); db.commit()
+            prefake=body(rpc("audit.mjs",[tool(1,"audit_preflight",{"profile":"quick"})],fixture,env)[0])
+            t2=[x for x in prefake["specialists"] if x["agentId"]=="tester"][0]
+            self.assertTrue(t2["assigned"]); self.assertTrue(t2["enabled"]); self.assertFalse(t2["eligible"])
+            self.assertIn("no registrado",t2["blockReason"] or "")
+            self.assertFalse(prefake["allSpecialistsEligible"])
+            db.execute("UPDATE agent_assignments SET model_id='opencode-go/deepseek-v4.1-flash' WHERE agent_id='tester'"); db.commit(); db.close()
+            # Seg1: presupuesto para recon (4×1801) + un hunter; el segundo
+            # cazador excede el tope tras liquidar consumo conocido: parcial
+            # con ola iniciada (wavesStarted>=1) y sin consumo desconocido.
+            env_p=dict(env,FACTORY_NATIVE_AUDIT_BUDGET_TOKENS="10000")
+            r1=rpc("audit.mjs",[tool(1,"audit_run_real",{"profile":"quick","scopePaths":["src/api","src/lib"]})],fixture,env_p)
+            first=body(r1[0]); run_id=first["runId"]
+            self.assertEqual(first["status"],"incomplete",str(first)[:600])
+            run_dir=pathlib.Path(d,"security-audits",run_id)
+            # §1: identidad persistida por invocación — filas reales, ninguna
+            # en `running`, éxitos y fallos históricos conservados
+            db=sqlite3.connect(dbp)
+            rows=db.execute("SELECT outcome,COUNT(*) FROM security_audit_invocations WHERE run_id=? GROUP BY outcome",(run_id,)).fetchall()
+            byout=dict(rows)
+            self.assertEqual(byout.get("running",0),0,str(byout))
+            self.assertGreaterEqual(byout.get("succeeded",0),4,str(byout))
+            self.assertGreaterEqual(byout.get("failed",0),1,str(byout))
+            artifact1=json.loads((run_dir/"native-execution-mode.json").read_text())
+            self.assertIn("tokensByEngine",artifact1)
+            self.assertGreater(artifact1["tokensByEngine"]["opencode"],0,str(artifact1))
+            self.assertEqual(artifact1.get("unknownUsageTurns"),0,str(artifact1)[:400])
+            db.close()
+            # NEGATIVA: fuente cambiada tras el parcial → resume rechazado
+            pathlib.Path(handler).write_text("export const handle = () => 999;\n")
+            ch=rpc("audit.mjs",[tool(1,"audit_run_real",{"profile":"quick","resumeRunId":run_id})],fixture,env)
+            self.assertTrue(ch[0]["result"]["isError"]); self.assertIn("resume_source_changed",ch[0]["result"]["content"][0]["text"])
+            pathlib.Path(handler).write_text("export const handle = () => 1;\n")
+            # NEGATIVA: presupuesto de reanudación inferior a la semilla → rechazado sin invocar
+            env_low=dict(env,FACTORY_NATIVE_AUDIT_BUDGET_TOKENS="100")
+            low=rpc("audit.mjs",[tool(1,"audit_run_real",{"profile":"quick","resumeRunId":run_id})],fixture,env_low)
+            self.assertTrue(low[0]["result"]["isError"]); self.assertIn("resume_budget_exhausted_pre",low[0]["result"]["content"][0]["text"])
+            # Preflight con reanudación: ventana persistida y deadline legibles
+            preres=body(rpc("audit.mjs",[tool(1,"audit_preflight",{"profile":"quick","resumeRunId":run_id})],fixture,env)[0])
+            self.assertEqual(preres["resume"]["runId"],run_id,str(preres["resume"])[:300])
+            self.assertFalse(preres["resume"]["expired"])
+            # Seg2: reanuda el MISMO run; la ola quick continúa (IX §2) y
+            # ninguna unidad queda planned/deferred tras completar
+            r2=rpc("audit.mjs",[tool(1,"audit_run_real",{"profile":"quick","resumeRunId":run_id})],fixture,env)
+            second=body(r2[0]); self.assertEqual(second["runId"],run_id)
+            self.assertEqual(second["status"],"complete",str(second)[:600])
+            db=sqlite3.connect(dbp)
+            statuses={r[0] for r in db.execute("SELECT DISTINCT status FROM security_audit_units WHERE run_id=?",(run_id,))}
+            self.assertTrue(statuses.isdisjoint({"planned","deferred","in_progress"}),str(statuses))
+            db.close()
+            # Certificación: bloquea SOLO por modalidad contrato (nunca PASS
+            # declarativo); la identidad persistida (§1) SÍ supera su criterio
+            cert=body(rpc("audit.mjs",[tool(1,"evaluate_certification",{"runId":run_id})],fixture,env)[0])
+            checks={c["criterion"]:c["pass"] for c in cert["checks"]}
+            self.assertEqual(cert["verdict"],"BLOQUEADO")
+            self.assertIn("modalidad_real_persistida",cert["failedCriteria"])
+            self.assertTrue(checks["identidad_invocaciones"])
+            self.assertNotIn("identidad_invocaciones",cert["failedCriteria"])
+            self.assertNotIn("consumo_conocido_completo",cert["failedCriteria"])
+            detail=[c["detail"] for c in cert["checks"] if c["criterion"]=="consumo_conocido_completo"][0]
+            self.assertIn("solicitudes gateway con consumo malformado desconocido=0",detail,detail)
+            budget_det=[c["detail"] for c in cert["checks"] if c["criterion"]=="presupuesto_dentro_del_tope"][0]
+            self.assertNotIn("presupuesto_dentro_del_tope",cert["failedCriteria"],budget_det)
+            # Remediar (sintético, doble de contrato) → revalidar: la
+            # recertificación conserva el mismo veredicto determinista
+            cycle=body(rpc("audit.mjs",[tool(1,"audit_remediation_cycle_simulated",{})],fixture,env)[0])
+            self.assertTrue(cycle["simulation"]); self.assertEqual(cycle["remediationState"],"verified_fixed")
+            cert2=body(rpc("audit.mjs",[tool(1,"evaluate_certification",{"runId":run_id})],fixture,env)[0])
+            self.assertEqual(cert2["verdict"],"BLOQUEADO")
+            self.assertEqual(cert2["failedCriteria"],cert["failedCriteria"])
+
     def test_remediation_cycle(self):
         with tempfile.TemporaryDirectory() as d:
             env=dict(os.environ,FACTORY_STATE_DIR=d)
