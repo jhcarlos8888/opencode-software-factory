@@ -1,6 +1,6 @@
 # Software Factory — Claude Native Edition (`native/`)
 
-Plugin `factory` para Claude Code (marketplace local `factory-local`, instalación `factory@factory-local`) más su runtime, builder y suite. Claude Code es el único coordinador; no hay segundo orquestador. Estado (2026-12-13, Misión VII): experimental **0.1.0-rc.3**, **sin certificación integral** (B contingencia y C auditoría/remediación bloqueados; ASE bloqueado) — ver la matriz del [README principal](../README.md) y los docs `19-mision-v.md`, `20-mision-vi.md` y `21-mision-vii.md` en `../docs/claude-native-factory/`.
+Plugin `factory` para Claude Code (marketplace local `factory-local`, instalación `factory@factory-local`) más su runtime, builder y suite. Claude Code es el único coordinador; no hay segundo orquestador. Estado (2026-12-13, Misión VIII): experimental **0.1.0-rc.4**, **sin certificación integral** (B contingencia y C auditoría/remediación bloqueados; ASE bloqueado) — ver la matriz del [README principal](../README.md) y los docs `19-mision-v.md`, `20-mision-vi.md` y `21-mision-vii.md` y `22-mision-viii.md` en `../docs/claude-native-factory/`.
 
 ## Qué hay aquí
 
@@ -14,7 +14,7 @@ Plugin `factory` para Claude Code (marketplace local `factory-local`, instalaci�
 
 - **Delegación Claude**: vía gateway FAMR loopback (`scripts/run-factory-gateway.sh` desde la raíz del repo) + credencial efímera con política + sandbox. Proveedor elegible verificado: OpenRouter gratuito. Groq deshabilitado (TPM free + auxiliares no reconciliables); NVIDIA no habilitado por términos.
 - **Delegación OpenCode auxiliar**: contrato aprobado, aceptación productiva pendiente.
-- **Auditoría real**: el adaptador entrega solo el `result` terminal auténtico del SDK (Misión VI: antes concatenaba narraciones y el parser descartaba JSON válidos). Intentos reales acotados produjeron hallazgos/cobertura parcial pero terminaron `incomplete` (presupuesto de validación, cooldown free tier, consumo desconocido puntual): **no certificada**, sin remediación. Un run `incomplete` puede reanudarse con `audit_run_real` + `resumeRunId` (mismo perfil/proyecto, consumo histórico sembrado, lock anti-duplicado). `FACTORY_AUDIT_DEBUG_LOG` es opt-in, 0600, con retención acotada, redacción y solo metadatos/hash (sin fragmentos crudos).
+- **Auditoría real**: el adaptador entrega solo el `result` terminal auténtico del SDK (Misión VI: antes concatenaba narraciones y el parser descartaba JSON válidos). Intentos reales acotados produjeron hallazgos/cobertura parcial pero terminaron `incomplete` (presupuesto de validación, cooldown free tier, consumo desconocido puntual): **no certificada**, sin remediación. Un run `incomplete` puede reanudarse con `audit_run_real` + `resumeRunId` (mismo perfil/proyecto, consumo histórico reconciliado por segmento, lock con propiedad verificable); `audit_preflight` diagnostica elegibilidad y ventana sin invocar. `FACTORY_AUDIT_DEBUG_LOG` es opt-in, 0600, con retención acotada, redacción y solo metadatos/hash (sin fragmentos crudos).
 - **LM Studio**: servidor apagado; `python3 ../scripts/lmstudio-probe.py` (desde la raíz) verifica la ruta cuando el operador lo inicie. Contingencia no certificada.
 
 ## Verificación

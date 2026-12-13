@@ -2,7 +2,7 @@
 
 Sistema local de ingeniería de software multiagente y multiproveedor que amplía Claude Code con planificación adaptativa, especialistas, herramientas MCP, permisos, persistencia, enrutamiento de modelos y verificación basada en evidencia.
 
-**Estado:** experimental **0.1.0-rc.3** (Misión VII, 2026-12-13), **no certificado integralmente**: la certificación por componentes deja B (contingencia multiproveedor) y C (auditoría/remediación) bloqueados —ver la matriz— y ASE permanece bloqueado hasta certificar el núcleo. La edición nativa funciona como plugin de Claude Code; el Control Center web y la instalación clásica de OpenCode se conservan como modalidades separadas y alternativa de continuidad ([README-legacy.md](README-legacy.md)).
+**Estado:** experimental **0.1.0-rc.4** (Misión VIII, 2026-12-13), **no certificado integralmente**: la certificación por componentes deja B (contingencia multiproveedor) y C (auditoría/remediación) bloqueados —ver la matriz— y ASE permanece bloqueado hasta certificar el núcleo. La edición nativa funciona como plugin de Claude Code; el Control Center web y la instalación clásica de OpenCode se conservan como modalidades separadas y alternativa de continuidad ([README-legacy.md](README-legacy.md)).
 
 | Identidad | Valor |
 | --- | --- |
@@ -38,7 +38,7 @@ Sistema local de ingeniería de software multiagente y multiproveedor que amplí
 
 La sesión principal de Claude Code conserva la coordinación. El plugin añade capacidades de ingeniería, no una segunda interfaz ni un coordinador redundante.
 
-Revisión del 13 de diciembre de 2026, tras la Misión VII (suite nativa **61/61**, aprovisionamiento **8/8**, validación estricta del plugin ×2, `npm run verify` PASS). Cada capacidad distingue su nivel de evidencia; las correcciones posteriores deben actualizar esta matriz:
+Revisión del 13 de diciembre de 2026, tras la Misión VIII (suite nativa **63/63**, aprovisionamiento **8/8**, validación estricta del plugin ×2, `npm run verify` PASS). Cada capacidad distingue su nivel de evidencia; las correcciones posteriores deben actualizar esta matriz:
 
 | Capacidad | Estado verificado |
 | --- | --- |
@@ -255,6 +255,8 @@ El manifiesto MCP es `native/plugin/.mcp.json`. Los servidores se empaquetan en 
 
 **Misión VII — Reanudación y cierre RC3 ([21-mision-vii.md](docs/claude-native-factory/21-mision-vii.md)):** (1) `audit_run_real` resucita con `resumeRunId` fail-closed (mismo run/perfil/proyecto, semilla de consumo histórica jamás perdida, lock anti-duplicado); (2) el certificador exige `consumo_conocido_completo` (cero turnos desconocidos y cero reservas `settled_unknown`) e identidad efectiva sin borrar fallos históricos; (3) reanudación real única de A6: mecanismo probado sin repetir invocaciones, pero `incomplete` por deadline persistido y consumo desconocido —**sin certificación**—; (4) LM Studio apagado (una comprobación, sin descargas) y OpenCode Go verificado por cliente sin inferencia ni autorización nueva; asignaciones intactas; (5) log de auditoría sin fragmentos crudos (hashes/metadatos, rechazo de symlink) y REA-lite bajo bwrap opt-in fail-closed; (6) errata de `structured_output` del documento 20 (el SDK 0.3.322 sí lo declara; se expone tal cual, jamás como `text`).
 
+**Misión VIII — Reconciliación definitiva ([22-mision-viii.md](docs/claude-native-factory/22-mision-viii.md)):** (1) P0 corregido: la reconciliación usa la relación persistida auditoría→segmento (snapshot `securityAuditGateway` + ledger `native-segments.json`), no el `thread_id` principal —las reservas consultadas por runId jamás reconciliaban—; consumo conocido/caché, desconocidas históricas exactas y pendientes por segmento; (2) procedencia por segmento con anti-ascenso contrato/simulación→real y criterio `procedencia_segmentos`; (3) lock de reanudación adquirido antes de las comprobaciones autoritativas, con robo solo ante propietario muerto demostrado; (4) ventana duración/invocaciones configurable desde el primer segmento (persistida, jamás extendida en silencio) y herramienta `audit_preflight`; (5) REA-lite bajo bwrap por defecto en el perfil del plugin, grant `ro` exigido y REA real verificado bajo aislamiento; (6) intento real acotado: modalidad/consumo/procedencia/presupuesto PASS reconciliados en 3 segmentos, pero **certificación NO alcanzada** (cobertura incompleta al reanudar e identidad de invocaciones sin filas del orquestador); LM Studio apagado y OpenCode Go sin autorización nueva.
+
 ## Flujo de trabajo
 
 Ejemplo de planificación y revisión (consultivo):
@@ -392,7 +394,7 @@ claude plugin validate native/dist --strict
 git diff --check
 ```
 
-Revisión de referencia (2026-12-13, Misión VI): **61/61** pruebas nativas (también con `-W error::ResourceWarning`), **8/8** de aprovisionamiento, dos validaciones estrictas PASS y `npm run verify` del backend en PASS (rc=0). El backend completo (`npm run verify`) es evidencia de la modalidad anterior, no aceptación productiva de la edición nativa. Actualiza estos números únicamente tras ejecutar la suite sobre el HEAD que se documenta. El README debe reflejar el estado real, no objetivos futuros.
+Revisión de referencia (2026-12-13, Misión VI): **63/63** pruebas nativas (también con `-W error::ResourceWarning`), **8/8** de aprovisionamiento, dos validaciones estrictas PASS y `npm run verify` del backend en PASS (rc=0). El backend completo (`npm run verify`) es evidencia de la modalidad anterior, no aceptación productiva de la edición nativa. Actualiza estos números únicamente tras ejecutar la suite sobre el HEAD que se documenta. El README debe reflejar el estado real, no objetivos futuros.
 
 Estructura: `native/` (plugin, runtime, builder y tests), `control-center/` (backend y UI histórica), `scripts/` (administración, provisioner e instalador clásico), `.opencode/` (agentes, skills y comandos clásicos), `docs/` (manuales, arquitectura y evidencia).
 
@@ -416,6 +418,7 @@ No es necesario desplegar, desinstalar ni migrar la base de datos del Control Ce
 - [Misión III adicional: paridad MCP Context7/Playwright/REA](docs/claude-native-factory/17-mision-iii-paridad-mcp.md)
 - [Misión IV: REA-lite, validación del Auditor, benchmark justo, rutas efectivas, contingencia LM Studio y auditoría real ejecutable](docs/claude-native-factory/18-mision-iv.md)
 - [Misión V: estabilización RC, precedencia crítica, contención canónica, rutas efectivas y sondeo LM Studio](docs/claude-native-factory/19-mision-v.md)
+- [Misión VIII: reconciliación por segmento (P0 `thread_id`), ledger de procedencia, lock con propiedad verificable, ventana configurable + `audit_preflight`, REA real bajo bwrap y RC4](docs/claude-native-factory/22-mision-viii.md)
 - [Misión VII: auditorías reanudables (`resumeRunId`), certificador con consumo conocido completo, REA-lite bajo bwrap opt-in, errata `structured_output` y RC3](docs/claude-native-factory/21-mision-vii.md)
 - [Misión VI: causa raíz del JSON (adaptador Claude), auditoría real acotada, REA-lite fail-closed y RC2](docs/claude-native-factory/20-mision-vi.md)
 - [Backlog de ingeniería adaptativa ASE](docs/claude-native-factory/06-backlog-ase.md)
