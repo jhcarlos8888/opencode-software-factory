@@ -448,6 +448,13 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
   // timeout, cancelación tras enviar, respuesta parcial, consumo ausente)
   // contamina la cadena a desconocido: jamás se asume consumo cero.
   let allProvenNoInference=true;
+  // RC6 cierre §2: un éxito posterior NO borra la incertidumbre de un
+  // intento ambiguo previo (429 con consumo desconocido). Si la cadena ya
+  // no es íntegramente probada, la respuesta se entrega pero la RESERVA se
+  // liquida settled_unknown: el consumo total jamás se declara conocido.
+  // Unificar con la reconciliación: gatewayCredentialUsage y el ledger de
+  // auditoría cuentan settled_unknown como desconocido siempre.
+  const settleOnSuccess=(usage:{inputTokens:number;outputTokens:number;[k:string]:unknown})=>{if(allProvenNoInference)settle(usage);else settle(null);};
   for(let idx=0;idx<chain.length;idx++){
    const exact=chain[idx];
    // D: cada alternativa (incl. fallbacks) respeta allowlist y rutas denegadas.
@@ -531,9 +538,9 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
      // Fase I §I.2: usage desconocido jamás equivale a 0 ante el cliente:
      // la petición se declara fallida (settled_unknown en el ledger).
      if(!vt){recordAttempt(decisionId,providerId,upstreamModel,"usage-unknown",502,undefined,{observedModel,identityKnown:true,usageKnown:false,fallbackIndex:idx});settle(null);anthropicError(res,502,"api_error","El proveedor omitió el consumo (usage): resultado no declarado conocido ni cero.");return;}
-     settle({...vt,...cacheNums(u as Record<string,unknown>)});
-     recordAttempt(decisionId,providerId,upstreamModel,"success",200,undefined,{observedModel,identityKnown:true,usageKnown:true,fallbackIndex:idx});
-     res.writeHead(200,{"content-type":"application/json","x-factory-usage-known":"true","x-factory-observed-model":observedModel});res.end(text);return;
+     settleOnSuccess({...vt,...cacheNums(u as Record<string,unknown>)});
+     recordAttempt(decisionId,providerId,upstreamModel,"success",200,undefined,{observedModel,identityKnown:true,usageKnown:true,priorAmbiguousConsumption:!allProvenNoInference,fallbackIndex:idx});
+     res.writeHead(200,{"content-type":"application/json","x-factory-usage-known":"true","x-factory-observed-model":observedModel,...(!allProvenNoInference?{"x-factory-prior-consumption-unknown":"true"}:{})});res.end(text);return;
     }
     // Fase I §I.1/I.2 (streaming Anthropic): se BUFFERIZA la respuesta
     // completa (acotada) y se valida identidad+usage ANTES de entregar un
@@ -568,9 +575,9 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
     }
     const vt=validUsageNums(inputTokensRaw,outputTokensRaw);
     if(!vt){recordAttempt(decisionId,providerId,upstreamModel,"usage-unknown",502,undefined,{observedModel,identityKnown:true,usageKnown:false,fallbackIndex:idx});settle(null);anthropicError(res,502,"api_error","El proveedor omitió el consumo (usage) en streaming: resultado no declarado conocido ni cero.");return;}
-    settle({...vt,...cacheExtra});
-    recordAttempt(decisionId,providerId,upstreamModel,"success",200,undefined,{observedModel,identityKnown:true,usageKnown:true,fallbackIndex:idx});
-    res.writeHead(200,{"content-type":"text/event-stream","cache-control":"no-cache","x-factory-usage-known":"true","x-factory-observed-model":observedModel});res.write(raw);res.end();return;
+    settleOnSuccess({...vt,...cacheExtra});
+    recordAttempt(decisionId,providerId,upstreamModel,"success",200,undefined,{observedModel,identityKnown:true,usageKnown:true,priorAmbiguousConsumption:!allProvenNoInference,fallbackIndex:idx});
+    res.writeHead(200,{"content-type":"text/event-stream","cache-control":"no-cache","x-factory-usage-known":"true","x-factory-observed-model":observedModel,...(!allProvenNoInference?{"x-factory-prior-consumption-unknown":"true"}:{})});res.write(raw);res.end();return;
    }
    if(!stream){
     let data:Record<string,unknown>;
@@ -589,9 +596,9 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
     if(!vt){recordAttempt(decisionId,providerId,upstreamModel,"usage-unknown",502,undefined,{observedModel,identityKnown:true,usageKnown:false,fallbackIndex:idx});settle(null);anthropicError(res,502,"api_error","El proveedor omitió el consumo (usage): resultado no declarado conocido ni cero.");return;}
     try{
      const {content,stopReason}=toAnthropicContent(choice);
-     settle({...vt});
-     recordAttempt(decisionId,providerId,upstreamModel,"success",200,undefined,{observedModel,identityKnown:true,usageKnown:true,fallbackIndex:idx});
-     res.writeHead(200,{"content-type":"application/json","x-factory-usage-known":"true","x-factory-observed-model":observedModel});
+     settleOnSuccess({...vt});
+     recordAttempt(decisionId,providerId,upstreamModel,"success",200,undefined,{observedModel,identityKnown:true,usageKnown:true,priorAmbiguousConsumption:!allProvenNoInference,fallbackIndex:idx});
+     res.writeHead(200,{"content-type":"application/json","x-factory-usage-known":"true","x-factory-observed-model":observedModel,...(!allProvenNoInference?{"x-factory-prior-consumption-unknown":"true"}:{})});
      res.end(JSON.stringify({id:"msg_"+Math.random().toString(36).slice(2,14),type:"message",role:"assistant",model:observedModel,content,stop_reason:stopReason,usage:{input_tokens:vt.inputTokens,output_tokens:vt.outputTokens}}));
     }catch{anthropicError(res,502,"api_error","Tool-call upstream inválido; no se inventa contenido ejecutable.");settle(null);}
     return;
@@ -644,8 +651,8 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
    }
    sendEv("message_delta",{type:"message_delta",delta:{stop_reason:stopReason},usage:{output_tokens:vtS.outputTokens,input_tokens:vtS.inputTokens}});
    sendEv("message_stop",{type:"message_stop"});
-   settle({...vtS});
-   recordAttempt(decisionId,providerId,upstreamModel,"success",200,undefined,{observedModel,identityKnown:true,usageKnown:true,fallbackIndex:idx});
+   settleOnSuccess({...vtS});
+   recordAttempt(decisionId,providerId,upstreamModel,"success",200,undefined,{observedModel,identityKnown:true,usageKnown:true,priorAmbiguousConsumption:!allProvenNoInference,fallbackIndex:idx});
    res.end();return;
   }
   // Misión X §2: cadena agotada. Con prueba suficiente de ausencia total de

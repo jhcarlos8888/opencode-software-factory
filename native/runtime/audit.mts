@@ -8,7 +8,7 @@ import {spawn,type ChildProcess} from "node:child_process";
 import {createServer as netServer,connect as netConnect} from "node:net";
 import {request as httpRequest} from "node:http";
 import {fileURLToPath} from "node:url";
-import {routerGuard,routerReserve,routerSettle,listFamrCandidates,issueGatewayCredential,revokeGatewayCredential,revokeGatewayCredentialsForRun,gatewayCredentialUsage,type GuardResult} from "./router-guard.mjs";
+import {routerGuard,routerReserve,routerSettle,listFamrCandidates,issueGatewayCredential,revokeGatewayCredential,revokeGatewayCredentialsForRun,gatewayCredentialUsage,gatewayCredentialDecisionLink,type GuardResult} from "./router-guard.mjs";
 import {sandboxEnabledFromEnv,activeSandboxGrant,buildSandboxCommand,appendSandboxReceipt,findBwrap,prepareSandboxExecutorRoot,buildSandboxEnv,sandboxServerBlockReason,sandboxGrantsPath,type SandboxGrant} from "./sandbox.mjs";
 import {runClaudeNative} from "./claude-adapter.mjs";
 import {runClaudeViaAdapter,validateLoopbackGatewayUrl,modelIdentityMatches} from "./claude-subprocess.mjs";
@@ -688,7 +688,17 @@ async function call(name:unknown,a:unknown){
        }
        if(tokensUsed+unknownReservedTokens>budgetTokens)throw Error("presupuesto_excedido: uso acumulado conservador "+(tokensUsed+unknownReservedTokens)+" tokens > tope autorizado "+budgetTokens);
        {const out=String(r.text??"");auditDebugLog(JSON.stringify({ts:new Date().toISOString(),agent:request.agentId,chars:out.length,sha256:createHash("sha256").update(out).digest("hex").slice(0,16),firstChar:out.charAt(0)||null,lastChar:out.charAt(out.length-1)||null}));}
-       finishInvocationRecord("succeeded",typeof r.sessionId==="string"?r.sessionId:null,null,typeof r.model==="string"&&r.model?r.model:null);return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:r.sessionId,handoffId:request.handoffId,status:"succeeded",output:r.text,startedAt,finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:null};
+       // RC6 cierre §1: la identidad efectiva persistida es la OBSERVADA
+       // normalizada (observedEffective vía effFor), jamás r.model — campo
+       // inexistente en ClaudeNativeResult/ClaudeSubprocessResult — ni el
+       // candidato autorizado sin observar. En modo gateway el guard corrió
+       // record:false: el enlace FAMR auténtico es la decisión+reserva que
+       // el gateway creó para la credencial efímera de ESTA invocación.
+       if(claudeGatewayMode&&invocationCredentialPrefix){
+        const linkedDecision=gatewayCredentialDecisionLink(famrDbPath,invocationCredentialPrefix,observedEffective);
+        if(linkedDecision!==null)invocationEvidence={model:observedEffective,decisionId:linkedDecision};
+       }
+       finishInvocationRecord("succeeded",typeof r.sessionId==="string"?r.sessionId:null,null,observedEffective);return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:r.sessionId,handoffId:request.handoffId,status:"succeeded",output:r.text,startedAt,finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:null};
       }catch(e){
        if(gatewayCredentialPrefix)revokeGatewayCredential(famrDbPath,gatewayCredentialPrefix);
        famrSettle(null);
@@ -696,6 +706,10 @@ async function call(name:unknown,a:unknown){
        // Misión IV §5: diagnóstico persistido opcional del fallo de invocación
        // (sin secretos: solo clase/tipo de error, jamás credenciales ni prompt).
        auditDebugLog(new Date().toISOString()+" agent="+request.agentId+" kind="+kind+" error="+String(e).slice(0,600));
+       if(claudeGatewayMode&&invocationCredentialPrefix){
+        const linkedDecision=gatewayCredentialDecisionLink(famrDbPath,invocationCredentialPrefix,effectiveModelId);
+        if(linkedDecision!==null)invocationEvidence={model:effectiveModelId,decisionId:linkedDecision};
+       }
        finishInvocationRecord(kind==="cancelled"?"cancelled":"failed",null,kind);return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:null,handoffId:request.handoffId,status:"failed",output:"",startedAt,finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:{kind,status:null}};
       }
      }
@@ -864,9 +878,9 @@ async function call(name:unknown,a:unknown){
   // lo que certifica es la cobertura verificada por las efectivas; los
   // fallos históricos jamás se borran y su consumo ambiguo bloquea vía
   // consumo_conocido_completo, no vía identidad.
-  let invocationIdentity:{count:number;succeeded:number;failed:number;running:number;allSucceededIdentified:boolean;effectiveMissing:number;danglingDecisions:number;engines:string[];models:string[]}|null=null;
+  let invocationIdentity:{count:number;succeeded:number;failed:number;running:number;allSucceededIdentified:boolean;effectiveMissing:number;danglingDecisions:number;missingLinks:number;invalidLinks:number;engines:string[];models:string[]}|null=null;
   try{
-   const rows=db.prepare("SELECT engine,model,outcome,effective_model,famr_decision_id FROM security_audit_invocations WHERE run_id = ?").all(runId) as Array<{engine:unknown;model:unknown;outcome:unknown;effective_model:unknown;famr_decision_id:unknown}>;
+   const rows=db.prepare("SELECT engine,model,outcome,agent_id,effective_model,famr_decision_id FROM security_audit_invocations WHERE run_id = ?").all(runId) as Array<{engine:unknown;model:unknown;outcome:unknown;agent_id:unknown;effective_model:unknown;famr_decision_id:unknown}>;
    const succ=rows.filter(r=>r.outcome==="succeeded");
    // Misión X §4: toda invocación efectiva exige identidad EFECTIVA observada
    // (no basta el modelo solicitado) y toda decisión FAMR registrada debe
@@ -885,7 +899,50 @@ async function call(name:unknown,a:unknown){
      }
     }catch{danglingDecisions=decisionIds.length;}
    }
-   invocationIdentity={count:rows.length,succeeded:succ.length,failed:rows.filter(r=>r.outcome==="failed").length,running:rows.filter(r=>r.outcome==="running").length,allSucceededIdentified:succ.length>0&&succ.every(r=>typeof r.engine==="string"&&typeof r.model==="string"&&r.engine&&r.model),effectiveMissing,danglingDecisions,engines:[...new Set(succ.map(r=>String(r.engine??"")))],models:[...new Set(succ.map(r=>String(r.effective_model??r.model??"")))]};
+   // RC6 cierre §1: distinguir enlace AUSENTE (succeeded sin decisión) de
+   // enlace INVÁLIDO (decisión inexistente, de otro agente/motor/hilo, sin
+   // reserva, o —en decisiones gateway— sin intento exitoso cuyo modelo
+   // observado normalice al efectivo). Que el id no sea nulo y exista no
+   // basta: la decisión debe ser la auténtica de esta invocación.
+   const missingLinks=succ.filter(r=>typeof r.famr_decision_id!=="number").length;
+   let invalidLinks=0;
+   {
+    const succIds=[...new Set(succ.map(r=>r.famr_decision_id).filter((v):v is number=>typeof v==="number"))];
+    if(succIds.length){
+     try{
+      const inList=succIds.map(()=>"?" ).join(",");
+      const decRows=db.prepare(`SELECT id,agent_id,thread_id,harness,snapshot_json FROM router_decisions WHERE id IN (${inList})`).all(...succIds) as Array<{id:number;agent_id:unknown;thread_id:unknown;harness:unknown;snapshot_json:unknown}>;
+      const decById=new Map(decRows.map(d=>[d.id,d]));
+      const reservedIds=new Set((db.prepare(`SELECT decision_id FROM router_budget_reservations WHERE decision_id IN (${inList})`).all(...succIds) as Array<{decision_id:number}>).map(r=>r.decision_id));
+      const segmentExecIds=new Set(readSegmentLedger(runId).records.map(r=>r.execId).filter((v):v is string=>typeof v==="string"&&!!v));
+      const successObsByDecision=new Map<number,string[]>();
+      try{
+       for(const a of db.prepare(`SELECT decision_id,consumption_json FROM router_attempts WHERE decision_id IN (${inList}) AND error_kind='success'`).all(...succIds) as Array<{decision_id:number;consumption_json:string|null}>){
+        const arr=successObsByDecision.get(a.decision_id)??[];successObsByDecision.set(a.decision_id,arr);
+        try{const cj=JSON.parse(a.consumption_json||"{}") as Record<string,unknown>;if(typeof cj.observedModel==="string")arr.push(cj.observedModel);if(Array.isArray(cj.observedModels))for(const o of cj.observedModels)if(typeof o==="string")arr.push(o as string);}catch{}
+       }
+      }catch{}
+      for(const r of succ){
+       const id=r.famr_decision_id;if(typeof id!=="number")continue;
+       const dec=decById.get(id);
+       if(!dec||dec.agent_id!==r.agent_id||dec.harness!==r.engine||!(dec.thread_id===runId||segmentExecIds.has(String(dec.thread_id??"")))||!reservedIds.has(id)){invalidLinks++;continue;}
+       let snap:Record<string,unknown>|null=null;try{snap=typeof dec.snapshot_json==="string"?JSON.parse(dec.snapshot_json) as Record<string,unknown>:null;}catch{}
+       const eff=typeof r.effective_model==="string"?r.effective_model:"";
+       const identity=snap&&typeof snap.identity==="object"&&snap.identity!==null?snap.identity as Record<string,unknown>:null;
+       const isGatewayDecision=!!identity&&typeof identity.credentialPrefix==="string"&&!!identity.credentialPrefix;
+       if(isGatewayDecision){
+        const slash=eff.indexOf("/");const bare=slash>0?eff.slice(slash+1):eff;
+        const obsOk=(successObsByDecision.get(id)??[]).some(o=>o===eff||o===bare);
+        if(!obsOk||identity?.agent!==r.agent_id)invalidLinks++;
+       }else if(snap){
+        const sel=snap.selected&&typeof snap.selected==="object"?snap.selected as Record<string,unknown>:null;
+        if(sel&&typeof sel.exactId==="string"&&sel.exactId!==eff)invalidLinks++;
+       }
+      }
+     }catch{invalidLinks+=succIds.length;}
+    }
+   }
+   invocationIdentity={count:rows.length,succeeded:succ.length,failed:rows.filter(r=>r.outcome==="failed").length,running:rows.filter(r=>r.outcome==="running").length,allSucceededIdentified:succ.length>0&&succ.every(r=>typeof r.engine==="string"&&typeof r.model==="string"&&r.engine&&r.model),effectiveMissing,danglingDecisions,missingLinks,invalidLinks,engines:[...new Set(succ.map(r=>String(r.engine??"")))],models:[...new Set(succ.map(r=>String(r.effective_model??r.model??"")))]};
   }catch{invocationIdentity=null;}
   // MVIII §1/§2: reconciliación explícita de TODOS los segmentos gateway
   // (autoridad: execution_runs.snapshot.securityAuditGateway.auditRunId +
@@ -902,7 +959,7 @@ async function call(name:unknown,a:unknown){
   const checks=[
    {criterion:"modalidad_real_persistida",pass:modeArtifact!==null&&modeArtifact.kind==="real"&&!modeArtifact.contractBinary,detail:modeArtifact===null?"SIN ARTEFACTO de modalidad (fail-closed)":modeArtifact.kind==="real"&&!modeArtifact.contractBinary?"run productivo real (artefacto runtime)":"modalidad "+modeArtifact.kind.toUpperCase()+(modeArtifact.contractBinary?" con binario de contrato":"")+" — no es evidencia productiva y jamás se reetiqueta"},
    {criterion:"consistencia_prefijo_modalidad",pass:modeArtifact!==null&&modeArtifact.kind.startsWith(runId.split("-")[0]),detail:modeArtifact===null?"sin artefacto":"prefijo="+runId.split("-")[0]+" modalidad="+modeArtifact.kind},
-   {criterion:"identidad_invocaciones",pass:invocationIdentity!==null&&invocationIdentity.allSucceededIdentified&&invocationIdentity.running===0&&invocationIdentity.effectiveMissing===0&&invocationIdentity.danglingDecisions===0,detail:invocationIdentity===null?"tabla de invocaciones ilegible (fail-closed)":invocationIdentity.succeeded+" efectivas identificadas (motores="+invocationIdentity.engines.join(",")+"); efectivas sin identidad efectiva="+invocationIdentity.effectiveMissing+"; decisiones FAMR colgantes="+invocationIdentity.danglingDecisions+"; históricas fallidas="+invocationIdentity.failed+" (no borradas; su consumo ambiguo bloquea vía consumo_conocido_completo); running="+invocationIdentity.running},
+   {criterion:"identidad_invocaciones",pass:invocationIdentity!==null&&invocationIdentity.allSucceededIdentified&&invocationIdentity.running===0&&invocationIdentity.effectiveMissing===0&&invocationIdentity.danglingDecisions===0&&invocationIdentity.missingLinks===0&&invocationIdentity.invalidLinks===0,detail:invocationIdentity===null?"tabla de invocaciones ilegible (fail-closed)":invocationIdentity.succeeded+" efectivas identificadas (motores="+invocationIdentity.engines.join(",")+"); efectivas sin identidad efectiva="+invocationIdentity.effectiveMissing+"; decisiones FAMR colgantes="+invocationIdentity.danglingDecisions+"; efectivas sin enlace FAMR="+invocationIdentity.missingLinks+"; enlaces inválidos="+invocationIdentity.invalidLinks+"; históricas fallidas="+invocationIdentity.failed+" (no borradas; su consumo ambiguo bloquea vía consumo_conocido_completo); running="+invocationIdentity.running},
    {criterion:"consumo_conocido_completo",pass:(modeArtifact?.unknownUsageTurns??null)===0&&settledUnknown===0&&pendingReservations===0&&(recon?.directSettledUnknown??-1)===0&&(recon?.directPending??-1)===0&&(recon?.unknownRequests??-1)===0&&recon!==null&&!recon.inconsistent,detail:"reservas directas settled_unknown="+(recon?recon.directSettledUnknown:"?")+"; solicitudes gateway con consumo malformado desconocido="+(recon?recon.unknownRequests:"?")+"; turnos desconocidos="+(modeArtifact?.unknownUsageTurns===null||modeArtifact?.unknownUsageTurns===undefined?"sin declarar (fail-closed)":modeArtifact.unknownUsageTurns)+"; reservas settled_unknown="+settledUnknown+"; reservas pendientes="+pendingReservations+"; segmentos gateway reconciliados="+(recon?recon.execIds.length:"?")+"; inconsistente="+(recon?String(recon.inconsistent):"?")+(recon&&recon.problems.length?" ("+recon.problems.join("; ")+")":"")+" — histórico de TODOS los segmentos, jamás recalculado"},
    {criterion:"procedencia_segmentos",pass:provenanceOk,detail:ledger.error?"ledger ilegible: "+ledger.error:ledger.records.length===0?"sin ledger de segmentos (runs anteriores a la Misión VIII no son certificables: fail-closed)":"segmentos="+ledger.records.length+" modalidades=["+[...new Set(ledger.records.map(r=>r.kind))].join(",")+"] artefacto="+(modeArtifact?.kind??"sin artefacto")},
    {criterion:"presupuesto_dentro_del_tope",pass:budgetWithin,detail:modeArtifact?.budgetTokens==null?"sin tope declarado en el artefacto (fail-closed)":"acumulado reconciliado "+(accumulatedTokens??"?")+" (artefacto="+(modeArtifact?.tokensUsed??"?")+", gateway conocido="+(recon?recon.knownTokens:"?")+") de "+modeArtifact.budgetTokens},

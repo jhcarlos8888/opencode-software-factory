@@ -264,6 +264,36 @@ export function gatewayCredentialUsage(dbPath:string,prefix:string):GatewayCrede
   return {requests:rows.length,known,inputTokens,outputTokens,cacheReadTokens,cacheCreationTokens,unknownRequests};
  }catch{return null;}finally{db.close();}
 }
+/** Cierre técnico RC6 §1: enlace AUTÉNTICO invocación↔decisión para el modo
+ * gateway Claude. El guard de auditoría corre con record:false (no genera
+ * decisión propia): la decisión válida es la que el GATEWAY creó para la
+ * credencial efímera de esta invocación, con su reserva y su intento
+ * exitoso. Preferencia: reserva settled + intento success cuyo modelo
+ * observado normaliza al exacto autorizado; si no, la última decisión con
+ * reserva de la credencial; sin reservas, null (jamás inventar el enlace). */
+export function gatewayCredentialDecisionLink(dbPath:string,prefix:string,exactModelId:string):number|null{
+ if(!prefix||!exactModelId)return null;
+ let db:DatabaseSync;try{db=openDb(dbPath);}catch{return null;}
+ try{
+  db.exec(GUARD_DDL);
+  const rows=db.prepare("SELECT d.id AS decision_id,r.state AS state FROM router_decisions d JOIN router_budget_reservations r ON r.decision_id=d.id WHERE json_extract(d.snapshot_json,'$.identity.credentialPrefix')=? ORDER BY d.id DESC").all(prefix) as Array<{decision_id:number;state:string}>;
+  if(!rows.length)return null;
+  const slash=exactModelId.indexOf("/");
+  const exactModel=slash>0?exactModelId.slice(slash+1):exactModelId;
+  const matches=(obs:unknown):boolean=>typeof obs==="string"&&!!obs&&(obs===exactModelId||obs===exactModel);
+  const successObserved=(decisionId:number):string[]=>{
+   try{
+    const ars=db.prepare("SELECT consumption_json FROM router_attempts WHERE decision_id=? AND error_kind='success'").all(decisionId) as Array<{consumption_json:string|null}>;
+    const out:string[]=[];
+    for(const a of ars){try{const c=JSON.parse(a.consumption_json||"{}") as Record<string,unknown>;if(typeof c.observedModel==="string")out.push(c.observedModel);if(Array.isArray(c.observedModels))for(const o of c.observedModels)if(typeof o==="string")out.push(o);}catch{}}
+    return out;
+   }catch{return [];}
+  };
+  for(const r of rows){if(r.state==="settled"&&successObserved(r.decision_id).some(matches))return r.decision_id;}
+  for(const r of rows){if(r.state==="settled")return r.decision_id;}
+  return rows[0].decision_id;
+ }catch{return null;}finally{db.close();}
+}
 /** Cooldown de proveedor persistido (p. ej. 429 del ejecutor): la cuota es compartida. */
 export function setProviderCooldown(dbPath:string,providerId:string,seconds:number,reason:string):void{
  let db:DatabaseSync;try{db=openDb(dbPath);}catch{return;}
