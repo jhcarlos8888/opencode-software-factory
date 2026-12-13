@@ -2,7 +2,7 @@ import {createInterface} from "node:readline";
 import {randomUUID,createHash} from "node:crypto";
 import {homedir} from "node:os";
 import {join,resolve,dirname} from "node:path";
-import {mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync,readFileSync,existsSync,appendFileSync} from "node:fs";
+import {mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync,readFileSync,existsSync,appendFileSync,chmodSync,statSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {spawn,type ChildProcess} from "node:child_process";
 import {createServer as netServer} from "node:net";
@@ -16,6 +16,22 @@ import {runClaudeViaAdapter,validateLoopbackGatewayUrl,modelIdentityMatches} fro
 // validadores), así que new URL("./claude-adapter.mjs", import.meta.url)
 // apuntaba a un archivo inexistente y el hijo moría al instante. Se resuelve
 // desde argv[1] (ruta real de este servidor empaquetado).
+// Misión VI §2: log diagnóstico opt-in con permisos privados (0600),
+// retención acotada (rota conservando la mitad final al superar 256KiB) y
+// redacción de patrones con pinta de secreto. Jamás persiste contenido sin
+// estos límites; sin la variable, no escribe nada.
+function auditDebugLog(line:string):void{
+ const path=process.env.FACTORY_AUDIT_DEBUG_LOG; if(!path)return;
+ try{
+  const clean=line.replace(/sk-[A-Za-z0-9_-]{8,}/g,"sk-[REDACTED]").replace(/(api[_-]?key|token|secret|password)\s*[:=]\s*\S+/gi,"$1=[REDACTED]");
+  if(existsSync(path)){
+   try{chmodSync(path,0o600);}catch{}
+   try{const sz=statSync(path).size;if(sz>262144){const tail=readFileSync(path).subarray(Math.floor(sz/2)).toString();writeFileSync(path,tail,{mode:0o600});}}catch{}
+  }
+  appendFileSync(path,clean+"\n",{mode:0o600});
+ }catch{}
+}
+
 function adapterPathFromArgv():string{
  try{const self=process.argv[1]; if(self) return join(dirname(realpathSync(self)),"claude-adapter.mjs");}catch{}
  return fileURLToPath(new URL("./claude-adapter.mjs",import.meta.url));
@@ -341,6 +357,7 @@ async function call(name:unknown,a:unknown){
       effectiveModelId=cand;decidedGuard=g;break;
      }
      if(!decidedGuard){
+      auditDebugLog(new Date().toISOString()+" agent="+request.agentId+" kind=famr_blocked model="+request.modelId+" engine="+request.engine+" candidates="+famrCandidates.length);
       return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:null,handoffId:request.handoffId,status:"failed",output:"",startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:{kind:"famr_blocked",status:null}};
      }
      let famrSettled=false;
@@ -423,15 +440,15 @@ async function call(name:unknown,a:unknown){
         usageLog.push({agent:request.agentId,model:observedEffective,turnTokens:null,total:tokensUsed+unknownReservedTokens});
        }
        if(tokensUsed+unknownReservedTokens>budgetTokens)throw Error("presupuesto_excedido: uso acumulado conservador "+(tokensUsed+unknownReservedTokens)+" tokens > tope autorizado "+budgetTokens);
-       if(process.env.FACTORY_AUDIT_DEBUG_LOG){try{const out=String(r.text??"");appendFileSync(process.env.FACTORY_AUDIT_DEBUG_LOG,JSON.stringify({ts:new Date().toISOString(),agent:request.agentId,chars:out.length,head:out.slice(0,240),tail:out.slice(-240)})+"\n");}catch{}}
+       {const out=String(r.text??"");auditDebugLog(JSON.stringify({ts:new Date().toISOString(),agent:request.agentId,chars:out.length,head:out.slice(0,240),tail:out.slice(-240)}));}
        return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:r.sessionId,handoffId:request.handoffId,status:"succeeded",output:r.text,startedAt,finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:null};
       }catch(e){
        if(gatewayCredentialPrefix)revokeGatewayCredential(famrDbPath,gatewayCredentialPrefix);
        famrSettle(null);
-       const kind=e instanceof Error&&e.message==="cancelled"?"cancelled":(e instanceof Error&&e.message.startsWith("identity_mismatch")?"claude_identity_mismatch":e instanceof Error&&e.message.startsWith("identity_unknown")?"claude_identity_unknown":e instanceof Error&&e.message.startsWith("presupuesto_excedido")?"budget_exceeded":e instanceof Error&&e.message.startsWith("claude_gateway_required")?"claude_gateway_required":e instanceof Error&&e.message.startsWith("tool_not_authorized")?"claude_tool_not_authorized":"claude_gateway_required");
+       const kind=e instanceof Error&&e.message==="cancelled"?"cancelled":(e instanceof Error&&e.message.startsWith("identity_mismatch")?"claude_identity_mismatch":e instanceof Error&&e.message.startsWith("identity_unknown")?"claude_identity_unknown":e instanceof Error&&e.message.startsWith("presupuesto_excedido")?"budget_exceeded":e instanceof Error&&e.message.startsWith("sdk_terminal_missing")?"sdk_terminal_missing":e instanceof Error&&e.message.startsWith("sdk_truncated")?"sdk_truncated":e instanceof Error&&e.message.startsWith("claude_gateway_required")?"claude_gateway_required":e instanceof Error&&e.message.startsWith("tool_not_authorized")?"claude_tool_not_authorized":"adapter_error");
        // Misión IV §5: diagnóstico persistido opcional del fallo de invocación
        // (sin secretos: solo clase/tipo de error, jamás credenciales ni prompt).
-       if(process.env.FACTORY_AUDIT_DEBUG_LOG){try{appendFileSync(process.env.FACTORY_AUDIT_DEBUG_LOG,new Date().toISOString()+" agent="+request.agentId+" kind="+kind+" error="+String(e).slice(0,600)+"\n");}catch{}}
+       auditDebugLog(new Date().toISOString()+" agent="+request.agentId+" kind="+kind+" error="+String(e).slice(0,600));
        return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId:null,handoffId:request.handoffId,status:"failed",output:"",startedAt,finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:{kind,status:null}};
       }
      }
@@ -460,7 +477,7 @@ async function call(name:unknown,a:unknown){
      else{famrSettle(null);unknownUsageTurns++;unknownReservedTokens+=reserveAmount;}
      usageLog.push({agent:request.agentId,model:effectiveModelId,turnTokens,total:tokensUsed+unknownReservedTokens});
      if(tokensUsed+unknownReservedTokens>budgetTokens)throw Error("presupuesto_excedido: uso acumulado conservador "+(tokensUsed+unknownReservedTokens)+" tokens > tope autorizado "+budgetTokens);
-     if(process.env.FACTORY_AUDIT_DEBUG_LOG){try{appendFileSync(process.env.FACTORY_AUDIT_DEBUG_LOG,JSON.stringify({ts:new Date().toISOString(),agent:request.agentId,chars:text.length,head:text.slice(0,240),tail:text.slice(-240)})+"\n");}catch{}}
+     auditDebugLog(JSON.stringify({ts:new Date().toISOString(),agent:request.agentId,chars:text.length,head:text.slice(0,240),tail:text.slice(-240)}));
      return {instanceId:request.instanceId,agentRunId:request.instanceId,agentId:request.agentId,engine:request.engine,modelId:request.modelId,sessionId,handoffId:request.handoffId,status:"succeeded",output:text,startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),fingerprint:request.fingerprint,crossEngineVerified:false,providerError:null};
      }catch(e){famrSettle(null);throw e;}
     }

@@ -40,7 +40,10 @@ export interface ClaudeNativeRequest{
 import {modelIdentityMatches,gatewayEnvPresent,sdkChildEnv} from "./claude-subprocess.mjs";
 export {modelIdentityMatches,gatewayEnvPresent,sdkChildEnv} from "./claude-subprocess.mjs";
 export interface ClaudeNativeResult{
- text:string;
+ text:string;                            // SOLO respuesta final del SDK (campo result del evento terminal)
+ transcriptText?:string;                // evidencia: todas las narraciones de asistente concatenadas
+ stopReason?:string|null;
+ truncated?:boolean;
  requestedModelId:string;
  observedModelId:string|null;              // jamás fabricado desde requested
  observedModelIds:string[];                // TODAS las identidades observadas por turno (Fase I §I.1)
@@ -56,6 +59,85 @@ export type ClaudeQueryFn=(req:ClaudeNativeRequest&{tools:string[];disallowedToo
 const READONLY_TOOLS=["Read","Grep","Glob","LS"];
 const WRITE_TOOLS=["Write","Edit","MultiEdit","Bash","NotebookEdit"];
 export function cancelledError():Error{return Error("cancelled");}
+
+// ── Colector de eventos del SDK (Misión VI §1) ─────────────────────────────────
+// Separa transcript (todo el texto de asistente, incluidos turnos narrativos
+// previos a herramientas), respuesta final (campo result del evento terminal
+// exitoso) y evidencia (identidades por turno, herramientas, uso/caché).
+// El parser/exportador jamás fabrica JSON: si el stream termina sin un
+// evento terminal exitoso, finish() falla cerrado.
+export interface SdkCollected{
+ text:string; transcriptText:string; resultText:string|null;
+ stopReason:string|null; truncated:boolean; terminalOk:boolean;
+ sessionId:string|null; events:string[]; toolsUsed:string[];
+ observedModelId:string|null; observedModelIds:string[];
+ usage:{inputTokens:number|null;outputTokens:number|null;cacheReadTokens?:number|null;cacheCreationTokens?:number|null}|null;
+}
+export function createSdkCollector(){
+ let transcriptText="",resultText:string|null=null,sessionId:string|null=null,observedModelId:string|null=null;
+ let stopReason:string|null=null,terminalOk=false;
+ const events:string[]=[];const toolsUsed:string[]=[];const observedModelIds:string[]=[];
+ const noteModel=(m:unknown)=>{if(typeof m==="string"&&m){observedModelId=m;if(!observedModelIds.includes(m))observedModelIds.push(m);}};
+ let resultUsage:{inputTokens:number|null;outputTokens:number|null;cacheReadTokens?:number|null;cacheCreationTokens?:number|null}|null=null;
+ let sumIn=0,sumOut=0,curIn:number|null=null,curOut=0,sawUsage=false;
+ const num=(v:unknown):number|null=>typeof v==="number"&&Number.isSafeInteger(v)&&v>=0?v:null;
+ const push=(msg:Record<string,unknown>)=>{
+  events.push(String(msg.type??"message"));
+  if(typeof msg.session_id==="string")sessionId=msg.session_id;
+  if(typeof msg.sessionId==="string")sessionId=msg.sessionId;
+  const inner=(msg.message&&typeof msg.message==="object"?msg.message:{} ) as {model?:unknown;content?:unknown;usage?:{input_tokens?:unknown;output_tokens?:unknown;cache_read_input_tokens?:unknown;cache_creation_input_tokens?:unknown}};
+  noteModel(inner.model);
+  if(Array.isArray(inner.content))for(const b of inner.content){
+   if(b&&typeof b==="object"){
+    const bb=b as {type?:string;text?:string;name?:string};
+    if(bb.type==="text")transcriptText+=String(bb.text??"");
+    if(bb.type==="tool_use"&&typeof bb.name==="string"&&!toolsUsed.includes(bb.name))toolsUsed.push(bb.name);
+   }
+  }
+  if(msg.type==="message_start"&&inner.usage){curIn=num(inner.usage.input_tokens);curOut=num(inner.usage.output_tokens)??0;}
+  if(msg.type==="message_delta"){const d=(msg as {usage?:{output_tokens?:unknown}}).usage;const o=d?num(d.output_tokens):null;if(o!==null)curOut=o;
+   const delta=(msg as {delta?:{stop_reason?:unknown}}).delta;if(typeof delta?.stop_reason==="string")stopReason=delta.stop_reason;}
+  if(msg.type==="message_stop"){if(curIn!==null||curOut>0){sumIn+=curIn??0;sumOut+=curOut;sawUsage=true;}curIn=null;curOut=0;}
+  const topUsage=(msg as {usage?:{input_tokens?:unknown;output_tokens?:unknown;cache_read_input_tokens?:unknown;cache_creation_input_tokens?:unknown}}).usage;
+  if(msg.type==="result"){
+   const subtype=(msg as {subtype?:unknown}).subtype;
+   const isErr=(msg as {is_error?:unknown}).is_error;
+   if(subtype!=="success"||isErr===true){
+    const errs=Array.isArray((msg as {errors?:unknown}).errors)?((msg as {errors:unknown[]}).errors).map(String).join(" | ").slice(0,300):"";
+    const resText=typeof (msg as {result?:unknown}).result==="string"?String((msg as {result:string}).result).slice(0,300):"";
+    throw Error("sdk_result_not_success: subtype="+String(subtype)+" is_error="+String(isErr)+(errs?" errors="+errs:"")+(resText?" result="+resText:""));
+   }
+   terminalOk=true;
+   const rt=(msg as {result?:unknown}).result;
+   resultText=typeof rt==="string"?rt:null;
+   const sr=(msg as {stop_reason?:unknown}).stop_reason;
+   if(typeof sr==="string")stopReason=sr;
+   if(topUsage){resultUsage={inputTokens:num(topUsage.input_tokens),outputTokens:num(topUsage.output_tokens),cacheReadTokens:num(topUsage.cache_read_input_tokens),cacheCreationTokens:num(topUsage.cache_creation_input_tokens)};}
+   else if(sawUsage){resultUsage={inputTokens:sumIn,outputTokens:sumOut};}
+  }
+  noteModel((msg as {model?:unknown}).model);
+ };
+ const finish=():SdkCollected=>{
+  // Misión VI §1: sin evento terminal exitoso NO hay éxito (un stream que
+  // termina sin result success es parcial/error, jamás se entrega como tal).
+  if(!terminalOk)throw Error("sdk_terminal_missing: el stream terminó sin evento result/subtype=success; salida no entregable");
+  if(typeof resultText!=="string")throw Error("sdk_result_missing: el evento terminal exitoso no trae result:string");
+  const truncated=stopReason==="max_tokens";
+  if(truncated)throw Error("sdk_truncated: stop_reason=max_tokens; la respuesta final puede estar incompleta y no se entrega como éxito");
+  const usage=resultUsage??(sawUsage?{inputTokens:sumIn,outputTokens:sumOut}:null);
+  // text = SOLO la respuesta final auténtica del SDK (campo result). El
+  // transcript completo (narraciones intermedias) queda en transcriptText
+  // como evidencia, jamás mezclado con la salida contractual.
+  return {text:resultText,transcriptText,resultText,stopReason,truncated,terminalOk,sessionId,events,toolsUsed,observedModelId,observedModelIds,usage};
+ };
+ return {push,finish};
+}
+export async function collectSdkMessages(msgs:AsyncIterable<Record<string,unknown>>):Promise<SdkCollected>{
+ const c=createSdkCollector();
+ for await(const m of msgs)c.push(m);
+ return c.finish();
+}
+
 export async function runClaudeNative(req:ClaudeNativeRequest,queryFn?:ClaudeQueryFn):Promise<ClaudeNativeResult>{
  if(typeof req.prompt!=="string"||!req.prompt.trim()||req.prompt.length>100000)throw Error("Invalid prompt");
  if(typeof req.modelId!=="string"||!req.modelId.trim()||req.modelId.length>200)throw Error("Invalid modelId");
@@ -85,16 +167,7 @@ export async function runClaudeNative(req:ClaudeNativeRequest,queryFn?:ClaudeQue
    // con las credenciales generales del entorno (Fase B).
    if(!gatewayEnvPresent())throw Error("claude_gateway_required: la ruta SDK productiva exige ANTHROPIC_BASE_URL loopback del gateway FAMR y credencial efímera de ejecución; ruta directa bloqueada.");
    const prompt=(r.handoffs?.length?("HANDOFFS:\n"+r.handoffs.join("\n---\n")+"\n\n"):"")+r.prompt;
-   let text="",sessionId:string|null=null,observedModelId:string|null=null;
-   const events:string[]=[];const toolsUsed:string[]=[];const observedModelIds:string[]=[];
-   const noteModel=(m:unknown)=>{if(typeof m==="string"&&m){observedModelId=m;if(!observedModelIds.includes(m))observedModelIds.push(m);}};
-   // Uso agregado: el resultado final del SDK (type=result) manda si trae
-   // usage total; en su defecto se SUMAN los mensajes (input de cada
-   // message_start + output final de cada message_delta). Sobrescribir por
-   // mensaje (comportamiento anterior) subcontaba sesiones multiturno.
-   let resultUsage:{inputTokens:number|null;outputTokens:number|null}|null=null;
-   let sumIn=0,sumOut=0,curIn:number|null=null,curOut=0,sawUsage=false;
-   const num=(v:unknown):number|null=>typeof v==="number"&&Number.isSafeInteger(v)&&v>=0?v:null;
+   const collector=createSdkCollector();
    const claudeExe=resolveClaudeExecutable();
    const stream=sdkQuery({prompt,options:{
     model:r.modelId,cwd:r.cwd,tools:r.tools,disallowedTools:r.disallowedTools,
@@ -110,40 +183,11 @@ export async function runClaudeNative(req:ClaudeNativeRequest,queryFn?:ClaudeQue
    }});
    for await(const msg of stream as AsyncIterable<Record<string,unknown>>){
     if(ac.signal.aborted)throw cancelledError();
-    events.push(String(msg.type??"message"));
-    if(typeof msg.session_id==="string")sessionId=msg.session_id;
-    if(typeof msg.sessionId==="string")sessionId=msg.sessionId;
-    const inner=(msg.message&&typeof msg.message==="object"?msg.message:{} ) as {model?:unknown;content?:unknown;usage?:{input_tokens?:unknown;output_tokens?:unknown;cache_read_input_tokens?:unknown;cache_creation_input_tokens?:unknown}};
-    noteModel(inner.model);
-    if(Array.isArray(inner.content))for(const b of inner.content){
-     if(b&&typeof b==="object"){
-      const bb=b as {type?:string;text?:string;name?:string};
-      if(bb.type==="text")text+=String(bb.text??"");
-      if(bb.type==="tool_use"&&typeof bb.name==="string"&&!toolsUsed.includes(bb.name))toolsUsed.push(bb.name);
-     }
-    }
-    if(msg.type==="message_start"&&inner.usage){curIn=num(inner.usage.input_tokens);curOut=num(inner.usage.output_tokens)??0;}
-    if(msg.type==="message_delta"){const d=(msg as {usage?:{output_tokens?:unknown}}).usage;const o=d?num(d.output_tokens):null;if(o!==null)curOut=o;}
-    if(msg.type==="message_stop"){if(curIn!==null||curOut>0){sumIn+=curIn??0;sumOut+=curOut;sawUsage=true;}curIn=null;curOut=0;}
-    const topUsage=(msg as {usage?:{input_tokens?:unknown;output_tokens?:unknown;cache_read_input_tokens?:unknown;cache_creation_input_tokens?:unknown}}).usage;
-    // Fase I §I.2: el cierre del SDK debe ser un RESULTADO EXITOSO tipado.
-    // Un error del SDK que contenga texto/sesión/métricas jamás es éxito.
-    if(msg.type==="result"){
-     const subtype=(msg as {subtype?:unknown}).subtype;
-     const isErr=(msg as {is_error?:unknown}).is_error;
-     if(subtype!=="success"||isErr===true){
-      const errs=Array.isArray((msg as {errors?:unknown}).errors)?((msg as {errors:unknown[]}).errors).map(String).join(" | ").slice(0,300):"";
-      const resText=typeof (msg as {result?:unknown}).result==="string"?String((msg as {result:string}).result).slice(0,300):"";
-      throw Error("sdk_result_not_success: subtype="+String(subtype)+" is_error="+String(isErr)+(errs?" errors="+errs:"")+(resText?" result="+resText:""));
-     }
-     if(topUsage){resultUsage={inputTokens:num(topUsage.input_tokens),outputTokens:num(topUsage.output_tokens),cacheReadTokens:num(topUsage.cache_read_input_tokens),cacheCreationTokens:num(topUsage.cache_creation_input_tokens)};}
-     else if(sawUsage){resultUsage={inputTokens:sumIn,outputTokens:sumOut};}
-    }
-    noteModel((msg as {model?:unknown}).model);
+    collector.push(msg);
    }
    if(ac.signal.aborted)throw cancelledError();
-   const usage=resultUsage??(sawUsage?{inputTokens:sumIn,outputTokens:sumOut}:null);
-   return {text,usage,sessionId,events,observedModelId,observedModelIds,toolsUsed};
+   const c=collector.finish();
+   return {text:c.text,transcriptText:c.transcriptText,resultText:c.resultText,stopReason:c.stopReason,truncated:c.truncated,usage:c.usage,sessionId:c.sessionId,events:c.events,observedModelId:c.observedModelId,observedModelIds:c.observedModelIds,toolsUsed:c.toolsUsed};
   };
  }
  try{
@@ -163,7 +207,9 @@ export async function runClaudeNative(req:ClaudeNativeRequest,queryFn?:ClaudeQue
   const usageKnown=usage!==null&&usage.inputTokens!==null&&usage.outputTokens!==null;
   const observedIds=Array.isArray(out.observedModelIds)?out.observedModelIds.map(String).filter(Boolean):(typeof out.observedModelId==="string"&&out.observedModelId?[out.observedModelId]:[]);
   return {
-   text:out.text, usage, usageKnown,
+   text:out.text, transcriptText:typeof out.transcriptText==="string"?out.transcriptText:out.text,
+   stopReason:typeof out.stopReason==="string"?out.stopReason:null, truncated:out.truncated===true,
+   usage, usageKnown,
    requestedModelId:req.modelId,
    observedModelId:typeof out.observedModelId==="string"?out.observedModelId:(observedIds.length?observedIds[observedIds.length-1]:null),
    observedModelIds:observedIds,

@@ -2744,6 +2744,18 @@ console.log(JSON.stringify(out));
                 err,txt=call(8,"rea_analyze_javascript",{"input_path":"app"})
                 self.assertTrue(err); self.assertIn("symlink",txt)
                 (root/"app"/"enlace-fuera").unlink()
+                # Misión VI §5: inspección incompleta NO es segura; sensible dentro del artefacto se rechaza
+                (root/"app"/"id_rsa").write_text("x")
+                err,txt=call(9,"rea_analyze_javascript",{"input_path":"app"})
+                self.assertTrue(err); self.assertIn("sensible",txt); (root/"app"/"id_rsa").unlink()
+                deep=root/"app"/"a"/"b"/"c"/"d"/"e"/"f"/"g"; deep.mkdir(parents=True); (deep/"enlace").symlink_to("/tmp",target_is_directory=True)
+                err,txt=call(10,"rea_analyze_javascript",{"input_path":"app"})
+                self.assertTrue(err); self.assertIn("incompleta",txt)
+                import shutil as _sh; _sh.rmtree(root/"app"/"a")
+                many=root/"app"/"muchos"; many.mkdir()
+                for i in range(5002): (many/f"f{i}").write_text("")
+                err,txt=call(11,"rea_analyze_javascript",{"input_path":"app"})
+                self.assertTrue(err); self.assertIn("incompleta",txt); _sh.rmtree(many)
                 for bad in ["/etc/passwd",".env","../fuera.js"]:
                     err,txt=call(5,"rea_analyze_javascript",{"input_path":bad}); self.assertTrue(err,bad)
                 err,_=call(6,"analyze_javascript_application",{}); self.assertTrue(err)  # nombre completo REA no expuesto en lite
@@ -2824,5 +2836,17 @@ console.log(JSON.stringify(out));
         self.assertEqual(rep["verdict"],"servidor-inalcanzable")
         self.assertIn("Start Server",rep["humanAction"])
         self.assertEqual(rep["unknown"],[])
+
+    def test_claude_adapter_sdk_collector(self):
+        # Misión VI §1: eventos sintéticos del SDK — el texto contractual es SOLO el result terminal; el transcript conserva narraciones.
+        adapter=str(PLUGIN/"runtime"/"claude-adapter.mjs")
+        with tempfile.TemporaryDirectory() as td:
+            drv=pathlib.Path(td,"sdk-driver.mjs")
+            drv.write_text(DRIVER.replace("ADAPTER_PATH",json.dumps(adapter)))
+            r=subprocess.run(["node",str(drv)],capture_output=True,text=True,timeout=120)
+            self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+            self.assertIn("TOTAL pass=9 fail=0",r.stdout)
+
+DRIVER='import {collectSdkMessages, createSdkCollector} from ADAPTER_PATH;\nconst FINAL=\'{"candidates":[]}\';\nconst asst=(t)=>({type:"assistant",session_id:"s",message:{model:"m1",content:t?[{type:"text",text:t}]:[]}});\nconst ok=(extra={})=>({type:"result",subtype:"success",is_error:false,session_id:"s",result:FINAL,stop_reason:"end_turn",usage:{input_tokens:10,output_tokens:5},...extra});\nasync function* g(evts){for(const e of evts)yield e;}\nlet pass=0,fail=0;\nconst chk=(name,cond)=>{cond?pass++:fail++;console.log((cond?"PASS":"FAIL"),name);};\n// éxito con narración previa\nlet c=await collectSdkMessages(g([asst("narro"),asst(FINAL),ok()]));\nchk("éxito: text==result final",c.text===FINAL);\nchk("éxito: transcript conserva narración",c.transcriptText==="narro"+FINAL);\nchk("éxito: identidad observada",c.observedModelId==="m1"&&c.observedModelIds.includes("m1"));\n// sin terminal -> error\ntry{await collectSdkMessages(g([asst(FINAL)]));chk("sin terminal: throws",false);}catch(e){chk("sin terminal: throws sdk_terminal_missing",String(e.message).includes("sdk_terminal_missing"));}\n// truncado max_tokens (terminal con stop_reason)\ntry{await collectSdkMessages(g([asst(FINAL),ok({stop_reason:"max_tokens"})]));chk("truncado: throws",false);}catch(e){chk("truncado: throws sdk_truncated",String(e.message).includes("sdk_truncated"));}\n// error tipado\ntry{await collectSdkMessages(g([asst(FINAL),{type:"result",subtype:"error_during_execution",is_error:true,result:"boom"}]));chk("error: throws",false);}catch(e){chk("error: sdk_result_not_success",String(e.message).includes("sdk_result_not_success"));}\n// result no-string pese a success\ntry{await collectSdkMessages(g([asst(FINAL),{type:"result",subtype:"success",is_error:false,session_id:"s",result:123,usage:{}}]));chk("result no-string: throws",false);}catch(e){chk("result no-string: sdk_result_missing",String(e.message).includes("sdk_result_missing"));}\n// is_error true con subtype success\ntry{await collectSdkMessages(g([asst(FINAL),ok({is_error:true})]));chk("is_error: throws",false);}catch(e){chk("is_error: sdk_result_not_success",String(e.message).includes("sdk_result_not_success"));}\n// colector incremental: push parcial no entrega hasta finish\nconst col=createSdkCollector(); col.push(asst("x"));\ntry{col.finish();chk("finish prematuro: throws",false);}catch(e){chk("finish prematuro: throws",true);}\nconsole.log(`TOTAL pass=${pass} fail=${fail}`);\nprocess.exit(fail?1:0);\n'
 
 if __name__=="__main__": unittest.main()

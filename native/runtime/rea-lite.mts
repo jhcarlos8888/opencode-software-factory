@@ -54,21 +54,30 @@ function rejectEscapingSymlinks(inputReal: string): void {
   let isDir = false;
   try { isDir = statSync(inputReal).isDirectory(); } catch { return; }
   if (!isDir) return;
+  // Misión VI §5: inspección FAIL-CLOSED. Superar los límites (profundidad
+  // >6 o entradas >5000), no poder leer un directorio o un lstat fallido
+  // significan inspección INCOMPLETA → se rechaza la operación; jamás se
+  // continúa como si fuera segura. Los archivos sensibles dentro del
+  // artefacto también se rechazan (REA los ingeriría en su evidencia).
   let seen = 0;
   const walk = (dir: string, depth: number): void => {
-    if (depth > 6 || seen > 5000) return;
+    if (depth > 6) throw fail("inspección de symlinks incompleta: profundidad >6 sin inspeccionar en " + relative(ROOT, dir));
+    if (seen > 5000) throw fail("inspección de symlinks incompleta: >5000 entradas sin inspeccionar en " + relative(ROOT, dir));
     let entries: string[] = [];
-    try { entries = readdirSync(dir); } catch { return; }
+    try { entries = readdirSync(dir); } catch { throw fail("inspección incompleta: no se pudo leer el directorio " + relative(ROOT, dir)); }
     for (const name of entries) {
       seen += 1;
+      if (seen > 5000) throw fail("inspección de symlinks incompleta: >5000 entradas en el artefacto");
       const full = join(dir, name);
+      if (isSensitiveFilesystemPath(full) || SENSITIVE_RE.test(full)) throw fail("archivo sensible dentro del artefacto rechazado: " + relative(ROOT, full));
       let st: ReturnType<typeof lstatSync>;
-      try { st = lstatSync(full); } catch { continue; }
+      try { st = lstatSync(full); } catch { throw fail("inspección incompleta: no se pudo inspeccionar " + relative(ROOT, full)); }
       if (st.isSymbolicLink()) {
         let target = "";
         try { target = realpathSync(full); } catch { throw fail("symlink no resoluble dentro del artefacto: " + relative(ROOT, full)); }
         const rel = relative(ROOT, target);
         if (rel.startsWith(".." + sep) || rel === ".." || isAbsolute(rel)) throw fail("symlink dentro del artefacto apunta fuera de la raíz autorizada: " + relative(ROOT, full));
+        if (isSensitiveFilesystemPath(target) || SENSITIVE_RE.test(target)) throw fail("symlink dentro del artefacto apunta a ruta sensible: " + relative(ROOT, full));
       } else if (st.isDirectory()) walk(full, depth + 1);
     }
   };
