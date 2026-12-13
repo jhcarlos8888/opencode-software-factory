@@ -3500,7 +3500,7 @@ console.log(JSON.stringify(out));
                 return json.loads(r.stdout)
             self.assertFalse(cli(["status"],repo)["activated"])
             st=cli(["activate"],sub)
-            self.assertTrue(st["activated"]); self.assertEqual(st["canonicalRoot"],real_repo); self.assertEqual(st["profile"],"balanced")
+            self.assertTrue(st["activated"]); self.assertEqual(st["canonicalRoot"],real_repo); self.assertEqual(st["profile"],"economic")  # predeterminado del propietario (antes balanced)
             st2=cli(["status"],wt)
             self.assertTrue(st2["activated"]); self.assertEqual(st2["canonicalRoot"],real_repo)
             st3=cli(["status"],other)
@@ -3768,7 +3768,8 @@ console.log(JSON.stringify(out));
             pathlib.Path(fake).write_text("#!/usr/bin/env bash\necho \"FAKECLAUDE args=$*\" >> \"$FAKECLAUDE_LOG\"\nif [[ \"$1\" == \"plugin\" ]]; then exit 0; fi\n{ echo \"REAL=$FACTORY_NATIVE_CLAUDE_REAL\"; echo \"GW=$FACTORY_NATIVE_CLAUDE_GATEWAY_URL\"; echo \"BWRAP=$FACTORY_SANDBOX_BWRAP\"; echo \"STATE=$FACTORY_NATIVE_STATE_DIR\"; } >> \"$FAKECLAUDE_LOG\"\nexit 0\n")
             os.chmod(fake,0o755)
             env=dict(os.environ,HOME=home,PATH=fbin+":"+os.environ["PATH"],FACTORY_NATIVE_STATE_DIR=state,FAKECLAUDE_LOG=log)
-            env.pop("FACTORY_STATE_DIR",None); env.pop("CLAUDE_PLUGIN_DATA",None)
+            env.pop("FACTORY_STATE_DIR",None); env.pop("CLAUDE_PLUGIN_DATA",None); env.pop("OPENROUTER_API_KEY",None)
+            env["FACTORY_COORDINATOR_GO_URL"]="http://127.0.0.1:9"
             def runlink(*a,cwd="/"):
                 return subprocess.run([link,*a],cwd=cwd,env=env,capture_output=True,text=True,timeout=60)
             r=runlink("--help"); self.assertEqual(r.returncode,0,r.stderr); self.assertIn("factory-claude",r.stdout)
@@ -3790,8 +3791,9 @@ console.log(JSON.stringify(out));
             self.assertEqual(len(exec_lines),1,text)  # una sola copia: --plugin-dir (no instalado)
             self.assertIn(f"{repo}/native/dist/factory",exec_lines[0])
             self.assertIn("REAL=1",text); self.assertIn("BWRAP=1",text); self.assertIn("GW=http://127.0.0.1:",text)
+            self.assertIn("coordinator-lmstudio-settings.json",text)  # §5: sin Go (sondeo ko) ni clave OpenRouter -> LM Studio
             st=json.loads(subprocess.run(["node",str(PLUGIN/"runtime"/"project-activation.mjs"),"status","--project",proj],env=env,capture_output=True,text=True,timeout=30).stdout)
-            self.assertTrue(st["activated"]); self.assertEqual(st["activation"]["profile"],"balanced")
+            self.assertTrue(st["activated"]); self.assertEqual(st["activation"]["profile"],"economic")  # start auto-activa con el predeterminado economic
 
 
 
@@ -3850,6 +3852,113 @@ console.log(JSON.stringify(out));
                 fp2=json.loads(cfg.read_text())["fingerprint"]; self.assertNotEqual(fp1,fp2)
             finally:
                 run("gateway","stop")
+
+
+
+    def test_rc9_coordinator_auto_go_and_fallback(self):
+        # RC9 §5: `coordinator auto` y `start` seleccionan coordinador disponible
+        # ANTES de la sesión: Go (sondeo 1 token OK) → sin clave en el archivo
+        # --settings (la de la sesión global se hereda); sin Go ni clave OR → LM Studio.
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        repo=ROOT.parent; launcher=str(repo/"scripts"/"factory-claude.sh")
+        class H(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body=self.rfile.read(int(self.headers.get("Content-Length",0) or 0))
+                self.send_response(200); self.send_header("content-type","application/json"); self.end_headers()
+                self.wfile.write(b'{"id":"msg_fixture","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"model":"deepseek-v4.1-flash","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}')
+            def log_message(self,*a): pass
+        srv=ThreadingHTTPServer(("127.0.0.1",0),H); port=srv.server_address[1]
+        threading.Thread(target=srv.serve_forever,daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                home=os.path.join(d,"home"); os.makedirs(os.path.join(home,".claude"))
+                pathlib.Path(home,".claude","settings.json").write_text(json.dumps({"env":{"ANTHROPIC_AUTH_TOKEN":"fixture-token-no-real","ANTHROPIC_BASE_URL":"https://example.invalid"}}))
+                fbin=os.path.join(d,"fakebin"); os.makedirs(fbin); log=os.path.join(d,"claude.log")
+                fake=os.path.join(fbin,"claude")
+                pathlib.Path(fake).write_text("#!/usr/bin/env bash\necho \"ARGS=$*\" >> \"$FAKE_CLAUDE_LOG\"\nexit 0\n"); os.chmod(fake,0o755)
+                state=os.path.join(d,"state"); os.makedirs(state); proj=os.path.join(d,"proj"); os.makedirs(proj)
+                env=dict(os.environ,HOME=home,PATH=fbin+":"+os.environ["PATH"],FACTORY_NATIVE_STATE_DIR=state,FAKE_CLAUDE_LOG=log,FACTORY_COORDINATOR_GO_URL=f"http://127.0.0.1:{port}")
+                env.pop("FACTORY_STATE_DIR",None); env.pop("CLAUDE_PLUGIN_DATA",None); env.pop("OPENROUTER_API_KEY",None)
+                r=subprocess.run([launcher,"coordinator","auto",proj,"--","-p","hola"],cwd="/",env=env,capture_output=True,text=True,timeout=120)
+                self.assertEqual(r.returncode,0,(r.stdout+r.stderr)[-500:])
+                self.assertIn("coordinador: OpenCode Go DeepSeek V4.1 Flash",r.stdout)
+                sett=json.loads(pathlib.Path(state,"coordinator-go-settings.json").read_text())
+                self.assertEqual(sett["env"]["ANTHROPIC_MODEL"],"deepseek-v4.1-flash")
+                self.assertEqual(sett["env"]["ANTHROPIC_BASE_URL"],f"http://127.0.0.1:{port}")
+                self.assertNotIn("ANTHROPIC_AUTH_TOKEN",sett["env"])  # sin secreto persistido: se hereda de la sesión global
+                args_line=[l for l in pathlib.Path(log).read_text().splitlines() if "coordinator-go-settings.json" in l][0]
+                self.assertIn("--settings",args_line); self.assertIn("-p hola",args_line)
+                # La configuración global del fixture queda intacta
+                g=json.loads(pathlib.Path(home,".claude","settings.json").read_text())
+                self.assertEqual(g["env"]["ANTHROPIC_BASE_URL"],"https://example.invalid")
+                # Fallback: Go caído (puerto cerrado, caché nueva) y sin clave OR -> LM Studio
+                state2=os.path.join(d,"state2"); os.makedirs(state2)
+                env2=dict(env,FACTORY_NATIVE_STATE_DIR=state2,FACTORY_COORDINATOR_GO_URL="http://127.0.0.1:9")
+                pathlib.Path(log).write_text("")
+                r=subprocess.run([launcher,"coordinator","auto",proj,"--","-p","hola"],cwd="/",env=env2,capture_output=True,text=True,timeout=120)
+                self.assertEqual(r.returncode,0,(r.stdout+r.stderr)[-500:])
+                self.assertIn("coordinador: LM Studio local",r.stdout)
+                self.assertIn("coordinator-lmstudio-settings.json",pathlib.Path(log).read_text())
+        finally:
+            srv.shutdown()
+
+    def test_rc9_economic_mechanism_on_copy(self):
+        # RC9 §8 (mecanismo): propuesta aplicada en COPIA aislada — favoritos
+        # distintos por motor, perfil economic efectivo con motores alineados
+        # por harness (sin voltear motores en silencio), orden de contingencia
+        # persistido (Go→Groq→LM Studio) y asignaciones globales intactas.
+        import datetime as _dt, re as _re
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,FACTORY_STATE_DIR=d)
+            rpc("ledger.mjs",[tool(1,"create_task",{"objective":"mecanismo RC9"})],ROOT,env)
+            rpc("router.mjs",[msg(1,"initialize"),tool(2,"router_status",{})],ROOT,env)
+            seed_assignments(d,agents=("architect",))
+            now=_dt.datetime.now(_dt.timezone.utc); iso=lambda days: (now+_dt.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            sub={"priceVerifiedAt":iso(0),"priceExpiresAt":iso(60),"quotaVerifiedAt":iso(0),"quotaExpiresAt":iso(28),"additionalBillingBlocked":True,"toolsVerified":False}
+            free={"priceVerifiedAt":iso(0),"priceExpiresAt":iso(60),"toolsVerified":False}
+            def prov(pid,harness,kind,conn,enabled): return {"providerId":pid,"harness":harness,"displayName":pid,"kind":kind,"privacy":("local" if kind=="local" else "cloud"),"connectionRef":conn,"enabled":enabled,"notes":"fixture"}
+            def mdl(pid,mid,status,cost,quota_kind,elig,caps=None): return {"providerId":pid,"modelId":mid,"exactId":f"{pid}/{mid}","capabilities":caps or {},"costClass":cost,"costInputPer1M":None,"costOutputPer1M":None,"quotaKind":quota_kind,"quota":({"kind":"included"} if quota_kind=="known" else None),"status":status,"cooldownUntil":None,"eligibility":elig}
+            fixture={"version":1,
+              "favorites":[{"engine":"claude","provider":"opencode-go-claude","modelId":"deepseek-v4.1-flash","tier":"economy"},{"engine":"claude","provider":"groq","modelId":"openai/gpt-oss-20b","tier":"economy"},{"engine":"claude","provider":"lmstudio","modelId":"qwen3-coder-30b-a3b-instruct-q4km-autoround","tier":"economy"},{"engine":"opencode","provider":"opencode-go","modelId":"mimo-v2.6-flash","tier":"economy"},{"engine":"opencode","provider":"opencode-go","modelId":"deepseek-v4.1-flash","tier":"balanced"}],
+              "assignments":[],
+              "profiles":{"economic":{"description":"fixture RC9","assignments":{"architect":"opencode-go-claude/deepseek-v4.1-flash","build":"opencode-go/mimo-v2.6-flash"}}},
+              "providers":[prov("opencode-go-claude","claude","subscription","env:OPENCODE_GO_API_KEY",True),prov("opencode-go","opencode","subscription",None,False),prov("groq","claude","free","env:GROQ_API_KEY",False),prov("lmstudio","claude","local","local:lmstudio",True)],
+              "models":[mdl("opencode-go-claude","deepseek-v4.1-flash","active","subscription","known",dict(sub),{"streaming":True}),mdl("opencode-go","deepseek-v4.1-flash","disabled","subscription","known",dict(sub)),mdl("opencode-go","mimo-v2.6-flash","disabled","subscription","known",dict(sub)),mdl("groq","openai/gpt-oss-20b","disabled","free","unknown",dict(free),{"tools":True}),mdl("lmstudio","qwen3-coder-30b-a3b-instruct-q4km-autoround","active","free","unknown",{"toolsVerified":True,"priceVerifiedAt":iso(0),"priceExpiresAt":iso(60)},{"tools":True,"streaming":True})],
+              "agentPrefs":[{"agentId":"architect","preferredEngine":"claude","preferredModels":["opencode-go-claude/deepseek-v4.1-flash","groq/openai/gpt-oss-20b","lmstudio/qwen3-coder-30b-a3b-instruct-q4km-autoround"],"providerPolicy":"subscription+free","allowProviderChange":True,"allowEngineChange":False,"ranking":"agent-preferred-first","budget":{"maxTokensPerRun":100000}},{"agentId":"build","preferredEngine":"opencode","preferredModels":["opencode-go/mimo-v2.6-flash","opencode-go/deepseek-v4.1-flash"],"providerPolicy":"subscription+free","allowProviderChange":True,"allowEngineChange":False,"ranking":"agent-preferred-first","budget":{"maxTokensPerRun":100000}}]}
+            cfg=os.path.join(d,"fixture.json"); pathlib.Path(cfg).write_text(json.dumps(fixture))
+            prev=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",cfg],capture_output=True,text=True,timeout=30)
+            ch=_re.search(r"configHash=([0-9a-f]{64})",prev.stdout); ph=_re.search(r"proposalHash=([0-9a-f]{64})",prev.stdout); self.assertTrue(ch and ph,prev.stdout+prev.stderr)
+            ap=subprocess.run([sys.executable,str(ROOT/"models.py"),"import","--state-dir",d,"--file",cfg,"--apply","--expect-hash",ch.group(1),"--expect-proposal-hash",ph.group(1)],capture_output=True,text=True,timeout=30)
+            self.assertIn("APLICADA",ap.stdout,ap.stdout+ap.stderr)
+            dbp=os.path.join(d,"control-center","control-center.sqlite")
+            with _conn(dbp) as c:
+                favs=c.execute("SELECT engine,provider,model_id FROM favorite_models").fetchall()
+                glob=c.execute("SELECT engine,model_id FROM agent_assignments WHERE agent_id='architect'").fetchone()
+            self.assertEqual(glob,("opencode","opencode-go/deepseek-v4.1-flash"))  # global intacta
+            self.assertIn(("claude","opencode-go-claude","deepseek-v4.1-flash"),favs)
+            self.assertIn(("opencode","opencode-go","mimo-v2.6-flash"),favs)
+            self.assertNotIn(("opencode","opencode-go-claude","deepseek-v4.1-flash"),favs)  # favoritos por motor, no mezclados
+            # Perfil efectivo en proyecto activado (economic) con motor alineado por harness
+            proj=os.path.join(d,"proj"); os.makedirs(proj)
+            subprocess.run(["git","init","-q"],cwd=proj,check=True); subprocess.run(["git","config","user.email","t@t"],cwd=proj,check=True); subprocess.run(["git","config","user.name","t"],cwd=proj,check=True)
+            pathlib.Path(proj,"f.txt").write_text("x"); subprocess.run(["git","add","."],cwd=proj,check=True); subprocess.run(["git","commit","-qm","i"],cwd=proj,check=True)
+            envA=dict(os.environ,FACTORY_NATIVE_STATE_DIR=d)
+            r=subprocess.run(["node",str(PLUGIN/"runtime"/"project-activation.mjs"),"activate","--project",proj,"--profile","economic"],cwd=proj,env=envA,capture_output=True,text=True,timeout=30)
+            self.assertEqual(r.returncode,0,r.stderr)
+            r=subprocess.run(["node",str(PLUGIN/"runtime"/"project-activation.mjs"),"status","--project",proj],cwd=proj,env=envA,capture_output=True,text=True,timeout=30)
+            st=json.loads(r.stdout); eff=st.get("effectiveProfile") or {}
+            self.assertTrue(eff.get("applied"),st); self.assertEqual(eff["templateAssignments"]["architect"],"opencode-go-claude/deepseek-v4.1-flash"); self.assertEqual(eff["templateAssignments"]["build"],"opencode-go/mimo-v2.6-flash")
+            # Selección FAMR real (route_select): Go-Clau primero; Groq deshabilitado
+            # BLOQUEADO con motivo; LM Studio elegible después (contingencia persistida).
+            sel=body(rpc("router.mjs",[tool(1,"route_select",{"threadId":"rc9-t","agentId":"architect","harness":"claude"})],ROOT,env)[0])
+            self.assertEqual((sel.get("selected") or {}).get("exactId"),"opencode-go-claude/deepseek-v4.1-flash",sel)
+            cons=sel["snapshot"]["candidatesConsidered"]
+            self.assertEqual(cons[0],"opencode-go-claude/deepseek-v4.1-flash")
+            self.assertNotIn("groq/openai/gpt-oss-20b",cons)
+            self.assertGreaterEqual((sel["snapshot"]["exclusionReasons"] or {}).get("provider-not-authorized",0),1)  # Groq (enabled=0) bloqueado
+            self.assertIn("lmstudio/qwen3-coder-30b-a3b-instruct-q4km-autoround",cons)
+            self.assertLess(cons.index("opencode-go-claude/deepseek-v4.1-flash"),cons.index("lmstudio/qwen3-coder-30b-a3b-instruct-q4km-autoround"))
 
 
 DRIVER='import {collectSdkMessages, createSdkCollector} from ADAPTER_PATH;\nconst FINAL=\'{"candidates":[]}\';\nconst asst=(t)=>({type:"assistant",session_id:"s",message:{model:"m1",content:t?[{type:"text",text:t}]:[]}});\nconst ok=(extra={})=>({type:"result",subtype:"success",is_error:false,session_id:"s",result:FINAL,stop_reason:"end_turn",usage:{input_tokens:10,output_tokens:5},...extra});\nasync function* g(evts){for(const e of evts)yield e;}\nlet pass=0,fail=0;\nconst chk=(name,cond)=>{cond?pass++:fail++;console.log((cond?"PASS":"FAIL"),name);};\n// éxito con narración previa\nlet c=await collectSdkMessages(g([asst("narro"),asst(FINAL),ok()]));\nchk("éxito: text==result final",c.text===FINAL);\nchk("éxito: transcript conserva narración",c.transcriptText==="narro"+FINAL);\nchk("éxito: identidad observada",c.observedModelId==="m1"&&c.observedModelIds.includes("m1"));\n// sin terminal -> error\ntry{await collectSdkMessages(g([asst(FINAL)]));chk("sin terminal: throws",false);}catch(e){chk("sin terminal: throws sdk_terminal_missing",String(e.message).includes("sdk_terminal_missing"));}\n// truncado max_tokens (terminal con stop_reason)\ntry{await collectSdkMessages(g([asst(FINAL),ok({stop_reason:"max_tokens"})]));chk("truncado: throws",false);}catch(e){chk("truncado: throws sdk_truncated",String(e.message).includes("sdk_truncated"));}\n// error tipado\ntry{await collectSdkMessages(g([asst(FINAL),{type:"result",subtype:"error_during_execution",is_error:true,result:"boom"}]));chk("error: throws",false);}catch(e){chk("error: sdk_result_not_success",String(e.message).includes("sdk_result_not_success"));}\n// result no-string pese a success\ntry{await collectSdkMessages(g([asst(FINAL),{type:"result",subtype:"success",is_error:false,session_id:"s",result:123,usage:{}}]));chk("result no-string: throws",false);}catch(e){chk("result no-string: sdk_result_missing",String(e.message).includes("sdk_result_missing"));}\n// is_error true con subtype success\ntry{await collectSdkMessages(g([asst(FINAL),ok({is_error:true})]));chk("is_error: throws",false);}catch(e){chk("is_error: sdk_result_not_success",String(e.message).includes("sdk_result_not_success"));}\n// colector incremental: push parcial no entrega hasta finish\nconst col=createSdkCollector(); col.push(asst("x"));\ntry{col.finish();chk("finish prematuro: throws",false);}catch(e){chk("finish prematuro: throws",true);}\n// Misión VII §6: structured_output del terminal se expone tal cual, sin sustituir a text\nlet c2=await collectSdkMessages(g([asst("narro"),ok({structured_output:{candidates:[]}})]));\nchk("structured_output expuesto sin sustituir text", c2.text===FINAL && JSON.stringify(c2.structuredOutput)===\'{\"candidates\":[]}\');\nconsole.log(`TOTAL pass=${pass} fail=${fail}`);\nprocess.exit(fail?1:0);\n'

@@ -16,7 +16,7 @@ La activación es **por proyecto**, idempotente y reversible. Este comando NO pu
 Con lectura acotada (raíz y manifiestos, nunca escaneo gigantesco): lenguaje/framework probable, sistema de build y pruebas, `CLAUDE.md`/convenciones existentes, si es repo Git (y su raíz). Resume en pocas líneas; si falta evidencia, dilo.
 
 ## Etapa B — Perfil operativo
-Presenta las opciones y tu recomendación: **economic** (modelos ligeros verificados; recomendación por defecto, jamás aplicada sin consentimiento), **balanced**, **premium** (`quality` es alias histórico aceptado), **custom**. Si el argumento ya trae un perfil válido, úsalo y confírmalo.
+Presenta las opciones y tu recomendación: **economic** (modelos ligeros verificados; **perfil predeterminado** del launcher y de este comando sin argumento — un proyecto con otro perfil explícito conserva el suyo —, jamás aplicada a un proyecto sin tu gesto de activación), **balanced**, **premium** (`quality` es alias histórico aceptado), **custom**. Si el argumento ya trae un perfil válido, úsalo y confírmalo.
 
 ## Etapa C — Proveedores (estado real, sin secretos)
 Con `router_status` (y `get_model_config` si hace falta) clasifica cada proveedor: no configurado / configurado / conectado / catálogo disponible / elegible / bloqueado / cuota conocida o desconocida / cooldown / privacidad. Reutiliza las referencias seguras existentes; **jamás pidas una API key en la conversación** — conectar/revocar es por la CLI humana `models.py provider-connect|provider-revoke` en terminal (dile el comando exacto si hace falta).
@@ -28,7 +28,7 @@ Muestra los favoritos vigentes por proveedor (precio cero verificado, cuota incl
 Muestra por especialista: motor preferido, modelo asignado actual, favoritos, alternativas y presupuesto si existe. Conserva la opción explícita «mantener la configuración actual». Recuerda: la asignación mostrada NO es el modelo heredado por los subagentes nativos de Claude Code.
 
 ## Etapa F — Contingencia
-Presenta el orden propuesto de contingencia (Go cuota incluida autorizada → Free oficial → OpenRouter precio cero verificado → Groq/NVIDIA elegibles → LM Studio local), ajustable por especialista/proyecto. Sin autorización expresa no se cambia de motor/proveedor, no se habilita Use Balance y no se repiten peticiones ambiguas.
+Presenta el orden propuesto de contingencia por motor (Claude Code: Go vía Anthropic → OpenRouter Ember Free → Groq/NVIDIA elegibles → LM Studio; OpenCode: Go del ejecutor → OpenCode Free oficial → OpenRouter → Groq/NVIDIA → LM Studio), ajustable por especialista/proyecto y **persistido en el registro** (preferencias `preferredModels` + favoritos por motor), no solo descrito aquí. Sin autorización expresa no se cambia de motor/proveedor, no se habilita Use Balance y no se repiten peticiones ambiguas.
 
 ## Etapa G — Resumen y confirmación (antes de aplicar NADA)
 Presenta: configuración actual, cambios propuestos (modelo/perfil activado/favoritos si los pidió), bloqueos, estado del gateway, costes adicionales desactivados. Las asignaciones/modelos SOLO cambian por la CLI humana transaccional — entrégale al usuario el comando exacto (`models.py export` → editar → `import` preview → `import --apply --expect-hash … --expect-proposal-hash …`, con `revert` disponible) y NUNCA declares un cambio como aplicado sin ver el estado persistido después (vuelve a consultar `get_model_config`).
