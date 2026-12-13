@@ -2,7 +2,7 @@
 
 Sistema local de ingeniería de software multiagente y multiproveedor que amplía Claude Code con planificación adaptativa, especialistas, herramientas MCP, permisos, persistencia, enrutamiento de modelos y verificación basada en evidencia.
 
-**Estado:** experimental **0.1.0-rc.5** (Misión IX, 2026-12-13), **no certificado integralmente**: la certificación por componentes deja B (contingencia multiproveedor) y C (auditoría/remediación) bloqueados —ver la matriz— y ASE permanece bloqueado hasta certificar el núcleo. La edición nativa funciona como plugin de Claude Code; el Control Center web y la instalación clásica de OpenCode se conservan como modalidades separadas y alternativa de continuidad ([README-legacy.md](README-legacy.md)).
+**Estado:** experimental **0.1.0-rc.6** (Misión X, 2026-12-13), **no certificado integralmente**: la certificación por componentes deja B (contingencia multiproveedor) y C (auditoría/remediación) bloqueados —ver la matriz— y ASE permanece bloqueado hasta certificar el núcleo. La edición nativa funciona como plugin de Claude Code; el Control Center web y la instalación clásica de OpenCode se conservan como modalidades separadas y alternativa de continuidad ([README-legacy.md](README-legacy.md)).
 
 | Identidad | Valor |
 | --- | --- |
@@ -422,6 +422,7 @@ No es necesario desplegar, desinstalar ni migrar la base de datos del Control Ce
 - [Misión V: estabilización RC, precedencia crítica, contención canónica, rutas efectivas y sondeo LM Studio](docs/claude-native-factory/19-mision-v.md)
 - [Misión VIII: reconciliación por segmento (P0 `thread_id`), ledger de procedencia, lock con propiedad verificable, ventana configurable + `audit_preflight`, REA real bajo bwrap y RC4](docs/claude-native-factory/22-mision-viii.md)
 - [Misión IX: persistencia de identidad de invocaciones, cobertura reanudable, `audit_preflight` autoritativo, reconciliación por motor, aceptación integral sintética/real acotada y RC5](docs/claude-native-factory/23-mision-ix.md)
+- [Misión X: reconciliación `tokensByEngine`, clasificación de consumo del gateway, `audit_preflight` completo, identidad efectiva enlazada, aceptación real no ejecutada por bloqueo externo y RC6](docs/claude-native-factory/24-mision-x.md)
 - [Misión VII: auditorías reanudables (`resumeRunId`), certificador con consumo conocido completo, REA-lite bajo bwrap opt-in, errata `structured_output` y RC3](docs/claude-native-factory/21-mision-vii.md)
 - [Misión VI: causa raíz del JSON (adaptador Claude), auditoría real acotada, REA-lite fail-closed y RC2](docs/claude-native-factory/20-mision-vi.md)
 - [Backlog de ingeniería adaptativa ASE](docs/claude-native-factory/06-backlog-ase.md)

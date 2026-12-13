@@ -1,6 +1,6 @@
 # Software Factory — Claude Native Edition (`native/`)
 
-Plugin `factory` para Claude Code (marketplace local `factory-local`, instalación `factory@factory-local`) más su runtime, builder y suite. Claude Code es el único coordinador; no hay segundo orquestador. Estado (2026-12-13, Misión VIII): experimental **0.1.0-rc.5**, **sin certificación integral** (B contingencia y C auditoría/remediación bloqueados; ASE bloqueado) — ver la matriz del [README principal](../README.md) y los docs `19-mision-v.md`, `20-mision-vi.md`, `21-mision-vii.md`, `22-mision-viii.md` y `23-mision-ix.md` en `../docs/claude-native-factory/`.
+Plugin `factory` para Claude Code (marketplace local `factory-local`, instalación `factory@factory-local`) más su runtime, builder y suite. Claude Code es el único coordinador; no hay segundo orquestador. Estado (2026-12-13, Misión VIII): experimental **0.1.0-rc.6**, **sin certificación integral** (B contingencia y C auditoría/remediación bloqueados; ASE bloqueado) — ver la matriz del [README principal](../README.md) y los docs `19-mision-v.md`, `20-mision-vi.md`, `21-mision-vii.md`, `22-mision-viii.md` y `23-mision-ix.md` en `../docs/claude-native-factory/`.
 
 ## Qué hay aquí
 
