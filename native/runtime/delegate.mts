@@ -1,7 +1,7 @@
 import {createInterface} from "node:readline";
 import {homedir} from "node:os";
 import {dirname,join,resolve} from "node:path";
-import {accessSync,constants,mkdirSync,readFileSync,realpathSync,rmSync,statSync} from "node:fs";
+import {accessSync,constants,copyFileSync,mkdirSync,readFileSync,realpathSync,rmSync,statSync} from "node:fs";
 import {spawn,execFile,type ChildProcess} from "node:child_process";
 import {DatabaseSync} from "node:sqlite";
 import {fileURLToPath} from "node:url";
@@ -681,8 +681,19 @@ async function call(name:unknown,a:unknown){
        try{srcDb.exec("VACUUM INTO '"+destDb.replace(/'/g,"''")+"'");}finally{srcDb.close();}
       }
      }catch{/* sin BD aprovisionada el serve lo evidenciará en el turno; jamás inventar credenciales */}
+     // La configuración del host se COPIA (no se enlaza RO: el serve crea
+     // subdirectorios en XDG_CONFIG_HOME y un bind RO lo mata con EROFS al
+     // arrancar — verificado con sonda sin inferencia). Solo opencode.json
+     // (proveedores/modelos; las credenciales viven en la BD aprovisionada).
      const hostConfig=join(homedir(),".config","opencode");
-     try{if(statSync(hostConfig).isDirectory()){extraRoBinds.push(hostConfig);inheritedEnv.XDG_CONFIG_HOME=hostConfig;}}catch{}
+     try{
+      const hostCfgFile=join(hostConfig,"opencode.json");
+      if(statSync(hostCfgFile).isFile()){
+       const destCfgDir=join(sandboxExecutor.home,".config","opencode");
+       mkdirSync(destCfgDir,{recursive:true,mode:0o700});
+       copyFileSync(hostCfgFile,join(destCfgDir,"opencode.json"));
+      }
+     }catch{/* sin config en host: el serve usará defaults del perfil */}
     }
     const sandboxEnv=buildSandboxEnv({executor:sandboxExecutor,extra:inheritedEnv});
     const spec=buildSandboxCommand({binary:engineBinary!,args:serveArgs,projectPath:process.cwd(),executorRoot:sandboxExecutor.root,grant:sandboxGrant,env:sandboxEnv,serverMode:true,extraRoBinds});
