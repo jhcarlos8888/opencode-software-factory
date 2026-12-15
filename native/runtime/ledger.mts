@@ -301,9 +301,12 @@ async function call(name:unknown,a:unknown){
   let reservations:unknown=null;
   try{
    const runIds=snapshot.rounds.map(r=>r.run.id).filter((x):x is string=>typeof x==="string");
-   if(runIds.length){
+   // Ámbito completo: reservas por runId (delegaciones OpenCode) Y por
+   // threadId de tarea (reservas del gateway Claude, ligadas a la credencial).
+   const keys=[...new Set([...runIds,threadId])];
+   if(keys.length){
     const db=getFactoryDatabase();
-    const rows=db.prepare("SELECT state,max_tokens,consumption_json FROM router_budget_reservations WHERE thread_id IN ("+runIds.map(()=>"?").join(",")+")").all(...runIds) as Array<{state:string;max_tokens:number;consumption_json:string|null}>;
+    const rows=db.prepare("SELECT state,max_tokens,consumption_json FROM router_budget_reservations WHERE thread_id IN ("+keys.map(()=>"?").join(",")+")").all(...keys) as Array<{state:string;max_tokens:number;consumption_json:string|null}>;
     const agg={settled:{count:0,input:0,output:0,cacheReadTokens:0},settledUnknown:{count:0,budgetTokens:0},released:{count:0},open:{count:0,budgetTokens:0}};
     for(const row of rows){
      if(row.state==="settled"){agg.settled.count+=1;try{const c=row.consumption_json?JSON.parse(row.consumption_json) as Record<string,unknown>:{};agg.settled.input+=num(c.inputTokens);agg.settled.output+=num(c.outputTokens);agg.settled.cacheReadTokens+=num(c.cacheReadTokens);}catch{}}

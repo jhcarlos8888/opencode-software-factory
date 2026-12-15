@@ -311,6 +311,6 @@ Estas dos acciones **no se ejecutaron** al desarrollar RC7 (se verificaron en en
 
 ## Documentación técnica y modalidades anteriores
 
-- `docs/claude-native-factory/` — registro por misiones: planificación, FAMR, auditoría, Misión X (§1–§5), cierre técnico RC6 (doc 25), Misión final operativa (doc 26), cierre de instalación RC8 (doc 27), instalación/primer uso (doc 28), configuración económica y OpenRouter por motor (docs 29–30), cierre de contingencias (doc 31) aceptación operativa definitiva RC8 (doc 32) y aceptación funcional de equipo completo (doc 33).
+- `docs/claude-native-factory/` — registro por misiones: planificación, FAMR, auditoría, Misión X (§1–§5), cierre técnico RC6 (doc 25), Misión final operativa (doc 26), cierre de instalación RC8 (doc 27), instalación/primer uso (doc 28), configuración económica y OpenRouter por motor (docs 29–30), cierre de contingencias (doc 31) aceptación operativa definitiva RC8 (doc 32) y aceptación funcional de equipo completo (doc 33) y cierre de trazabilidad RC8 (doc 34).
 - `README-legacy.md` — instalación clásica de OpenCode y Control Center web, conservados como modalidad separada y alternativa de continuidad. La edición nativa es el plugin de Claude Code descrito aquí; no introduces ni necesitas otro orquestador ni otra interfaz web.
 - `native/README.md` y `native/plugin/README.md` — resumen técnico del runtime y del plugin.
