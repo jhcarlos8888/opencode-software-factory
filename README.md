@@ -149,7 +149,7 @@ Tres capas que no debes confundir: **asignación** (qué especialista usa qué m
 
 El perfil **economic** es el predeterminado del launcher (`factory-claude start`/`activate` sin perfil), de `/factory:activate` sin argumento y de proyectos nuevos; un proyecto con otro perfil explícito lo conserva. Las **asignaciones globales originales no se tocan**: la matriz se aplica como superposición del perfil.
 
-| Especialista | Motor | Modelo efectivo (perfil economic) |
+| Especialista | Motor | Modelo preferido (perfil economic) |
 |---|---|---|
 | Architect | Claude | `opencode-go-claude/deepseek-v4.1-flash` |
 | Build | OpenCode | `opencode-go/mimo-v2.6-flash` |
@@ -159,24 +159,24 @@ El perfil **economic** es el predeterminado del launcher (`factory-claude start`
 | Reviewer | Claude | `opencode-go-claude/glm-5.3-flash` |
 | Tester | OpenCode | `opencode-go/mimo-v2.6-flash` |
 
-Coordinador principal preferido: DeepSeek V4.1 Flash vía OpenCode Go. `factory-claude start` (y `factory-claude coordinator auto`) selecciona ANTES de la sesión un coordinador autorizado **disponible** — Go si su cuota responde a un sondeo mínimo (caché 1 h) → OpenRouter Ember Free → LM Studio local — vía `--settings` por proceso (tu configuración global no se toca; si Claude Code no permite migrar una sesión activa, la recuperación es sesión nueva + contexto SessionStart: nunca se repiten peticiones ambiguas).
+Coordinador principal preferido: DeepSeek V4.1 Flash vía OpenCode Go. `factory-claude start` (y `factory-claude coordinator auto`) selecciona ANTES de la sesión una ruta según catálogo y evidencia de cuota: Go si el catálogo responde y no consta agotamiento vigente (el catálogo **no demuestra** cuota restante; sondeo de inferencia solo por autorización explícita) → OpenRouter Ember Free → LM Studio local — vía `--settings` por proceso (tu configuración global no se toca; si Claude Code no permite migrar una sesión activa, la recuperación es sesión nueva + contexto SessionStart: nunca se repiten peticiones ambiguas).
 
 Contingencias **persistidas** en el registro (preferencias `preferredModels` con `agent-preferred-first` + favoritos por motor; el motor jamás cambia en silencio: `allowEngineChange=false`):
 
 - **Claude Code:** Go vía Anthropic (DeepSeek/GLM/MiMo Flash, Ember Free) → OpenRouter Ember Free → Groq elegible → NVIDIA elegible → LM Studio.
 - **OpenCode:** Go del ejecutor → OpenCode Free oficial (`*-free`) → OpenRouter → Groq → NVIDIA → LM Studio. **OpenRouter es por motor:** Claude Code solo selecciona Ember Free; OpenCode tiene además DeepSeek/GLM/MiMo Flash de OpenRouter como favoritos, pero con precio real >0 verificado (DeepSeek $0.14/$0.42, GLM $0.074/$0.24, MiMo $0.14/$0.28 por 1M), por lo que quedan **deshabilitados y bloqueados** para inferencia automática (tier `balanced`, pendientes) hasta tu verificación/autorización por `models.py`. No hay variantes `:free` de esos tres en el catálogo a 2026-12-13.
 
-Favoritos por motor y proveedor (27 en la propuesta definitiva; favorito ≠ registrado ≠ autorizado ≠ elegible ≠ disponible ≠ observado — un favorito puede estar pendiente, p. ej. Groq/NVIDIA deshabilitados y sin verificar). Coste marginal cero en todo lo económico: **Use Balance jamás**, modelos de pago deshabilitados, herramientas Go-Claude aún `toolsVerified=false` mientras la cuota semanal Go siga agotada (la selección cae entonces a OpenRouter; detalle en el doc 29).
+Favoritos por motor y proveedor (27 en la propuesta definitiva; favorito ≠ registrado ≠ autorizado ≠ elegible ≠ disponible ≠ observado — un favorito puede estar pendiente, p. ej. Groq/NVIDIA deshabilitados y sin verificar). Coste marginal cero en todo lo económico: **Use Balance jamás**, modelos de pago deshabilitados, herramientas de Go y los Flash pendientes de verificación explícita; las delegaciones reales excluyen modelos sin `toolsVerified=true`. Ember Free vía OpenRouter (Claude) y OpenCode Free (OpenCode) son las contingencias demostradas (docs 32–34).
 
-Propuesta definitiva preparada (NO aplicada): `~/.local/state/factory-gateway/proposals/model-proposal-economico-definitivo.json` (`validate` OK; preview «Asignaciones: cambios 0»). Aplicación solo humana con doble hash (`configHash=2c0b5145f5ba0f0004b6cf60040a9a8d6db27cd0e53a5744f0717616c21ea83c`, `proposalHash=426066e7de4f52403bb6d812426063f30502ef57a302e50b70c26edbca589e7c`; comando exacto en el doc 31). La propuesta económica anterior (RC8) queda **superada: no aplicar**.
+La configuración económica definitiva fue aplicada en la cuenta de aceptación (27 favoritos, 22 modelos, 8 proveedores registrados y 5 habilitados; asignaciones originales intactas). En otras instalaciones, comprueba primero el estado local. Si aún necesitas aplicar la propuesta, usa el canal humano `models.py import` y un preview reciente con ambos hashes; no reutilices hashes históricos ni apliques de nuevo una propuesta ya aplicada. Consulta el doc 32 §5. La propuesta anterior queda superada.
 
 ## LM Studio local (contingencia sin coste)
 
 LM Studio puede actuar como proveedor local gratuito tras el gateway, sin clave y **solo en loopback** (`127.0.0.1`); un upstream no-loopback descarta el proveedor (fail-closed). El gateway envía el ID desnudo del modelo y usa el `usage` que el servidor LM Studio realmente devuelve si lo devuelve (no se inventa telemetría).
 
-Verificado en RC7 sobre una **copia aislada** del estado (el canónico quedó intacto y sigue deshabilitado): identidad servida, streaming con usage liquidado, y llamadas a herramientas (`tool_use`) a través del gateway. El sondeo directo además confirmó que el modo JSON estricto tipo OpenAI devuelve HTTP 400 en ese servidor; el gateway no envía `response_format`, así que no bloquea la delegación.
+Verificado inicialmente en RC7 sobre una **copia aislada** del estado: identidad servida, streaming con usage liquidado, y llamadas a herramientas (`tool_use`) a través del gateway. El sondeo directo además confirmó que el modo JSON estricto tipo OpenAI devuelve HTTP 400 en ese servidor; el gateway no envía `response_format`, así que no bloquea la delegación.
 
-Para habilitarlo en **tu** máquina (paso humano, cuando tú lo apruebes). Este procedimiento se ensayó de punta a punta sobre una **copia** del estado canónico en RC8 (preview + apply con ambos hashes + respaldo/revert) sin tocar el canónico:
+En la cuenta de aceptación RC8 ya está habilitado en el registro; su disponibilidad depende de que el servidor esté encendido. Para habilitarlo en otra instalación, utiliza el siguiente procedimiento humano. Este procedimiento se ensayó de punta a punta sobre una **copia** del estado canónico en RC8 (preview + apply con ambos hashes + respaldo/revert) sin tocar el canónico:
 
 1. Arranca LM Studio, carga `qwen3-coder-30b-a3b-instruct-q4km-autoround` y pulsa *Start Server* (puerto 1234). Verifica la evidencia de herramientas **antes** de marcar nada (un solo turno local, sin coste):
 
@@ -246,6 +246,7 @@ Consecuencia honesta: con `claude` a secas tienes plugin, MCP, hooks y activaci�
 - El contrato es el **resultado terminal** auténtico (finish_reason/result del SDK o respuesta completa del proveedor): narraciones intermedias no cuentan como resultado.
 - La certificación exige evidencia positiva completa (cobertura, identidad observada y consumo íntegramente conocido y reconciliado). **Jamás** se declara PASS por datos declarativos, ausencia de filas ni filas retrospectivas fabricadas.
 - Estado actual: núcleo y componentes con verificación de contrato extensa, pero **sin certificación integral**; quedan bloqueados B (contingencia multiproveedor real) y C (auditoría/remediación con cobertura completa). Hasta cerrarlos, **ASE está bloqueado** y el desarrollo se detiene en la aceptación operativa del propietario.
+- Aceptación funcional (doc 33): siete especialistas ejecutados acumuladamente en tres rondas y nueve MCP con operaciones comprobadas (Audit solo preflight). Aceptación Deep única (doc 34): cinco de siete especialistas completados, telemetría OpenCode y cinco handoffs verificados; el revisor falló tras consumo liquidado y el árbitro no se ejecutó. No se otorgó certificación. Las suites reportadas son 85/85 piloto y 671 + 22 orquestación.
 - La auditoría Claude real llegó a producir hallazgos parciales en intentos acotados, pero quedó `incomplete` (presupuesto de validación, cooldown de proveedor free, consumo desconocido puntual): sin cobertura completa ni consumo conocido no hay remediación ni certificación.
 
 ## Seguridad
@@ -292,13 +293,13 @@ rm -rf native/dist && python3 native/build.py
 
 - Sin certificación integral; B y C bloqueados; ASE bloqueado. RC ≠ certificación.
 - La delegación real demostrada en vivo es limitada (p. ej. OpenRouter gratuito verificado; Groq deshabilitado por límites que el CLI auxiliar no reconcilia; NVIDIA no habilitado por términos). Las pruebas de contrato no demuestran acceso a proveedores reales, y una respuesta real de un modelo tampoco certifica el flujo completo.
-- LM Studio quedó probado sobre una copia aislada del estado; su habilitación canónica es un paso humano pendiente de aprobación (ver siguiente sección).
+- LM Studio está habilitado en la cuenta de aceptación, con prueba local de respuesta del coordinador. La disponibilidad del servidor y una delegación completa siguen siendo verificaciones distintas.
 - Hubo una aserción de orquestación intermitente (`ERR_ASSERTION 3≠2`) observada una sola vez bajo carga, no reproducida en decenas de corridas posteriores: registrada como transitorio no reproducido, sin debilitar ninguna aserción. Debe vigilarse en la aceptación.
 - Se conserva un consumo histórico ambiguo que bloquea la certificación de esa corrida concreta de forma permanente: es el precio honesto de no inventar datos.
 
 ## Qué requiere tu aprobación expresa en esta cuenta
 
-Estas dos acciones **no se ejecutaron** al desarrollar RC7 (se verificaron en entornos aislados) y requieren tu orden explícita:
+Estas acciones se ejecutaron posteriormente en la cuenta de aceptación RC8. En una instalación nueva o para cambios futuros, requieren autorización explícita:
 
 1. **Instalación persistente en la cuenta real de Claude Code**
 
