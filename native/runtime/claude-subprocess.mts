@@ -54,6 +54,15 @@ export function sdkChildEnv():Record<string,string>{
  // ENABLE_TOOL_SEARCH=false todas las herramientas autorizadas cargan
  // upfront (conjunto ya acotado por allowedTools/disallowedTools).
  out.ENABLE_TOOL_SEARCH="false";
+ // P0 reviewer (evidencia sintética test_aux_request_fingerprint): el CLI
+ // emite en paralelo una petición auxiliar de GENERACIÓN DE TÍTULO de sesión
+ // ("You are naming a coding session…", tools=0) que aborta al terminar el
+ // turno principal si aún no respondió; en el gateway eso es un
+ // client-cancelled → settled_unknown → reconciliación fallida de TODA la
+ // delegación pese a éxito del turno. En sesiones delegadas headless el
+ // título es cosmético: se desactiva en el hijo del SDK (jamás en el
+ // coordinador). Verificado sintéticamente: sin petición de título.
+ out.CLAUDE_CODE_DISABLE_TERMINAL_TITLE="1";
  return out;
 }
 /** Valida que la URL del gateway sea loopback HTTP sin credenciales ni query.

@@ -2155,6 +2155,75 @@ class Pilot(unittest.TestCase):
                 if gw.stdout: gw.stdout.close()
                 if gw.stderr: gw.stderr.close()
 
+    def test_claude_delegate_no_title_aux_request(self):
+        # P0 raíz del reviewer inestable (huella sintética): el CLI emitía en
+        # paralelo una petición de título de sesión ("You are naming a coding
+        # session…") que abortaba al acabar el turno → client-cancelled →
+        # settled_unknown → reconciliación fallida. Regresión: con
+        # CLAUDE_CODE_DISABLE_TERMINAL_TITLE en el hijo del adaptador NO debe
+        # existir petición de título y la delegación liquida todo settled
+        # aunque una petición lenta hubiera sido el título (aquí se retrasa
+        # 8 s cualquier petición de título que aparezca).
+        import threading
+        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        seen=[]
+        def is_title(b):
+            sysb=b.get("system")
+            txt=json.dumps(sysb) if sysb is not None else ""
+            return "naming a coding session" in txt
+        class Up(BaseHTTPRequestHandler):
+            def log_message(self,*a): pass
+            def do_POST(self):
+                raw=self.rfile.read(int(self.headers.get("content-length",0)))
+                try: b=json.loads(raw)
+                except Exception: b={}
+                title=is_title(b); seen.append({"title":title,"stream":b.get("stream"),"tools":len(b.get("tools") or [])})
+                if title: threading.Event().wait(8)
+                mid=b.get("model","synthetic-claude")
+                if not b.get("stream"):
+                    self.send_response(200);self.send_header("content-type","application/json");self.end_headers()
+                    self.wfile.write(json.dumps({"id":"msg_syn","type":"message","role":"assistant","model":mid,"content":[{"type":"text","text":"OK synthetic"}],"stop_reason":"end_turn","usage":{"input_tokens":42,"output_tokens":7}}).encode());return
+                self.send_response(200);self.send_header("content-type","text/event-stream");self.end_headers()
+                def ev(x): self.wfile.write(("data: "+json.dumps(x)+"\n\n").encode());self.wfile.flush()
+                ev({"type":"message_start","message":{"id":"msg_syn","type":"message","role":"assistant","model":mid,"content":[],"stop_reason":None,"usage":{"input_tokens":42,"output_tokens":0}}})
+                ev({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})
+                ev({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OK synthetic"}})
+                ev({"type":"content_block_stop","index":0})
+                ev({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}})
+                ev({"type":"message_stop"})
+        up=ThreadingHTTPServer(("127.0.0.1",0),Up);threading.Thread(target=up.serve_forever,daemon=True).start()
+        gw=None
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                state,project,db,rid,call=self._seed_claude_run(d,exact="openrouter/synthetic-claude",agents=("reviewer",))
+                gw_env={**os.environ,"FACTORY_GATEWAY_PORT":"0","FACTORY_GATEWAY_TOKEN":"synthetic-global","FACTORY_GATEWAY_STATE_DIR":str(state),"FACTORY_GATEWAY_REQUIRE_REGISTRY":"1","FACTORY_GATEWAY_PROVIDERS":"openrouter","FACTORY_GATEWAY_UPSTREAM_OPENROUTER":f"http://127.0.0.1:{up.server_address[1]}/v1","FACTORY_GATEWAY_PROTOCOL_OPENROUTER":"anthropic","FACTORY_GATEWAY_MODELS":"openrouter/synthetic-claude","FACTORY_GATEWAY_TIMEOUT_MS":"60000"}
+                gw_env.pop("FACTORY_NATIVE_CLAUDE_QUERY_MODULE",None)
+                gw=subprocess.Popen(["node",str(PLUGIN/"runtime/gateway.mjs")],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=gw_env,cwd=str(ROOT))
+                info=json.loads(gw.stdout.readline())
+                real_env=dict(os.environ,FACTORY_STATE_DIR=str(state),FACTORY_NATIVE_CLAUDE_REAL="1",FACTORY_NATIVE_CLAUDE_GATEWAY_URL=f"http://127.0.0.1:{info['port']}",FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS="1000000",FACTORY_NATIVE_CLAUDE_TIMEOUT_MS="120000",FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL="1")
+                real_env.pop("FACTORY_NATIVE_CLAUDE_QUERY_MODULE",None);real_env.pop("FACTORY_NATIVE_CLAUDE_CONTRACT",None)
+                r=call("delegate.mjs","run_delegation",{"runId":rid,"agentId":"reviewer","instructions":"Reply exactly: OK"},real_env)
+                self.assertFalse(r["result"]["isError"],json.dumps(r)[:600])
+                out=body(r); self.assertEqual(out["mode"],"real"); self.assertTrue(out["usageKnown"])
+                self.assertTrue(seen and all(not x["title"] for x in seen),json.dumps(seen)[:400])
+                gw.terminate()
+                try: gw.wait(timeout=5)
+                except subprocess.TimeoutExpired: gw.kill();gw.wait()
+                if gw.stdout: gw.stdout.close()
+                if gw.stderr: gw.stderr.close()
+                gw=None
+                with _conn(db) as c:
+                    states=[x[0] for x in c.execute("SELECT state FROM router_budget_reservations").fetchall()]
+                self.assertTrue(states and all(x=="settled" for x in states),str(states))
+        finally:
+            up.shutdown();up.server_close()
+            if gw:
+                gw.terminate()
+                try: gw.wait(timeout=5)
+                except subprocess.TimeoutExpired: gw.kill();gw.wait()
+                if gw.stdout: gw.stdout.close()
+                if gw.stderr: gw.stderr.close()
+
     def test_adapter_error_diagnostic_surfaces_code_and_message(self):
         # P0: el adaptador reporta {error,code} por stdout y sale 2; el error
         # de delegación debe conservar adapterCode+mensaje (doc 36 perdió la causa).
