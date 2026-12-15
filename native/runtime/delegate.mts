@@ -3,6 +3,7 @@ import {homedir} from "node:os";
 import {dirname,join,resolve} from "node:path";
 import {accessSync,constants,mkdirSync,readFileSync,realpathSync,rmSync,statSync} from "node:fs";
 import {spawn,execFile,type ChildProcess} from "node:child_process";
+import {DatabaseSync} from "node:sqlite";
 import {fileURLToPath} from "node:url";
 import {createServer as netServer} from "node:net";
 import {request as httpRequest} from "node:http";
@@ -253,7 +254,7 @@ async function runClaudeReal(runId:string,agentId:string,args:Record<string,unkn
  const allowUnsandboxed=process.env.FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL==="1";
  if(sandboxEnabledFromEnv()||!allowUnsandboxed){
   if(!findBwrap())return blocked("Claude real (sandbox): bwrap no disponible; la ruta productiva exige sandbox o el reconocimiento explícito FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL=1 del operador; fail-closed.");
-  const gc=activeSandboxGrant(explicitReal,projectReal);
+  const gc=activeSandboxGrant(explicitReal,projectReal,new Date(),"ro");
   if(!gc.grant)return blocked("Claude real (sandbox): "+gc.reason+". Sin grant vigente solo cabe FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL=1 del operador, reconociendo el riesgo.");
   if(gc.grant.access!=="ro")return blocked("Claude real (sandbox): esta ruta es read-only y exige grant de solo lectura.");
   const netBlock=sandboxServerBlockReason(gc.grant);
@@ -562,9 +563,12 @@ async function call(name:unknown,a:unknown){
     addExecutionEvent(runId,"delegate","delegation-blocked",reason);
     return {runId,agentId,blocked:true,reason,authorizesExecution:false};
    }
-   const gc=activeSandboxGrant(explicitReal,process.cwd());
+   // Selección por necesidad: edición exige el grant rw; lectura prefiere
+   // el ro si coexiste (menor privilegio físico) y si no, el vigente.
+   let gc=activeSandboxGrant(explicitReal,process.cwd(),new Date(),wantsEdit?"rw":undefined);
+   if(!wantsEdit&&gc.grant&&gc.grant.access==="rw"){const gcRo=activeSandboxGrant(explicitReal,process.cwd(),new Date(),"ro");if(gcRo.grant)gc=gcRo;}
    if(!gc.grant){
-    const reason="Bloqueada (sandbox §4): "+gc.reason+".";
+    const reason="Bloqueada (sandbox §4): "+gc.reason+(wantsEdit?" Para edición se exige un grant de sandbox rw vigente (el ro jamás se convierte automáticamente en rw).":".");
     addExecutionEvent(runId,"delegate","delegation-blocked",reason);
     return {runId,agentId,blocked:true,reason,authorizesExecution:false};
    }
@@ -655,8 +659,33 @@ async function call(name:unknown,a:unknown){
    let spawnFile=engineBinary!;let spawnArgs=serveArgs;
    let spawnEnv:Record<string,string>=engineChildEnv?{...process.env,...engineChildEnv}:process.env;
    if(sandboxGrant&&sandboxExecutor){
-    const sandboxEnv=buildSandboxEnv({executor:sandboxExecutor,extra:engineChildEnv??{}});
-    const spec=buildSandboxCommand({binary:engineBinary!,args:serveArgs,projectPath:process.cwd(),executorRoot:sandboxExecutor.root,grant:sandboxGrant,env:sandboxEnv,serverMode:true});
+    // P0 (causa raíz del serve confinado sin auth): el perfil OpenCode del
+    // host (BD aprovisionada por prepareFactoryOpenCodeEnvironment) no está
+    // enlazado al sandbox, así que el serve nacía sin credenciales (turnos
+    // vacíos). Corrección acotada: las XDG del ejecutor quedan DENTRO de la
+    // raíz efímera y se aprovisiona una copia consistente de la BD del
+    // perfil (VACUUM INTO vía node:sqlite: WAL consistente, sin copiar
+    // archivos vivos) + la configuración del host enlazada RO en su misma
+    // ruta (opencode.json no contiene credenciales: la auth vive en la BD).
+    // El estado administrativo autoritativo jamás se enlaza ni se escribe.
+    const inheritedEnv:Record<string,string>={...(engineChildEnv??{})};
+    delete inheritedEnv.XDG_DATA_HOME;delete inheritedEnv.XDG_STATE_HOME;delete inheritedEnv.XDG_CACHE_HOME;
+    const extraRoBinds:string[]=[];
+    if(engineMode==="real"){
+     const profileDb=join(explicitReal,"control-center","opencode-profile","data","opencode","opencode.db");
+     try{
+      if(statSync(profileDb).isFile()){
+       const destDb=join(sandboxExecutor.data,"opencode","opencode.db");
+       mkdirSync(dirname(destDb),{recursive:true,mode:0o700});
+       const srcDb=new DatabaseSync(profileDb,{readOnly:true});
+       try{srcDb.exec("VACUUM INTO '"+destDb.replace(/'/g,"''")+"'");}finally{srcDb.close();}
+      }
+     }catch{/* sin BD aprovisionada el serve lo evidenciará en el turno; jamás inventar credenciales */}
+     const hostConfig=join(homedir(),".config","opencode");
+     try{if(statSync(hostConfig).isDirectory()){extraRoBinds.push(hostConfig);inheritedEnv.XDG_CONFIG_HOME=hostConfig;}}catch{}
+    }
+    const sandboxEnv=buildSandboxEnv({executor:sandboxExecutor,extra:inheritedEnv});
+    const spec=buildSandboxCommand({binary:engineBinary!,args:serveArgs,projectPath:process.cwd(),executorRoot:sandboxExecutor.root,grant:sandboxGrant,env:sandboxEnv,serverMode:true,extraRoBinds});
     spawnFile=spec.file;spawnArgs=spec.args;spawnEnv={}; // bwrap aplica --clearenv + lista explícita
     appendSandboxReceipt(explicitReal,{kind:"delegate-opencode-server",agentId,model:modelId,projectPath:process.cwd(),access:sandboxGrant.access,network:sandboxGrant.network,unshareNet:spec.unshareNet,envKeys:spec.envKeys,binary:engineBinary,grantId:sandboxGrant.id,executorRoot:spec.executorRoot});
    }

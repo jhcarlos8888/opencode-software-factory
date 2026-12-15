@@ -44,12 +44,16 @@ export function readSandboxGrants(stateDir:string):{grants:SandboxGrant[];error:
   return {grants:[],error:"grants ilegibles: "+String(e).slice(0,100)};
  }
 }
-export function activeSandboxGrant(stateDir:string,projectPath:string,at=new Date()):{grant:SandboxGrant|null;reason:string}{
+export function activeSandboxGrant(stateDir:string,projectPath:string,at=new Date(),access?:"ro"|"rw"):{grant:SandboxGrant|null;reason:string}{
  const {grants,error}=readSandboxGrants(stateDir);
  if(error)return {grant:null,reason:"sin grant de sandbox utilizable ("+error+")"};
  const target=resolve(projectPath);
- const g=grants.find(x=>x.projectPath===target&&!x.revoked&&new Date(x.expiresAt).getTime()>at.getTime());
- if(!g)return {grant:null,reason:"ningún grant de sandbox vigente para "+target+" (conceder vía CLI humana models.py sandbox-grant; el LLM no puede auto-concederse)"};
+ // Un proyecto puede tener grants ro y rw coexistentes (p. ej. consultivo
+ // Claude ro + edición OpenCode rw): se selecciona por el acceso que la
+ // ruta EXIGE; jamás se eleva un grant ro a rw ni se usa un rw donde la
+ // ruta exige ro por diseño.
+ const g=grants.find(x=>x.projectPath===target&&!x.revoked&&new Date(x.expiresAt).getTime()>at.getTime()&&(access===undefined||x.access===access));
+ if(!g)return {grant:null,reason:"ningún grant de sandbox vigente"+(access?(" (access "+access+")"):"")+" para "+target+" (conceder vía CLI humana models.py sandbox-grant; el LLM no puede auto-concederse)"};
  return {grant:g,reason:"ok"};
 }
 export interface SandboxExecutorRoot{root:string;home:string;data:string;state:string;cache:string}

@@ -423,6 +423,32 @@ class Pilot(unittest.TestCase):
             reviewer=[a for a in snap2["agents"] if a["agentId"]=="reviewer"][0]
             self.assertEqual(reviewer["status"],"failed")
             self.assertIn("delegation-budget-exceeded",{e["kind"] for e in snap2["events"]})
+    def test_opencode_sandboxed_serve_workspace_write(self):
+        # P0: el serve OpenCode confinado con bwrap y grant rw ejecuta con
+        # reglas workspace-write (la mecánica que antes nacía sin perfil).
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as proj:
+            projr=str(pathlib.Path(proj).resolve())
+            slog=os.path.join(projr,"sessions.jsonl")  # dentro del bind rw: visible al mock confinado
+            # Mock propio con la ruta del log horneada: el entorno del sandbox
+            # está scrubbed y no hereda FACTORY_MOCK_SESSION_LOG.
+            mock_src=(ROOT/"test"/"opencode-mock.mjs").read_text().replace("process.env.FACTORY_MOCK_SESSION_LOG",json.dumps(slog))
+            mock=os.path.join(projr,"fake-opencode.mjs"); pathlib.Path(mock).write_text(mock_src); os.chmod(mock,0o755)
+            env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_OPENCODE_ENABLED="1",FACTORY_NATIVE_OPENCODE_MOCK=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="30000",FACTORY_ROUTER_ALLOW_LEGACY="1",FACTORY_SANDBOX_BWRAP="1")
+            tid=body(rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Serve confinado ww"})],projr,env)[0])["threadId"]
+            db=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
+            db.execute("INSERT OR REPLACE INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES ('build','opencode','opencode-go/deepseek-v4.1-flash','workspace-write','manual',1,datetime('now'))")
+            db.commit(); db.close()
+            grants={"version":1,"grants":[{"id":"serve-ww-1","projectPath":projr,"access":"rw","network":"loopback-only","createdAt":"2026-01-01T00:00:00.000Z","expiresAt":"2099-01-01T00:00:00.000Z","revoked":False}]}
+            pathlib.Path(d,"sandbox-grants.json").write_text(json.dumps(grants))
+            rid=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["build"]})],projr,env)[0])["runId"]
+            ok=body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"build","instructions":"aplica el cambio autorizado","taskNature":"write","requiresEdit":True})],projr,env)[0])
+            self.assertEqual(ok.get("mode"),"controlled",json.dumps(ok)[:500])
+            recs=[json.loads(x) for x in pathlib.Path(slog).read_text().splitlines() if x.strip()]
+            self.assertTrue(any(x["action"]=="edit" and x["resource"]=="*" and x["effect"]=="allow" for x in recs[-1]["permissions"]))
+            receipts=pathlib.Path(d,"sandbox-receipts.jsonl")
+            self.assertTrue(receipts.is_file())
+            self.assertIn("delegate-opencode-server",receipts.read_text())
+
     def test_effective_permissions_intersection_precheck(self):
         # P0: permisos efectivos por intersección (rol ∩ asignación ∩ tarea ∩
         # autorización ∩ grant sandbox), comprobación PREVIA sin inferencia:
