@@ -550,6 +550,13 @@ print(",".join(ms))')"
   export FACTORY_SANDBOX_BWRAP="${FACTORY_SANDBOX_BWRAP:-1}"
   export FACTORY_NATIVE_CLAUDE_GATEWAY_URL="http://127.0.0.1:$port"
   export FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS="${FACTORY_CLAUDE_BUDGET_TOKENS:-200000}"
+  # P0 arranque cotidiano: la ruta OpenCode delega igual que Claude, con
+  # topes explícitos y acotados (el operador puede fijarlos o desactivar
+  # con FACTORY_NATIVE_OPENCODE_REAL=0). Sin esto, las sesiones interactivas
+  # quedaban sin motor auxiliar utilizable y solo los harness lo habilitaban.
+  export FACTORY_NATIVE_OPENCODE_REAL="${FACTORY_NATIVE_OPENCODE_REAL:-1}"
+  export FACTORY_NATIVE_OPENCODE_BUDGET_TOKENS="${FACTORY_NATIVE_OPENCODE_BUDGET_TOKENS:-60000}"
+  export FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="${FACTORY_NATIVE_OPENCODE_TIMEOUT_MS:-300000}"
   # Auto-activación de primer uso (§5): si el proyecto jamás tuvo fila de
   # activación, `start` (gesto expreso del operador) lo activa con el perfil
   # FACTORY_ACTIVATION_PROFILE (def. economic: perfil predeterminado del propietario). Si fue DESACTIVADO antes, se

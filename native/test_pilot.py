@@ -423,6 +423,74 @@ class Pilot(unittest.TestCase):
             reviewer=[a for a in snap2["agents"] if a["agentId"]=="reviewer"][0]
             self.assertEqual(reviewer["status"],"failed")
             self.assertIn("delegation-budget-exceeded",{e["kind"] for e in snap2["events"]})
+    def test_effective_permissions_intersection_precheck(self):
+        # P0: permisos efectivos por intersección (rol ∩ asignación ∩ tarea ∩
+        # autorización ∩ grant sandbox), comprobación PREVIA sin inferencia:
+        # lo que exige edición sin capacidad se bloquea antes de reservar.
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as proj:
+            projr=str(pathlib.Path(proj).resolve())
+            slog=os.path.join(d,"sessions.jsonl")
+            env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_OPENCODE_ENABLED="1",FACTORY_NATIVE_OPENCODE_MOCK=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="30000",FACTORY_ROUTER_ALLOW_LEGACY="1",FACTORY_MOCK_SESSION_LOG=slog)
+            tid=body(rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Permisos efectivos P0"})],ROOT,env)[0])["threadId"]
+            db=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
+            for agent,prof in (("architect","workspace-write"),("build","workspace-write"),("implementer","workspace-write"),("tester","workspace-write")):
+                db.execute("INSERT OR REPLACE INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES (?,'opencode','opencode-go/deepseek-v4.1-flash',?,'manual',1,datetime('now'))",(agent,prof))
+            db.commit(); db.close()
+            rid=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect","build","tester"]})],projr,env)[0])["runId"]
+            snap=body(rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],projr,env)[0])
+            profs={a["agentId"]:a["permissionProfile"] for a in snap["agents"]}
+            self.assertEqual(profs["architect"],"read-only")   # consultivo recortado por rol
+            self.assertEqual(profs["build"],"workspace-write") # writer conserva la asignación
+            self.assertEqual(profs["tester"],"read-only")      # tester acotado
+            # Consultivo que exige edición: bloqueado sin crear sesión (sin inferencia)
+            blocked=body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":"edita algo","requiresEdit":True})],projr,env)[0])
+            self.assertTrue(blocked["blocked"]); self.assertIn("capacidades previas",blocked["reason"])
+            self.assertFalse(os.path.exists(slog))
+            # Tester no edita (las pruebas las ejecuta el harness): bloqueado por rol
+            blocked_t=body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"tester","instructions":"edita y prueba","taskNature":"write"})],projr,env)[0])
+            self.assertTrue(blocked_t["blocked"]); self.assertFalse(os.path.exists(slog))
+            # Writer con tarea de escritura (controlado): sesión con reglas workspace-write
+            ok=body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"build","instructions":"aplica el cambio mínimo en el archivo autorizado","taskNature":"write"})],projr,env)[0])
+            self.assertEqual(ok.get("mode"),"controlled",json.dumps(ok)[:400])
+            self.assertTrue(os.path.exists(slog))
+            recs=[json.loads(x) for x in pathlib.Path(slog).read_text().splitlines() if x.strip()]
+            perms=recs[-1]["permissions"]
+            edit_star=[i for i,x in enumerate(perms) if x["action"]=="edit" and x["resource"]=="*" and x["effect"]=="allow"]
+            self.assertTrue(edit_star)
+            self.assertTrue(any(x["action"]=="edit" and x["effect"]=="deny" and x["resource"]!="*" for x in perms[edit_star[0]:]))
+            self.assertTrue(any(x["action"]=="shell" and x["effect"]=="deny" for x in perms))
+            # Tester en naturaleza test: read-only acotado, turno válido
+            okt=body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"tester","instructions":"verifica con la evidencia del harness","taskNature":"test"})],projr,env)[0])
+            self.assertEqual(okt.get("mode"),"controlled",json.dumps(okt)[:400])
+            snap=body(rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],projr,env)[0])
+            kinds=[e["kind"] for e in snap["events"]]
+            self.assertIn("delegation-permissions",kinds)
+            perm_msgs=[e["message"] for e in snap["events"] if e["kind"]=="delegation-permissions"]
+            self.assertTrue(any('"profile":"workspace-write"' in m for m in perm_msgs))
+            self.assertTrue(any('"profile":"read-only"' in m for m in perm_msgs))
+            # P1: finish_run no puede declarar succeeded con objetivo fallido
+            bad=rpc("ledger.mjs",[tool(1,"finish_run",{"runId":rid,"status":"succeeded","objectiveStatus":"not-achieved"})],projr,env)[0]
+            self.assertTrue(bad["result"]["isError"])
+            bad2=rpc("ledger.mjs",[tool(1,"finish_run",{"runId":rid,"status":"succeeded","testsStatus":"failed"})],projr,env)[0]
+            self.assertTrue(bad2["result"]["isError"])
+            # (architect quedó queued bloqueado: la ronda no puede ser succeeded aún)
+            bad3=rpc("ledger.mjs",[tool(1,"finish_run",{"runId":rid,"status":"succeeded","objectiveStatus":"achieved","testsStatus":"passed"})],projr,env)[0]
+            self.assertTrue(bad3["result"]["isError"])
+            # Modo REAL con grant ro: la escritura se bloquea ANTES de reservar presupuesto
+            grants={"version":1,"grants":[{"id":"perm-test-ro","projectPath":projr,"access":"ro","network":"loopback-only","createdAt":"2026-01-01T00:00:00.000Z","expiresAt":"2099-01-01T00:00:00.000Z","revoked":False}]}
+            pathlib.Path(d,"sandbox-grants.json").write_text(json.dumps(grants))
+            envr=dict(env,FACTORY_NATIVE_OPENCODE_REAL="1",FACTORY_NATIVE_OPENCODE_BUDGET_TOKENS="60000",FACTORY_SANDBOX_BWRAP="1")
+            envr.pop("FACTORY_NATIVE_OPENCODE_MOCK",None); envr.pop("FACTORY_NATIVE_OPENCODE_ENABLED",None)
+            rpc("router.mjs",[tool(1,"router_status",{})],projr,envr)  # crea el esquema FAMR en la BD del fixture
+            rid2=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["build"]})],projr,envr)[0])["runId"]
+            blocked_r=body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid2,"agentId":"build","instructions":"edita el archivo","taskNature":"write"})],projr,envr)[0])
+            self.assertTrue(blocked_r["blocked"],json.dumps(blocked_r)[:400])
+            self.assertIn("grant de sandbox rw",blocked_r["reason"])
+            conn=sqlite3.connect(os.path.join(d,"control-center","control-center.sqlite"))
+            nres=conn.execute("SELECT COUNT(*) FROM router_budget_reservations WHERE thread_id=?",(rid2,)).fetchone()[0]
+            conn.close()
+            self.assertEqual(nres,0)  # cero reservas: bloqueo previo a consumir
     def test_telemetry_handoff_ledger_p0(self):
         # P0: telemetría real (contrato v2 por mensajes), handoffs emitidos por
         # el runtime antes de pedirlos, consolidación get_usage por modalidad
@@ -3328,7 +3396,8 @@ console.log(JSON.stringify(out));
         # Mock que ACEPTA el prompt y destruye el socket sin responder (§3):
         # el cliente no puede saber si hubo efectos ⇒ resultado desconocido.
         src=(ROOT/"test"/"opencode-mock.mjs").read_text()
-        src=src.replace('import {createServer} from "node:http";','import {createServer} from "node:http";\nimport {appendFileSync} from "node:fs";')
+        if 'appendFileSync' not in src.split("const sessions")[0]:
+            src=src.replace('import {createServer} from "node:http";','import {createServer} from "node:http";\nimport {appendFileSync} from "node:fs";')
         seg="   const body=await readBody(req);\n   const text=String(body.text??\"\");"
         assert seg in src
         src=src.replace(seg,"   const body=await readBody(req);\n   try{appendFileSync(process.env.DROP_MARKER,\"x\");}catch{}\n   req.socket.destroy(); return;\n   const text=String(body.text??\"\");",1)

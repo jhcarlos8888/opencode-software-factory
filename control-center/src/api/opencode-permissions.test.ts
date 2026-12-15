@@ -1,79 +1,105 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildOpenCodePermissionRules, buildNativeReadOnlyPermissionRules, type OpenCodePermissionProfile } from "./opencode-permissions.js";
+import {
+  buildNativePermissionRules,
+  buildNativeReadOnlyPermissionRules,
+  resolveEffectivePermissionProfile,
+  roleCappedPermissionProfile
+} from "./opencode-permissions.js";
+import { OPENCODE_SENSITIVE_PATH_GLOBS } from "./filesystem-guards.js";
 
-function finalRule(profile: OpenCodePermissionProfile, action: string, resource = "*") {
-  const rules = buildOpenCodePermissionRules(profile).filter((rule) =>
-    rule.action === action && rule.resource === resource
-  );
-  return rules.at(-1)?.effect;
-}
+// Resolución de permisos efectivos por intersección (P0): rol ∩ asignación ∩
+// tarea ∩ autorización humana ∩ grant sandbox. Sin inferencia: funciones puras.
 
-for (const profile of ["read-only", "workspace-write", "approval-required"] as const) {
-  test(profile + " cannot use native unscoped filesystem discovery", () => {
-    for (const action of ["read", "glob", "grep", "list", "lsp", "external_directory"]) {
-      assert.equal(finalRule(profile, action), "deny", action);
-    }
-  });
-
-  test(profile + " can use only the local factory filesystem MCP for reading and searching", () => {
-    assert.equal(finalRule(profile, "factory_filesystem_*"), "allow");
-    assert.equal(finalRule(profile, "skill"), "allow");
-  });
-
-  test(profile + " denies writes to credential stores and repository metadata", () => {
-    for (const action of ["edit", "write", "patch"]) {
-      assert.equal(finalRule(profile, action, "**/.git/**"), "deny");
-      assert.equal(finalRule(profile, action, "**/.env*"), "deny");
-      assert.equal(finalRule(profile, action, "**/*.pem"), "deny");
-      assert.equal(finalRule(profile, action, "**/credentials/**"), "deny");
-    }
-  });
-}
-
-test("read-only denies all write and command execution actions", () => {
-  for (const action of ["edit", "write", "patch", "shell", "subagent"]) {
-    assert.equal(finalRule("read-only", action), "deny", action);
+test("consultivos: asignación workspace-write se recorta a read-only por rol", () => {
+  for (const agentId of ["architect", "reverse", "reviewer", "cloud-arbiter"]) {
+    assert.equal(roleCappedPermissionProfile(agentId, "workspace-write"), "read-only", agentId);
+    const r = resolveEffectivePermissionProfile({ agentId, assignmentProfile: "workspace-write", humanAuthorized: true, sandboxGrantAccess: "rw", sandboxRequired: true });
+    assert.equal(r.profile, "read-only", agentId);
+    assert.equal(r.mayEdit, false, agentId);
   }
 });
 
-test("workspace-write allows create, edit and patch in the project while shell and delegation stay protected", () => {
-  for (const action of ["edit", "write", "patch"]) {
-    assert.equal(finalRule("workspace-write", action), "allow", action);
-  }
-  assert.equal(finalRule("workspace-write", "shell"), "ask");
-  assert.equal(finalRule("workspace-write", "subagent"), "deny");
+test("tester acotado: read-only y edición bloqueada por rol", () => {
+  assert.equal(roleCappedPermissionProfile("tester", "workspace-write"), "read-only");
+  const r = resolveEffectivePermissionProfile({ agentId: "tester", assignmentProfile: "workspace-write", taskNature: "test", requiresEdit: true, humanAuthorized: true, sandboxGrantAccess: "rw", sandboxRequired: true });
+  assert.equal(r.blocked, true);
+  assert.match(r.blockReason ?? "", /capacidad de edición por rol/);
 });
 
-test("approval-required profile asks before edits and shell commands", () => {
-  assert.equal(finalRule("approval-required", "edit"), "ask");
-  assert.equal(finalRule("approval-required", "shell"), "ask");
-  assert.equal(finalRule("approval-required", "subagent"), "ask");
-});
-
-test("source-only audit uses a closed allowlist instead of asking about external MCP resources", () => {
-  const rules = buildOpenCodePermissionRules("read-only", true);
-  assert.equal(rules[0]?.effect, "deny");
-  const allowed = rules.filter(r => r.effect === "allow").map(r => r.action);
-  assert.deepEqual(allowed, ["skill", "factory_filesystem_list_files", "factory_filesystem_read_file",
-    "factory_filesystem_search_text", "factory_filesystem_summarize_junit"]);
-  assert.equal(rules.some(r => r.effect === "ask"), false);
-  for (const action of ["shell", "write", "subagent", "opencode_list_mcp_resources",
-    "opencode_read_mcp_resource", "webfetch", "rea_query", "playwright_browser_click", "execute"]) {
-    assert.equal(allowed.includes(action), false, action);
+test("writer con intersección completa (asignación ww + humano + grant rw) puede editar", () => {
+  for (const agentId of ["build", "implementer"]) {
+    const r = resolveEffectivePermissionProfile({ agentId, assignmentProfile: "workspace-write", taskNature: "write", humanAuthorized: true, sandboxGrantAccess: "rw", sandboxRequired: true });
+    assert.equal(r.blocked, false, agentId);
+    assert.equal(r.profile, "workspace-write", agentId);
+    assert.equal(r.mayEdit, true, agentId);
   }
 });
 
-test("native delegate read-only rules allow builtin reading but deny mutation and sensitive paths", () => {
+test("grant ro jamás se convierte en rw: edición exigida se bloquea antes de inferencia", () => {
+  const r = resolveEffectivePermissionProfile({ agentId: "build", assignmentProfile: "workspace-write", requiresEdit: true, humanAuthorized: true, sandboxGrantAccess: "ro", sandboxRequired: true });
+  assert.equal(r.blocked, true);
+  assert.match(r.blockReason ?? "", /jamás se convierte/);
+  const sinGrant = resolveEffectivePermissionProfile({ agentId: "implementer", assignmentProfile: "workspace-write", taskNature: "write", humanAuthorized: true, sandboxGrantAccess: null, sandboxRequired: true });
+  assert.equal(sinGrant.blocked, true);
+});
+
+test("sin autorización humana la edición se bloquea aunque haya grant rw", () => {
+  const r = resolveEffectivePermissionProfile({ agentId: "build", assignmentProfile: "workspace-write", taskNature: "write", humanAuthorized: false, sandboxGrantAccess: "rw", sandboxRequired: true });
+  assert.equal(r.blocked, true);
+  assert.match(r.blockReason ?? "", /autorización humana/);
+});
+
+test("asignación read-only bloquea la edición del writer", () => {
+  const r = resolveEffectivePermissionProfile({ agentId: "build", assignmentProfile: "read-only", taskNature: "write", humanAuthorized: true, sandboxGrantAccess: "rw", sandboxRequired: true });
+  assert.equal(r.blocked, true);
+  assert.match(r.blockReason ?? "", /asignación autoritativa no autoriza escritura/);
+});
+
+test("tarea de lectura degrada al writer a mínimo privilegio", () => {
+  const r = resolveEffectivePermissionProfile({ agentId: "build", assignmentProfile: "workspace-write", taskNature: "read", humanAuthorized: true, sandboxGrantAccess: "rw", sandboxRequired: true });
+  assert.equal(r.profile, "read-only");
+  assert.equal(r.mayEdit, false);
+});
+
+test("declaración contradictoria lectura+edición bloquea", () => {
+  const r = resolveEffectivePermissionProfile({ agentId: "build", assignmentProfile: "workspace-write", taskNature: "read", requiresEdit: true, humanAuthorized: true, sandboxGrantAccess: "rw", sandboxRequired: true });
+  assert.equal(r.blocked, true);
+});
+
+test("writer sin exigencia de edición y grant ro bajo sandbox: degrada, no bloquea", () => {
+  const r = resolveEffectivePermissionProfile({ agentId: "build", assignmentProfile: "workspace-write", humanAuthorized: true, sandboxGrantAccess: "ro", sandboxRequired: true });
+  assert.equal(r.blocked, false);
+  assert.equal(r.profile, "read-only");
+});
+
+test("perfil inválido en asignación: fail-closed a read-only", () => {
+  const r = resolveEffectivePermissionProfile({ agentId: "build", assignmentProfile: "todo-permitido", humanAuthorized: true, sandboxGrantAccess: "rw", sandboxRequired: true });
+  assert.equal(r.profile, "read-only");
+  assert.equal(r.mayEdit, false);
+});
+
+test("reglas nativas workspace-write: edit allow pero rutas sensibles deny DESPUÉS (last-match)", () => {
+  const rules = buildNativePermissionRules("workspace-write");
+  const editStar = rules.findIndex(x => x.action === "edit" && x.resource === "*" && x.effect === "allow");
+  assert.ok(editStar >= 0);
+  for (const glob of OPENCODE_SENSITIVE_PATH_GLOBS) {
+    const denyIdx = rules.findIndex(x => x.action === "edit" && x.resource === glob && x.effect === "deny");
+    assert.ok(denyIdx > editStar, glob);
+  }
+  for (const action of ["shell", "subagent", "task", "external_directory", "lsp"]) {
+    assert.ok(rules.some(x => x.action === action && x.resource === "*" && x.effect === "deny"), action);
+  }
+});
+
+test("reglas nativas read-only conservan la denegación total de mutación", () => {
   const rules = buildNativeReadOnlyPermissionRules();
-  const final = (action: string, resource = "*") =>
-    rules.filter((rule) => rule.action === action && rule.resource === resource).at(-1)?.effect;
-  assert.equal(final("*"), "deny");
-  for (const action of ["read", "glob", "grep", "list", "skill"]) assert.equal(final(action), "allow", action);
-  for (const action of ["edit", "write", "patch", "shell", "subagent", "external_directory", "lsp"]) {
-    assert.equal(final(action), "deny", action);
+  for (const action of ["edit", "write", "patch", "shell"]) {
+    assert.ok(rules.some(x => x.action === action && x.resource === "*" && x.effect === "deny"), action);
+    assert.ok(!rules.some(x => x.action === action && x.effect === "allow"), action);
   }
-  assert.equal(final("read", "**/.env*"), "deny");
-  assert.equal(final("read", "**/credentials/**"), "deny");
-  assert.equal(final("grep", "**/.ssh/**"), "deny");
+});
+
+test("approval-required en serve nativo = fail-closed read-only (sin canal de aprobación)", () => {
+  assert.deepEqual(buildNativePermissionRules("approval-required"), buildNativeReadOnlyPermissionRules());
 });

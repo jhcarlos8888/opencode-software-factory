@@ -27,6 +27,7 @@ const {redactSecrets}=await import("../../control-center/src/api/redaction.js");
 const {createHandoffId,prepareHandoffOutput,createHandoffDescriptor}=await import("../../control-center/src/api/orchestration.js");
 const {historicalPermissionInventory}=await import("../../control-center/src/api/auditor-registry.js");
 const {readSandboxGrants}=await import("./sandbox.mjs");
+const {roleCappedPermissionProfile}=await import("../../control-center/src/api/opencode-permissions.js");
 
 const SPECIALISTS=new Set(["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]);
 const RUN_FINISH=new Set(["succeeded","failed"]);
@@ -44,7 +45,7 @@ const defs=[
  {name:"get_run",description:"Consulta el snapshot de una ronda: agentes, estados y eventos con procedencia.",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64}},required:["runId"],additionalProperties:false}},
  {name:"record_run_evidence",description:"Adjunta evidencia DECLARADA a una ronda activa (evento de ejecución con redacción).",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},area:{type:"string",minLength:1,maxLength:100},kind:{type:"string",minLength:1,maxLength:64},message:{type:"string",minLength:1,maxLength:12000},agentRunId:{type:"string",minLength:1,maxLength:64}},required:["runId","area","kind","message"],additionalProperties:false}},
  {name:"cancel_run",description:"Marca una ronda activa como cancelada (registro del runtime).",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64}},required:["runId"],additionalProperties:false}},
- {name:"finish_run",description:"Cierra una ronda activa con estado final succeeded o failed (registro del runtime).",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},status:{type:"string",enum:["succeeded","failed"]},note:{type:"string",minLength:1,maxLength:12000}},required:["runId","status"],additionalProperties:false}},
+ {name:"finish_run",description:"Cierra una ronda activa con estado de turnos succeeded o failed (registro del runtime). objectiveStatus/testsStatus (opcionales) declaran el resultado funcional: achieved/not-achieved/unknown y passed/failed/unknown; declarar objetivo no conseguido o pruebas fallidas impide cerrar succeeded. Nunca otorga certificación.",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},status:{type:"string",enum:["succeeded","failed"]},note:{type:"string",minLength:1,maxLength:12000},objectiveStatus:{type:"string",enum:["achieved","not-achieved","unknown"]},testsStatus:{type:"string",enum:["passed","failed","unknown"]}},required:["runId","status"],additionalProperties:false}},
  {name:"recover_state",description:"Recuperación de arranque: marca ejecuciones interrumpidas y recupera resúmenes de métricas.",inputSchema:{type:"object",properties:{},additionalProperties:false}},
  {name:"record_handoff",description:"Registra un handoff con descriptor original e integridad SHA-256 (contenido declarado por el modelo, integridad verificada por el runtime).",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},agentId:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},toAgent:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},content:{type:"string",minLength:1,maxLength:30000}},required:["runId","agentId","toAgent","content"],additionalProperties:false}},
  {name:"verify_integrity",description:"Integridad de la BD aislada: PRAGMA quick_check y foreign_key_check (procedencia runtime).",inputSchema:{type:"object",properties:{},additionalProperties:false}},
@@ -162,15 +163,19 @@ async function call(name:unknown,a:unknown){
   if(missing.length)throw Error("Sin asignación autoritativa habilitada para: "+missing.join(", ")+". La ronda no se crea sin identidad de motor y modelo (fail-closed; gestiona asignaciones con la CLI o importación aprobada).");
   const resolved=roster.map(agentId=>{
    const a=byAgent.get(agentId)!;
-   return {agentId,engine:a.engine,modelId:a.modelId,permissionMode:a.permissionMode};
+   // P0 permisos: el snapshot persiste el perfil EFECTIVO por rol (asignación
+   // autoritativa ∩ rol); consultivos/tester quedan read-only aunque la
+   // asignación global sea workspace-write. Jamás se eleva sobre la asignación.
+   const assignmentProfile=typeof a.permissionProfile==="string"?a.permissionProfile:"read-only";
+   return {agentId,engine:a.engine,modelId:a.modelId,permissionMode:a.permissionMode,assignmentPermissionProfile:assignmentProfile,permissionProfile:roleCappedPermissionProfile(agentId,assignmentProfile)};
   });
   const instructions="instructions"in args?redactSecrets(text(args.instructions,MAX_INSTRUCTIONS)):redactSecrets(snapshot.thread.objective);
   const runId=randomUUID();
   const roundNumber=snapshot.rounds.length+1;
-  const configurationSnapshot={version:1,source:overlay.applied.length?"agent_assignments+project_profile":"agent_assignments",projectProfile:overlay.profile,projectProfileApplied:overlay.applied,resolvedAt:new Date().toISOString(),assignments:resolved.map(r=>({agentId:r.agentId,engine:r.engine,modelId:r.modelId,permissionProfile:"read-only"}))};
+  const configurationSnapshot={version:1,source:overlay.applied.length?"agent_assignments+project_profile":"agent_assignments",projectProfile:overlay.profile,projectProfileApplied:overlay.applied,resolvedAt:new Date().toISOString(),assignments:resolved.map(r=>({agentId:r.agentId,engine:r.engine,modelId:r.modelId,permissionProfile:r.permissionProfile,assignmentPermissionProfile:r.assignmentPermissionProfile}))};
   createExecutionRecords(
    {id:runId,threadId,roundNumber,configurationSnapshot,continuityContext:"",projectPath,instructions,status:"running",startedAt:new Date().toISOString()},
-   resolved.map(r=>({id:randomUUID(),agentId:r.agentId,engine:r.engine,modelId:r.modelId,permissionProfile:"read-only" as const,status:"queued" as const}))
+   resolved.map(r=>({id:randomUUID(),agentId:r.agentId,engine:r.engine,modelId:r.modelId,permissionProfile:r.permissionProfile,status:"queued" as const}))
   );
   addExecutionEvent(runId,"ledger","run-started","Ronda registrada por el runtime con snapshot inmutable de asignaciones; roster: "+roster.join(", ")+" ("+resolved.map(r=>r.agentId+":"+r.engine+"/"+r.modelId).join(", ")+").");
   return {runId,roundNumber,roster,configurationSnapshot,provenance:"runtime",note:"Ronda registrada con identidad de motor/modelo resuelta de las asignaciones autoritativas (snapshot inmutable); no autoriza ejecución por sí misma."};
@@ -211,6 +216,15 @@ async function call(name:unknown,a:unknown){
   const status=text(args.status,16);
   if(!RUN_FINISH.has(status))throw Error("Estado final inválido; usa succeeded o failed.");
   const note="note"in args?redactSecrets(text(args.note,MAX_EVENT)):null;
+  // P1: turno completado ≠ objetivo conseguido ≠ pruebas superadas ≠
+  // certificación. El cierre puede DECLARAR el resultado funcional; si declara
+  // objetivo no conseguido o pruebas fallidas, no puede cerrar succeeded.
+  const objectiveStatus=("objectiveStatus"in args&&args.objectiveStatus!==undefined)?text(args.objectiveStatus,16):"unknown";
+  if(!["achieved","not-achieved","unknown"].includes(objectiveStatus))throw Error("objectiveStatus inválido; usa achieved, not-achieved o unknown.");
+  const testsStatus=("testsStatus"in args&&args.testsStatus!==undefined)?text(args.testsStatus,16):"unknown";
+  if(!["passed","failed","unknown"].includes(testsStatus))throw Error("testsStatus inválido; usa passed, failed o unknown.");
+  if(status==="succeeded"&&(objectiveStatus==="not-achieved"||testsStatus==="failed"))
+   throw Error("La ronda no puede finalizar succeeded: se declaró objetivo no conseguido (objectiveStatus="+objectiveStatus+") o pruebas fallidas (testsStatus="+testsStatus+"); cierra como failed con el resultado funcional declarado, o corrige la declaración con evidencia.");
   // Comprobar y cerrar bajo la misma transacción SQLite; el modelo no
   // puede declarar éxito de una ronda cuyos especialistas no terminaron.
   const db=getFactoryDatabase();
@@ -221,15 +235,18 @@ async function call(name:unknown,a:unknown){
    if(status==="succeeded"&&(!snapshot.agents.length||snapshot.agents.some(a=>a.status!=="succeeded")))
     throw Error("La ronda no puede finalizar succeeded: todos los especialistas deben tener éxito registrado por el runtime.");
    updateExecutionRun(runId,status,true);
+   // Resultado funcional persistido en summary_json (sin tocar el estado de
+   // turno): la certificación integral jamás se otorga desde finish_run.
+   try{db.prepare("UPDATE execution_runs SET summary_json=? WHERE id=?").run(JSON.stringify({objectiveStatus,testsStatus,certification:"not-granted",turnsStatus:status}),runId);}catch{}
    // P0 cierre de reservas huérfanas (p. ej. route_select standalone sin
    // turno): al terminar la ronda ya no puede ejecutarse turno alguno bajo
    // ellas; se cierran settled_unknown conservando el consumo ambiguo —
    // nunca se borran ni se liberan como si fueran cero.
    try{if(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='router_budget_reservations'").get())reservationsClosedUnknown=Number((db.prepare("UPDATE router_budget_reservations SET state='settled_unknown',settled_at=?,consumption_json=COALESCE(consumption_json,'{\"expiredWithoutLinkedTurn\":true,\"reason\":\"reserva sin turno vinculado al cerrar la ronda; jamás liberada ni borrada\"}') WHERE thread_id=? AND state='reserved'").run(new Date().toISOString(),runId) as {changes:number}).changes);}catch{}
-   addExecutionEvent(runId,"ledger","run-finished","Ronda cerrada por el runtime con estado "+status+(note?" — "+note:"")+(reservationsClosedUnknown?" Reservas sin turno vinculado cerradas como settled_unknown: "+reservationsClosedUnknown+" (jamás liberadas ni borradas).":""));
+   addExecutionEvent(runId,"ledger","run-finished","Ronda cerrada por el runtime con estado "+status+" (turnos); objetivo="+objectiveStatus+", pruebas="+testsStatus+", certificación=not-granted"+(note?" — "+note:"")+(reservationsClosedUnknown?" Reservas sin turno vinculado cerradas como settled_unknown: "+reservationsClosedUnknown+" (jamás liberadas ni borradas).":""));
    db.exec("COMMIT");
   }catch(e){db.exec("ROLLBACK");throw e;}
-  return {runId,status,reservationsClosedUnknown,provenance:"runtime"};
+  return {runId,status,objectiveStatus,testsStatus,certification:"not-granted",reservationsClosedUnknown,provenance:"runtime"};
  }
  if(name==="recover_state"){
   if(Object.keys(args).length)throw Error("Unexpected arguments");

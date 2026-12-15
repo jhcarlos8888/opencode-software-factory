@@ -36,7 +36,7 @@ const explicitStateDir=_nativeState.dir;
 const explicitReal=_nativeState.dir;
 const {getExecutionSnapshot,listAssignments,addExecutionEvent,updateExecutionAgent,getFactoryDatabase}=await import("../../control-center/src/api/database.js");
 const {redactSecrets}=await import("../../control-center/src/api/redaction.js");
-const {buildOpenCodePermissionRules,buildNativeReadOnlyPermissionRules}=await import("../../control-center/src/api/opencode-permissions.js");
+const {buildOpenCodePermissionRules,buildNativeReadOnlyPermissionRules,buildNativePermissionRules,resolveEffectivePermissionProfile,specialistRoleCap}=await import("../../control-center/src/api/opencode-permissions.js");
 const {prepareFactoryOpenCodeEnvironment,factoryOpenCodeDatabasePath}=await import("../../control-center/src/api/opencode-environment.js");
 const {extractCanonicalOpenCodeAssistantText,extractOpenCodeTokenUsage,createHandoffId,prepareHandoffOutput,createHandoffDescriptor}=await import("../../control-center/src/api/orchestration.js");
 const {validateOpenCodeTurnResult}=await import("../../control-center/src/api/opencode-turn-result.js");
@@ -402,7 +402,7 @@ function recoverAdapterCheckpoint(path:string):Awaited<ReturnType<typeof runClau
 const defs=[
  {name:"delegate_status",description:"Estado del adaptador OpenCode auxiliar (preparación validada; ejecución bloqueada).",inputSchema:{type:"object",properties:{},additionalProperties:false}},
  {name:"prepare_delegation",description:"Valida y registra una delegación OpenCode read-only para una ronda activa; devuelve el contrato exacto sin ejecutar nada.",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},agentId:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},instructions:{type:"string",minLength:1,maxLength:20000},modelId:{type:"string",minLength:1,maxLength:128}},required:["runId","agentId","instructions"],additionalProperties:false}},
- {name:"run_delegation",description:"Ejecuta una delegación read-only del especialista del roster. OpenCode: ruta real con FACTORY_NATIVE_OPENCODE_REAL + presupuesto + binario, o simulación controlada con FACTORY_NATIVE_OPENCODE_MOCK. Claude: ruta productiva vía gateway FAMR con FACTORY_NATIVE_CLAUDE_REAL + FACTORY_NATIVE_CLAUDE_GATEWAY_URL (loopback) + presupuesto efectivo (reserva única en el gateway, credencial efímera por invocación), o contrato de prueba con FACTORY_NATIVE_CLAUDE_CONTRACT + módulo explícito. Sin gates, bloqueada.",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},agentId:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},instructions:{type:"string",minLength:1,maxLength:20000}},required:["runId","agentId","instructions"],additionalProperties:false}}
+ {name:"run_delegation",description:"Ejecuta una delegación del especialista del roster con permisos efectivos por intersección (rol∩asignación∩tarea∩autorización∩grant sandbox; taskNature/requiresEdit opcionales se verifican ANTES de reservar presupuesto). OpenCode: ruta real con FACTORY_NATIVE_OPENCODE_REAL + presupuesto + binario, o simulación controlada con FACTORY_NATIVE_OPENCODE_MOCK. Claude: ruta productiva vía gateway FAMR con FACTORY_NATIVE_CLAUDE_REAL + FACTORY_NATIVE_CLAUDE_GATEWAY_URL (loopback) + presupuesto efectivo (reserva única en el gateway, credencial efímera por invocación), o contrato de prueba con FACTORY_NATIVE_CLAUDE_CONTRACT + módulo explícito. Sin gates, bloqueada.",inputSchema:{type:"object",properties:{runId:{type:"string",minLength:1,maxLength:64},agentId:{type:"string",enum:["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]},instructions:{type:"string",minLength:1,maxLength:20000},taskNature:{type:"string",enum:["read","write","test"]},requiresEdit:{type:"boolean"}},required:["runId","agentId","instructions"],additionalProperties:false}}
 ];
 
 async function call(name:unknown,a:unknown){
@@ -443,7 +443,22 @@ async function call(name:unknown,a:unknown){
   // Claude entra en su ruta de contrato separada; la externa sigue cerrada.
   const snapshotModelId=rosterAgent.modelId;
   let modelId=snapshotModelId;
+  // P0: naturaleza de la tarea declarada por el coordinador (opcional).
+  // requiresEdit/taskNature=write exigen capacidad de edición verificada
+  // ANTES de cualquier reserva o inferencia (comprobación previa).
+  const taskNature=("taskNature"in args&&args.taskNature!==undefined)?args.taskNature:null;
+  if(taskNature!==null&&taskNature!=="read"&&taskNature!=="write"&&taskNature!=="test")throw Error("taskNature inválido; usa read, write o test.");
+  const requiresEdit=("requiresEdit"in args&&args.requiresEdit!==undefined)?args.requiresEdit===true:false;
+  if("requiresEdit"in args&&args.requiresEdit!==undefined&&typeof args.requiresEdit!=="boolean")throw Error("requiresEdit debe ser booleano.");
+  const wantsEdit=requiresEdit||taskNature==="write";
   if(rosterAgent.engine==="claude"){
+   // La ruta Claude es consultiva por diseño (adaptador read-only): una
+   // tarea que exige edición se bloquea aquí sin tocar presupuesto/gateway.
+   if(wantsEdit){
+    const reason="Bloqueada (capacidades previas): la ruta Claude es consultiva (read-only) y el especialista "+agentId+" ("+specialistRoleCap(agentId)+") no dispone de edición efectiva; no se reserva presupuesto ni se emite inferencia.";
+    addExecutionEvent(runId,"delegate","delegation-blocked",reason);
+    return {runId,agentId,blocked:true,reason,authorizesExecution:false};
+   }
    // Fase B: ruta productiva vía gateway solo con el gate explícito del
    // operador; en cualquier otro caso la ruta de contrato (bloqueada por
    // defecto salvo autorización de prueba + módulo de contrato).
@@ -536,6 +551,52 @@ async function call(name:unknown,a:unknown){
    }
    engineBinary=controlledBinary;engineMode="controlled";engineChildEnv={};
   }
+  // P0 §4/prioridad: el grant de sandbox se resuelve ANTES de la selección
+  // de candidatos para que la comprobación de capacidades (abajo) pueda
+  // bloquear sin reserva de presupuesto ni inferencia.
+  // §4 sandbox: con bwrap activado se exige grant humano vigente para el cwd.
+  let sandboxGrant:SandboxGrant|null=null;
+  if(sandboxEnabledFromEnv()){
+   if(!findBwrap()){
+    const reason="Bloqueada (sandbox): FACTORY_SANDBOX_BWRAP=1 pero bwrap no está disponible; fail-closed.";
+    addExecutionEvent(runId,"delegate","delegation-blocked",reason);
+    return {runId,agentId,blocked:true,reason,authorizesExecution:false};
+   }
+   const gc=activeSandboxGrant(explicitReal,process.cwd());
+   if(!gc.grant){
+    const reason="Bloqueada (sandbox §4): "+gc.reason+".";
+    addExecutionEvent(runId,"delegate","delegation-blocked",reason);
+    return {runId,agentId,blocked:true,reason,authorizesExecution:false};
+   }
+   sandboxGrant=gc.grant;
+   // network=none jamás es compatible con el servidor (loopback del host):
+   // bloquear explícitamente en lugar de presentar loopback como aislamiento.
+   const netBlock=sandboxServerBlockReason(sandboxGrant);
+   if(netBlock){
+    const reason="Bloqueada (sandbox): "+netBlock+".";
+    addExecutionEvent(runId,"delegate","delegation-blocked",reason);
+    return {runId,agentId,blocked:true,reason,authorizesExecution:false};
+   }
+  }
+  // P0 comprobación previa de capacidades (intersección de permisos):
+  // asignación autoritativa (snapshot) ∩ rol ∩ tarea ∩ autorización humana ∩
+  // grant sandbox. Si la tarea exige edición y no hay capacidad efectiva,
+  // se bloquea AQUÍ: ningún candidato se reserva ni se invoca.
+  const permissionResolution=resolveEffectivePermissionProfile({
+   agentId,
+   assignmentProfile:typeof rosterAgent.permissionProfile==="string"?rosterAgent.permissionProfile:"read-only",
+   ...(taskNature?{taskNature}:{ }),
+   requiresEdit,
+   humanAuthorized:sandboxGrant!==null||engineMode!=="real",
+   sandboxGrantAccess:sandboxGrant?sandboxGrant.access:null,
+   sandboxRequired:engineMode==="real",
+  });
+  addExecutionEvent(runId,"delegate","delegation-permissions",JSON.stringify({agentId,profile:permissionResolution.profile,mayEdit:permissionResolution.mayEdit,requiresEdit:wantsEdit,taskNature,sandboxGrantAccess:sandboxGrant?sandboxGrant.access:null,blocked:permissionResolution.blocked,reasons:permissionResolution.reasons}));
+  if(permissionResolution.blocked){
+   const reason="Bloqueada (capacidades previas): "+permissionResolution.blockReason+". Sin reserva de presupuesto ni inferencia; conceder la capacidad por la vía humana (asignación/autorización/grant) y reintentar la delegación.";
+   addExecutionEvent(runId,"delegate","delegation-blocked",reason);
+   return {runId,agentId,blocked:true,reason,permissionResolution,authorizesExecution:false};
+  }
   // §2 CONTINGENCIA EFECTIVA: candidatos autorizables en orden
   // Go→Free→gratis autorizados→local (§2); por cada uno: guardia del núcleo
   // único y (ruta real) reserva ANTES de invocar. El snapshot de la ronda se
@@ -563,30 +624,6 @@ async function call(name:unknown,a:unknown){
     return {runId,agentId,blocked:true,reason,authorizesExecution:false};
    }
   }
-  // §4 sandbox: con bwrap activado se exige grant humano vigente para el cwd.
-  let sandboxGrant:SandboxGrant|null=null;
-  if(sandboxEnabledFromEnv()){
-   if(!findBwrap()){
-    const reason="Bloqueada (sandbox): FACTORY_SANDBOX_BWRAP=1 pero bwrap no está disponible; fail-closed.";
-    addExecutionEvent(runId,"delegate","delegation-blocked",reason);
-    return {runId,agentId,blocked:true,reason,authorizesExecution:false};
-   }
-   const gc=activeSandboxGrant(explicitReal,process.cwd());
-   if(!gc.grant){
-    const reason="Bloqueada (sandbox §4): "+gc.reason+".";
-    addExecutionEvent(runId,"delegate","delegation-blocked",reason);
-    return {runId,agentId,blocked:true,reason,authorizesExecution:false};
-   }
-   sandboxGrant=gc.grant;
-   // network=none jamás es compatible con el servidor (loopback del host):
-   // bloquear explícitamente en lugar de presentar loopback como aislamiento.
-   const netBlock=sandboxServerBlockReason(sandboxGrant);
-   if(netBlock){
-    const reason="Bloqueada (sandbox): "+netBlock+".";
-    addExecutionEvent(runId,"delegate","delegation-blocked",reason);
-    return {runId,agentId,blocked:true,reason,authorizesExecution:false};
-   }
-  }
   // Raíz ejecutora efímera: lo único escribible dentro del sandbox; el estado
   // administrativo autoritativo NO se enlaza al proceso aislado.
   const sandboxExecutor:SandboxExecutorRoot|null=sandboxGrant?prepareSandboxExecutorRoot(explicitReal,sandboxGrant.id):null;
@@ -602,6 +639,8 @@ async function call(name:unknown,a:unknown){
   const startedAt=new Date().toISOString();
   let child:ChildProcess|null=null;
   let port=0,sessionId="",finalText="",authHeader="";
+  // P2 instrumentación acotada: fases del turno (sin tocar el motor).
+  let tSpawn=0,tReady=0,tSession=0,tPrompt=0,tIdleDone=0,tValidated=0;
   // §3 Máquina de estados del envío del prompt (§3): SOLO "not-sent" (fallo
   // antes de transmitir) o "rejected" (respuesta HTTP 4xx inequívoca del
   // servidor) autorizan fallback; "sending" con respuesta perdida ⇒
@@ -610,6 +649,7 @@ async function call(name:unknown,a:unknown){
   for(let candAttempt=chosenIdx;;candAttempt++){
    promptSendState="not-sent";
   try{
+   tSpawn=Date.now();
    port=await freePort();
    const serveArgs=["serve","--hostname","127.0.0.1","--port",String(port),"--print-logs"];
    let spawnFile=engineBinary!;let spawnArgs=serveArgs;
@@ -641,19 +681,22 @@ async function call(name:unknown,a:unknown){
     catch(error){lastInfoError=error;await new Promise(r=>setTimeout(r,500));}
    }
    if(!infoOk)throw Error("El servidor OpenCode controlado no respondió /api/info: "+String(lastInfoError??"sin detalle"));
+   tReady=Date.now();
    const slash=modelId.indexOf("/");
    if(slash<=0||slash===modelId.length-1)throw Error("El identificador "+modelId+" no tiene formato proveedor/modelo.");
    // El ejecutor v2 solo conoce agentes builtin (build/plan): pasar ids de especialista
    // provocaba «Agent not found» y turnos vacíos (aceptación completa RC8, reproducido).
-   const session=await req("POST","/api/session",{title:"Factory native · "+agentId,...(agentId==="build"?{agent:agentId}:{}),model:{providerID:modelId.slice(0,slash),id:modelId.slice(slash+1)},location:{directory:process.cwd()},permissions:buildNativeReadOnlyPermissionRules()});
+   const session=await req("POST","/api/session",{title:"Factory native · "+agentId,...(agentId==="build"?{agent:agentId}:{}),model:{providerID:modelId.slice(0,slash),id:modelId.slice(slash+1)},location:{directory:process.cwd()},permissions:buildNativePermissionRules(permissionResolution.profile)});
    const sessionData=session&&typeof session==="object"&&(session as {data?:unknown}).data&&typeof (session as {data?:unknown}).data==="object"?(session as {data:Record<string,unknown>}).data:(session??{}) as Record<string,unknown>;
    sessionId=String(sessionData.id??"");
    if(!sessionId)throw Error("OpenCode creó una sesión sin identificador; no se persiste una ejecución sin identidad.");
+   tSession=Date.now();
    const handoffId=createHandoffId(agentId,runId); // emitido por el runtime ANTES de pedir su reproducción
    promptSendState="sending"; // ANTES de transmitir: si la respuesta se pierde, el resultado es DESCONOCIDO
    try{
     await req("POST","/api/session/"+encodeURIComponent(sessionId)+"/prompt",{text:instructions+"\n\nEntrega obligatoria: comienza tu respuesta EXACTAMENTE con este HANDOFF-ID (emitido por el runtime antes de tu ejecución; no inventes otro):\n"+handoffId});
     promptSendState="sent"; // ejecutado: jamás reintentar en otro modelo
+    tPrompt=Date.now();
    }catch(perr){
     promptSendState=/OpenCode API HTTP 4\d\d/.test(String(perr))?"rejected":"unknown";
     throw perr;
@@ -691,7 +734,14 @@ async function call(name:unknown,a:unknown){
    }
    const messages=await req("GET","/api/session/"+encodeURIComponent(sessionId)+"/message");
    finalText=extractCanonicalOpenCodeAssistantText(messages)??"";
+   tIdleDone=Date.now();
    validateOpenCodeTurnResult(finalText,messages,{rejectedPermission:false});
+   tValidated=Date.now();
+   // P2: herramientas realmente invocadas según las partes de los mensajes
+   // (solo nombres y conteos; sin contenido) + lecturas repetidas.
+   const toolCounts:Record<string,number>={};
+   try{const mlist=Array.isArray(messages)?messages:(messages as {data?:unknown}|null)?.data;if(Array.isArray(mlist))for(const m of mlist){const parts=(m as {parts?:unknown}|null)?.parts;if(Array.isArray(parts))for(const part of parts){const pt=part as {type?:unknown;tool?:unknown}|null;if(pt&&pt.type==="tool"&&typeof pt.tool==="string")toolCounts[pt.tool]=(toolCounts[pt.tool]??0)+1;}}}catch{/* sin conteo: no inventar */}
+   const repeatedToolCalls=Object.values(toolCounts).reduce((acc,n)=>acc+Math.max(0,n-1),0);
    const after=await req("GET","/api/session/"+encodeURIComponent(sessionId),undefined,5000).catch(()=>null);
    // Telemetría auténtica P0: tokens por mensaje assistant terminal (o
    // total acumulado de sesión); session.data.usage era siempre null.
@@ -715,7 +765,7 @@ async function call(name:unknown,a:unknown){
    addExecutionEvent(runId,"delegate","delegation-executed","Ejecución "+(engineMode==="real"?"real (productiva)":engineMode==="contract-test"?"contract-test (binario de contrato)":"controlada")+" completada (provenance runtime): engine=opencode agent="+agentId+" model="+modelId+" session="+sessionId);
    // Telemetría estructurada: evento dedicado cuyo mensaje ES JSON puro
    // (sin regex sobre texto libre para extraer métricas).
-   addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"opencode",agent:agentId,model:modelId,sessionId,mode:engineMode==="real"?"real":engineMode==="contract-test"?"contract-test":"observed-controlled",...(engineMode!=="controlled"?{budgetTokens:realBudgetTokens}:{}),usage:usage??null,usageKnown:usageKnownBoth,...(telemetry?{cacheReadTokens:telemetry.cacheReadTokens,cacheWriteTokens:telemetry.cacheWriteTokens,reasoningTokens:telemetry.reasoningTokens,usageSource:telemetry.source,messagesCounted:telemetry.messagesCounted,costUsd:telemetry.costUsd}:{}),...(usage===null||!usageKnownBoth?{unknown:true}:{})}));
+   addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"opencode",agent:agentId,model:modelId,sessionId,mode:engineMode==="real"?"real":engineMode==="contract-test"?"contract-test":"observed-controlled",...(engineMode!=="controlled"?{budgetTokens:realBudgetTokens}:{}),usage:usage??null,usageKnown:usageKnownBoth,...(telemetry?{cacheReadTokens:telemetry.cacheReadTokens,cacheWriteTokens:telemetry.cacheWriteTokens,reasoningTokens:telemetry.reasoningTokens,usageSource:telemetry.source,messagesCounted:telemetry.messagesCounted,costUsd:telemetry.costUsd}:{}),...(usage===null||!usageKnownBoth?{unknown:true}:{}),...(tSpawn?{timings:{startupMs:tReady-tSpawn,sessionMs:tSession-tReady,inferenceMs:tIdleDone-tPrompt,validationMs:tValidated-tIdleDone,totalMs:tValidated-tSpawn}}:{}),toolCalls:toolCounts,repeatedToolCalls}));
    addExecutionEvent(runId,"delegate","handoff-observed",redactSecrets(finalText.slice(0,12000)));
    recordRuntimeHandoff(runId,executionId,agentId,"opencode",snapshotModelId,modelId,sessionId,startedAt,new Date().toISOString(),redactSecrets(finalText.slice(0,12000)),handoffId);
    if(guardDecisionId!=null)routerSettle(famrDbPath,guardDecisionId,normalizedUsage);

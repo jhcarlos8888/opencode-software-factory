@@ -6,6 +6,7 @@
 // sin modelo, sin TUI. La respuesta del "especialista" incluye un secreto para
 // verificar que el adaptador redacta antes de persistir.
 import {createServer} from "node:http";
+import {appendFileSync} from "node:fs";
 
 const args=process.argv.slice(2);
 const portIdx=args.indexOf("--port");
@@ -28,6 +29,7 @@ const server=createServer(async (req,res)=>{
   const body=await readBody(req);
   const id="sess_mock_"+(sessions.size+1);
   sessions.set(id,{id,prompted:false,projectID:"proj_mock",model:body.model??null,messages:[]});
+  if(process.env.FACTORY_MOCK_SESSION_LOG){try{appendFileSync(process.env.FACTORY_MOCK_SESSION_LOG,JSON.stringify({id,model:body.model??null,permissions:body.permissions??null})+"\n");}catch{}}
   send(200,{data:{id,projectID:"proj_mock"}});
   return;
  }
