@@ -1,6 +1,6 @@
-import {accessSync,constants,statSync} from "node:fs";
+import {accessSync,constants,mkdirSync,renameSync,statSync,writeFileSync} from "node:fs";
 import {homedir} from "node:os";
-import {join,isAbsolute} from "node:path";
+import {join,isAbsolute,dirname} from "node:path";
 /** Ejecutable Claude Code para el SDK: el binario nativo empaquetado viaja
  * en el paquete opcional del SDK y NO en el bundle de esbuild (buscarlo
  * relativo al bundle falla fuera del checkout). Se resuelve, en orden:
@@ -137,6 +137,24 @@ export function createSdkCollector(){
  };
  return {push,finish};
 }
+/** Escribe el checkpoint terminal si el padre fijó FACTORY_ADAPTER_CHECKPOINT_PATH. */
+function writeCheckpointPayload(payload:unknown):void{
+ const path=process.env.FACTORY_ADAPTER_CHECKPOINT_PATH;
+ if(!path)return;
+ try{
+  mkdirSync(dirname(path),{recursive:true});
+  const tmp=path+".tmp-"+process.pid;
+  writeFileSync(tmp,JSON.stringify(payload),{mode:0o600});
+  renameSync(tmp,path);
+ }catch{/* best-effort: jamás romper la ejecución por el checkpoint */}
+}
+function writeTerminalCheckpoint(collector:ReturnType<typeof createSdkCollector>):void{
+ try{
+  const c=collector.finish();
+  writeCheckpointPayload({terminal:true,finishedAt:new Date().toISOString(),result:{text:c.text,transcriptText:c.transcriptText,resultText:c.resultText,structuredOutput:c.structuredOutput,stopReason:c.stopReason,truncated:c.truncated,usage:c.usage,sessionId:c.sessionId,events:c.events,observedModelId:c.observedModelId,observedModelIds:c.observedModelIds,toolsUsed:c.toolsUsed}});
+ }catch{/* finish() puede fallar si el result no era exitoso: sin checkpoint */}
+}
+
 export async function collectSdkMessages(msgs:AsyncIterable<Record<string,unknown>>):Promise<SdkCollected>{
  const c=createSdkCollector();
  for await(const m of msgs)c.push(m);
@@ -189,6 +207,13 @@ export async function runClaudeNative(req:ClaudeNativeRequest,queryFn?:ClaudeQue
    for await(const msg of stream as AsyncIterable<Record<string,unknown>>){
     if(ac.signal.aborted)throw cancelledError();
     collector.push(msg);
+    // Checkpoint durable (P1): al recibirse el evento terminal result del
+    // SDK se persiste atómicamente el resultado auténtico completo ANTES de
+    // seguir esperando el cierre del stream. Si el transporte padre↔hijo
+    // muere después (timeout/kill), el runtime recupera este resultado
+    // terminal sin reejecutar inferencia. Jamás fragmentos parciales: solo
+    // un result terminal exitoso (finish() lo exige) genera checkpoint.
+    if(msg.type==="result")writeTerminalCheckpoint(collector);
    }
    if(ac.signal.aborted)throw cancelledError();
    const c=collector.finish();
@@ -211,7 +236,7 @@ export async function runClaudeNative(req:ClaudeNativeRequest,queryFn?:ClaudeQue
   const usage=usageRaw?{inputTokens:okNum(usageRaw.inputTokens),outputTokens:okNum(usageRaw.outputTokens),cacheReadTokens:okNum(usageRaw.cacheReadTokens),cacheCreationTokens:okNum(usageRaw.cacheCreationTokens)}:null;
   const usageKnown=usage!==null&&usage.inputTokens!==null&&usage.outputTokens!==null;
   const observedIds=Array.isArray(out.observedModelIds)?out.observedModelIds.map(String).filter(Boolean):(typeof out.observedModelId==="string"&&out.observedModelId?[out.observedModelId]:[]);
-  return {
+  const validated={
    text:out.text, transcriptText:typeof out.transcriptText==="string"?out.transcriptText:out.text,
    stopReason:typeof out.stopReason==="string"?out.stopReason:null, truncated:out.truncated===true, structuredOutput:out.structuredOutput??null,
    usage, usageKnown,
@@ -224,6 +249,9 @@ export async function runClaudeNative(req:ClaudeNativeRequest,queryFn?:ClaudeQue
    authorizedTools:tools,
    toolsUsed:Array.isArray(out.toolsUsed)?out.toolsUsed.map(String):[],
   };
+  // Segundo punto de escritura: tras validar, antes de entregar al padre.
+  writeCheckpointPayload({terminal:true,finishedAt:new Date().toISOString(),result:{text:validated.text,transcriptText:validated.transcriptText,resultText:validated.resultText,structuredOutput:validated.structuredOutput,stopReason:validated.stopReason,truncated:validated.truncated,usage:validated.usage,sessionId:validated.sessionId,events:validated.events,observedModelId:validated.observedModelId,observedModelIds:validated.observedModelIds,toolsUsed:validated.toolsUsed}});
+  return validated;
  }catch(e){
   if(timedOut&&!(e instanceof Error&&e.message==="cancelled"))throw Error("timeout");
   throw e;

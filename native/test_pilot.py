@@ -1875,6 +1875,74 @@ class Pilot(unittest.TestCase):
                 except subprocess.TimeoutExpired: gw.kill();gw.wait()
                 if gw.stdout: gw.stdout.close()
                 if gw.stderr: gw.stderr.close()
+    def test_adapter_checkpoint_recovery_after_transport_death(self):
+        # P1: checkpoint durable del resultado terminal. Un adaptador falso
+        # (copia aislada del runtime) liquida una petición REAL en el gateway
+        # sintético, persiste su checkpoint terminal y muere sin entregar
+        # stdout: el runtime recupera ESE resultado sin reejecutar inferencia
+        # y aplica las mismas validaciones (identidad/consumo gateway).
+        import shutil, threading
+        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        class Up(BaseHTTPRequestHandler):
+            def log_message(self,*a): pass
+            def do_POST(self):
+                raw=self.rfile.read(int(self.headers.get("content-length",0)))
+                try: b=json.loads(raw)
+                except Exception: b={}
+                mid=b.get("model","synthetic-claude")
+                self.send_response(200);self.send_header("content-type","application/json");self.end_headers()
+                self.wfile.write(json.dumps({"id":"msg_syn","type":"message","role":"assistant","model":mid,"content":[{"type":"text","text":"OK ping"}],"stop_reason":"end_turn","usage":{"input_tokens":42,"output_tokens":7}}).encode())
+        up=ThreadingHTTPServer(("127.0.0.1",0),Up);threading.Thread(target=up.serve_forever,daemon=True).start()
+        gw=None
+        fake_adapter = (
+            'import {writeFileSync} from "node:fs";\n'
+            'let raw=""; for await(const c of process.stdin) raw+=c;\n'
+            'const req=JSON.parse(raw);\n'
+            'const base=process.env.ANTHROPIC_BASE_URL, key=process.env.ANTHROPIC_API_KEY;\n'
+            'const resp=await fetch(base+"/v1/messages",{method:"POST",headers:{"content-type":"application/json","x-api-key":key,"authorization":"Bearer "+key,"anthropic-version":"2023-06-01"},body:JSON.stringify({model:req.modelId,max_tokens:16,messages:[{role:"user",content:"ping"}]})});\n'
+            'await resp.text();\n'
+            'const hid=(req.prompt.match(/HANDOFF-[A-Z0-9]+-[0-9A-F]{8}/)||[])[0]||"HANDOFF-ARCHITECT-00000000";\n'
+            'const payload={terminal:true,finishedAt:new Date().toISOString(),result:{text:hid+"\\n\\nOK checkpoint recuperado",transcriptText:"",resultText:"OK checkpoint recuperado",structuredOutput:null,stopReason:"end_turn",truncated:false,usage:{inputTokens:42,outputTokens:7,cacheReadTokens:0,cacheCreationTokens:0},sessionId:"sess-checkpoint-1",events:[],observedModelId:"synthetic-claude",observedModelIds:["synthetic-claude"],toolsUsed:[]}};\n'
+            'writeFileSync(process.env.FACTORY_ADAPTER_CHECKPOINT_PATH,JSON.stringify(payload));\n'
+            'process.stderr.write("transport died after terminal result\\n");\n'
+            'process.exit(2);\n'
+        )
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                state,project,db,rid,call=self._seed_claude_run(d,exact="openrouter/synthetic-claude",agents=("architect",))
+                gw_env={k:v for k,v in os.environ.items() if k not in ("FACTORY_STATE_DIR","FACTORY_GATEWAY_STATE_DIR","FACTORY_NATIVE_CLAUDE_QUERY_MODULE","FACTORY_NATIVE_CLAUDE_CONTRACT")}
+                gw_env.update({"FACTORY_NATIVE_STATE_DIR":str(state),"FACTORY_GATEWAY_PORT":"0","FACTORY_GATEWAY_TOKEN":"synthetic-global","FACTORY_GATEWAY_REQUIRE_REGISTRY":"1","FACTORY_GATEWAY_PROVIDERS":"openrouter","FACTORY_GATEWAY_UPSTREAM_OPENROUTER":f"http://127.0.0.1:{up.server_address[1]}/v1","FACTORY_GATEWAY_PROTOCOL_OPENROUTER":"anthropic","FACTORY_GATEWAY_MODELS":"openrouter/synthetic-claude","FACTORY_GATEWAY_TIMEOUT_MS":"30000"})
+                gw=subprocess.Popen(["node",str(PLUGIN/"runtime/gateway.mjs")],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=gw_env,cwd=str(ROOT))
+                info=json.loads(gw.stdout.readline())
+                plugcopy=pathlib.Path(d,"plugcopy"); shutil.copytree(PLUGIN,plugcopy)
+                (plugcopy/"runtime"/"claude-adapter.mjs").write_text(fake_adapter)
+                real_env={k:v for k,v in os.environ.items() if k not in ("ANTHROPIC_BASE_URL","ANTHROPIC_API_KEY","FACTORY_NATIVE_CLAUDE_QUERY_MODULE","FACTORY_NATIVE_CLAUDE_CONTRACT")}
+                real_env.update({"FACTORY_NATIVE_STATE_DIR":str(state),"FACTORY_NATIVE_CLAUDE_REAL":"1","FACTORY_NATIVE_CLAUDE_GATEWAY_URL":f"http://127.0.0.1:{info['port']}","FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS":"1000000","FACTORY_NATIVE_CLAUDE_TIMEOUT_MS":"120000","FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL":"1"})
+                p=subprocess.run(["node",str(plugcopy/"runtime"/"delegate.mjs")],input=json.dumps(tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":"Reply with checkpoint"}))+"\n",text=True,capture_output=True,cwd=str(project),timeout=180,env=real_env)
+                lines=[json.loads(x) for x in p.stdout.splitlines() if x.strip()]
+                self.assertTrue(lines, p.stderr[:500])
+                r=lines[0]
+                self.assertFalse(r["result"]["isError"],json.dumps(r)[:600])
+                res=body(r)
+                self.assertEqual(res["mode"],"real"); self.assertTrue(res["usageKnown"])
+                self.assertTrue(res["resultText"].startswith(res["handoffId"]))
+                snap=body(rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,real_env)[0])
+                kinds=[e["kind"] for e in snap["events"]]
+                self.assertIn("adapter-checkpoint-recovered",kinds); self.assertIn("handoff-recorded",kinds)
+                gw.terminate()
+                try: gw.wait(timeout=5)
+                except subprocess.TimeoutExpired: gw.kill();gw.wait()
+                if gw.stdout: gw.stdout.close()
+                if gw.stderr: gw.stderr.close()
+                gw=None
+        finally:
+            up.shutdown();up.server_close()
+            if gw:
+                gw.terminate()
+                try: gw.wait(timeout=5)
+                except subprocess.TimeoutExpired: gw.kill();gw.wait()
+                if gw.stdout: gw.stdout.close()
+                if gw.stderr: gw.stderr.close()
     def test_delegate_claude_real_via_synthetic_gateway(self):
         """SDK+CLI reales contra gateway FAMR local con upstream sintético
         Anthropic (cero gasto externo): identidad normalizada, reserva única
@@ -4179,6 +4247,14 @@ console.log(JSON.stringify(out));
                 return body(rpc("router.mjs",[tool(1,"route_select",{"threadId":"t-exec","agentId":agent,"harness":harness,"budgetTokens":1000})],ROOT,env)[0])
             s=sel("opencode")
             self.assertEqual((s.get("selected") or {}).get("exactId"),"opencode-go/deepseek-v4.1-flash",json.dumps(s)[:500])
+            # P2: route_select diagnóstico jamás crea reserva (aunque pase budgetTokens)
+            with _conn(os.path.join(d,"control-center","control-center.sqlite")) as c:
+                _before=c.execute("SELECT COUNT(*) FROM router_budget_reservations WHERE thread_id='t-exec'").fetchone()[0]
+            dg=body(rpc("router.mjs",[tool(1,"route_select",{"threadId":"t-exec","agentId":"build","harness":"opencode","budgetTokens":1000,"diagnostic":True})],ROOT,env)[0])
+            self.assertTrue(dg["diagnostic"]); self.assertEqual(dg["snapshot"]["budgetReserve"],{"skipped":"diagnostic-no-execution-intent"})
+            with _conn(os.path.join(d,"control-center","control-center.sqlite")) as c:
+                _after=c.execute("SELECT COUNT(*) FROM router_budget_reservations WHERE thread_id='t-exec'").fetchone()[0]
+            self.assertEqual(_after,_before)
             sc=sel("claude","architect")  # preferredEngine claude persistido manda sobre el argumento
             self.assertFalse(sc.get("selected"),json.dumps(sc)[:300])  # jamás para el motor claude
             self.assertGreaterEqual((sc["snapshot"]["exclusionReasons"] or {}).get("harness-incompatible",0),1)

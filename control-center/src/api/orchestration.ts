@@ -373,9 +373,18 @@ export function extractOpenCodeTokenUsage(payload: unknown, session?: unknown): 
     : payload && typeof payload === "object" && Array.isArray((payload as { data?: unknown }).data)
       ? (payload as { data: unknown[] }).data
       : [];
+  const sdata = session && typeof session === "object"
+    ? ((session as { data?: unknown }).data && typeof (session as { data?: unknown }).data === "object"
+        ? (session as { data: Record<string, unknown> }).data
+        : session as Record<string, unknown>)
+    : null;
+  const sessionUsage = sdata ? ocUsageFrom(sdata.tokens) ?? ocUsageFrom(sdata) : null;
+  const sessionValid = sessionUsage && (sessionUsage.inputTokens > 0 || sessionUsage.outputTokens > 0) ? sessionUsage : null;
   const seen = new Set<string>();
   let total: Omit<OpenCodeTokenUsage, "costUsd" | "source" | "messagesCounted"> | null = null;
   let counted = 0;
+  let assistantSeen = 0;
+  let missingTelemetry = 0;
   let costSum = 0;
   let costSeen = false;
   for (const candidate of messages) {
@@ -384,14 +393,24 @@ export function extractOpenCodeTokenUsage(payload: unknown, session?: unknown): 
     const info = m.info && typeof m.info === "object" ? m.info as Record<string, unknown> : {};
     const role = String(info.role ?? m.role ?? m.type ?? "");
     if (role && role !== "assistant") continue;
-    const id = String(info.id ?? m.id ?? "");
-    if (id) {
-      if (seen.has(id)) continue;
-      seen.add(id);
-    }
     const dataObj = m.data && typeof m.data === "object" ? m.data as Record<string, unknown> : {};
-    const usage = ocUsageFrom(info.tokens ?? m.tokens ?? dataObj.tokens);
-    if (!usage) continue;
+    const tokensRaw = info.tokens ?? m.tokens ?? dataObj.tokens;
+    const usage = ocUsageFrom(tokensRaw);
+    // Solo cuenta como "mensaje assistant relevante" el que trae rol
+    // assistant explícito o telemetría; un turno sin tokens inválida el
+    // agregado por mensajes (P2: jamás declarar conocido un agregado parcial).
+    const isAssistant = role === "assistant" || usage !== null;
+    if (!isAssistant) continue;
+    assistantSeen += 1;
+    if (!usage) { missingTelemetry += 1; continue; }
+    // Dedupe: por id; sin id, huella determinista del turno (tokens+finish+
+    // coste+modelo+inicio) para no duplicar el mismo mensaje repetido.
+    const rawId = String(info.id ?? m.id ?? "");
+    const modelRaw = info.model && typeof info.model === "object" ? (info.model as Record<string, unknown>).id ?? "" : "";
+    const timeRaw = info.time && typeof info.time === "object" ? (info.time as Record<string, unknown>).created ?? "" : "";
+    const key = rawId || `fp|${JSON.stringify(tokensRaw)}|${String(info.finish ?? dataObj.finish ?? "")}|${String(info.cost ?? dataObj.cost ?? "")}|${String(modelRaw)}|${String(timeRaw)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
     counted += 1;
     total = total ?? { inputTokens: 0, outputTokens: 0, reasoningTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
     total.inputTokens += usage.inputTokens;
@@ -402,19 +421,19 @@ export function extractOpenCodeTokenUsage(payload: unknown, session?: unknown): 
     const cost = info.cost ?? m.cost ?? dataObj.cost;
     if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0) { costSum += cost; costSeen = true; }
   }
-  if (total && counted > 0) return { ...total, costUsd: costSeen ? costSum : null, source: "messages", messagesCounted: counted };
-  const sdata = session && typeof session === "object"
-    ? ((session as { data?: unknown }).data && typeof (session as { data?: unknown }).data === "object"
-        ? (session as { data: Record<string, unknown> }).data
-        : session as Record<string, unknown>)
-    : null;
-  if (sdata) {
-    const usage = ocUsageFrom(sdata.tokens) ?? ocUsageFrom(sdata);
-    if (usage && (usage.inputTokens > 0 || usage.outputTokens > 0)) {
-      return { ...usage, costUsd: typeof sdata.cost === "number" && Number.isFinite(sdata.cost) ? sdata.cost : null, source: "session", messagesCounted: 0 };
-    }
+  const overflow = total !== null && [total.inputTokens, total.outputTokens, total.reasoningTokens, total.cacheReadTokens, total.cacheWriteTokens].some((v) => !Number.isSafeInteger(v));
+  if (overflow) return null;
+  const sessionResult = sessionValid ? { ...sessionValid, costUsd: typeof sdata!.cost === "number" && Number.isFinite(sdata!.cost) ? sdata!.cost : null, source: "session" as const, messagesCounted: counted } : null;
+  // Telemetría parcial por mensajes: solo el total oficial de sesión puede
+  // declarar el consumo conocido completo.
+  if (missingTelemetry > 0) return sessionResult;
+  if (total && counted > 0) {
+    // Conciliación con el total de sesión: si difieren, el listado está
+    // incompleto/duplicado y manda el registro oficial acumulado.
+    if (sessionValid && (sessionValid.inputTokens !== total.inputTokens || sessionValid.outputTokens !== total.outputTokens || sessionValid.cacheReadTokens !== total.cacheReadTokens || sessionValid.cacheWriteTokens !== total.cacheWriteTokens || sessionValid.reasoningTokens !== total.reasoningTokens)) return sessionResult;
+    return { ...total, costUsd: costSeen ? costSum : null, source: "messages", messagesCounted: counted };
   }
-  return null;
+  return assistantSeen === 0 ? sessionResult : null;
 }
 
 /** Claude SDK's result event is the canonical final text for a completed turn.

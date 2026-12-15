@@ -277,7 +277,10 @@ async function runClaudeReal(runId:string,agentId:string,args:Record<string,unkn
   credentialPrefix=cred.prefix;
   const scratch=prepareSandboxExecutorRoot(explicitReal,sandboxGrant?sandboxGrant.id:"claude-real");scratchRoot=scratch.root;
   const adapterPath=fileURLToPath(new URL("./claude-adapter.mjs",import.meta.url));
-  const extraEnv:Record<string,string>={PATH:process.env.PATH??"/usr/bin:/bin",ANTHROPIC_BASE_URL:gatewayUrl,ANTHROPIC_API_KEY:cred.token,CLAUDE_CONFIG_DIR:join(scratch.home,".claude")};
+  // Checkpoint del adaptador: dentro de la raíz ejecutora (visible al padre
+  // tras el sandbox; jamás bajo control-center enlazado al hijo).
+  const checkpointPath=join(scratch.root,"adapter-checkpoint.json");
+  const extraEnv:Record<string,string>={PATH:process.env.PATH??"/usr/bin:/bin",ANTHROPIC_BASE_URL:gatewayUrl,ANTHROPIC_API_KEY:cred.token,CLAUDE_CONFIG_DIR:join(scratch.home,".claude"),FACTORY_ADAPTER_CHECKPOINT_PATH:checkpointPath};
   const childEnv=buildSandboxEnv({executor:scratch,sourceEnv:{LANG:process.env.LANG},extra:extraEnv});
   const adapterDir=dirname(adapterPath);
   let command:{file:string;args:string[]}|undefined;
@@ -306,11 +309,23 @@ async function runClaudeReal(runId:string,agentId:string,args:Record<string,unkn
   const attachContext7=CONTEXT7_AGENTS.has(agentId)&&sandboxGrant?.network!=="none";
   const context7Tools=["mcp__context7__resolve-library-id","mcp__context7__query-docs"];
   const handoffIdClaude=createHandoffId(agentId,runId);
-  const r=await runClaudeViaAdapter({
+  let r:Awaited<ReturnType<typeof runClaudeViaAdapter>>;
+  try{
+   r=await runClaudeViaAdapter({
    adapterPath,env:spawnEnv,signal:ac.signal,command,
    request:{prompt:instructions+"\n\nEntrega obligatoria: comienza tu respuesta EXACTAMENTE con este HANDOFF-ID (emitido por el runtime antes de tu ejecución; no inventes otro): "+handoffIdClaude,modelId:primaryModel,cwd:projectReal,permissionProfile:"read-only",timeoutMs,
     ...(attachContext7?{mcpServers:{context7:{type:"http",url:"https://mcp.context7.com/mcp"}},mcpTools:context7Tools}:{})},
-  });
+   });
+  }catch(adapterErr){
+   // Recuperación SOLO desde checkpoint terminal auténtico (jamás de
+   // fragmentos): si el adaptador ya había recibido el result del SDK pero
+   // el transporte murió antes de entregar, se usa ESE resultado y se
+   // registran las mismas validaciones de identidad/herramientas/consumo.
+   const recovered=recoverAdapterCheckpoint(checkpointPath);
+   if(!recovered)throw adapterErr;
+   r=recovered;
+   addExecutionEvent(runId,"delegate","adapter-checkpoint-recovered","Resultado terminal recuperado del checkpoint durable del adaptador (sin reejecutar inferencia): "+redactSecrets(String(adapterErr).slice(0,200)));
+  }
   if(ac.signal.aborted)throw Error("Claude real: ronda cancelada.");
   // Fase I §I.1: TODA identidad observada (cada turno) debe pertenecer a la
   // ruta autorizada (primario o contingencia explícita de la credencial); una
@@ -364,6 +379,24 @@ function recordRuntimeHandoff(runId:string,executionId:string,agentId:string,eng
   updateExecutionAgent(executionId,{handoffOut:[descriptor],handoffOutput});
   addExecutionEvent(runId,"delegate","handoff-recorded",JSON.stringify({id:handoffId,from:agentId,to:recipient.agentId,toAgentRunId:recipient.id,terminalRecipient:recipient.id===executionId,sessionId,requestedModel,effectiveModelId,sha256:handoffOutput.sha256,contentLength:handoffOutput.contentLength,sourceLength:handoffOutput.sourceLength,truncated:handoffOutput.truncated,sourceIdentityVerified:handoffOutput.sourceIdentityVerified,idAuthor:handoffOutput.idAuthor,contentIntegrityVerified:descriptor.contentIntegrityVerified,evidence:"handoff-observed conserva el texto observado; este descriptor fija integridad (SHA-256/longitudes) y procedencia del emisor"}));
  }catch(e){try{addExecutionEvent(runId,"delegate","handoff-record-failed","El runtime no pudo registrar el descriptor del handoff "+handoffId+": "+redactSecrets(String(e).slice(0,300)));}catch{}}
+}
+
+// Lee un checkpoint terminal del adaptador (P1). Valida forma estricta:
+// terminal=true, texto no vacío, sesión e identidad presentes. Devuelve el
+// resultado normalizado o null (sin checkpoint válido jamás se fabrica nada).
+function recoverAdapterCheckpoint(path:string):Awaited<ReturnType<typeof runClaudeViaAdapter>>|null{
+ try{
+  const raw=JSON.parse(readFileSync(path,"utf8")) as {terminal?:unknown;result?:Record<string,unknown>};
+  if(raw.terminal!==true||!raw.result||typeof raw.result!=="object")return null;
+  const res=raw.result;
+  if(typeof res.text!=="string"||!res.text.trim()||typeof res.sessionId!=="string"||!res.sessionId)return null;
+  const observedIds=Array.isArray(res.observedModelIds)?res.observedModelIds.map(String).filter(Boolean):(typeof res.observedModelId==="string"&&res.observedModelId?[res.observedModelId]:[]);
+  if(!observedIds.length)return null;
+  const usageRaw=res.usage&&typeof res.usage==="object"?res.usage as Record<string,unknown>:null;
+  const okNum=(v:unknown):number|null=>typeof v==="number"&&Number.isSafeInteger(v)&&v>=0?v:null;
+  const usage=usageRaw?{inputTokens:okNum(usageRaw.inputTokens),outputTokens:okNum(usageRaw.outputTokens),cacheReadTokens:okNum(usageRaw.cacheReadTokens),cacheCreationTokens:okNum(usageRaw.cacheCreationTokens)}:null;
+  return {text:res.text,requestedModelId:"",observedModelId:String(res.observedModelId??observedIds[observedIds.length-1]),observedModelIds:observedIds,usage,usageKnown:usage!==null&&usage.inputTokens!==null&&usage.outputTokens!==null,sessionId:res.sessionId,events:Array.isArray(res.events)?res.events.map(String):[],modelId:"",authorizedTools:[],toolsUsed:Array.isArray(res.toolsUsed)?res.toolsUsed.map(String):[]} as Awaited<ReturnType<typeof runClaudeViaAdapter>>;
+ }catch{return null;}
 }
 
 const defs=[

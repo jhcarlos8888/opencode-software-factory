@@ -54,3 +54,45 @@ test("telemetría P0: acepta la forma plana data.tokens de session_message", () 
   assert.equal(usage?.cacheWriteTokens, 1);
   assert.equal(usage?.costUsd, 0.5);
 });
+
+test("telemetría P2: mensaje assistant sin tokens => desconocido sin total de sesión", () => {
+  const partial = { data: [
+    { info: { id: "a1", role: "assistant", finish: "tool-calls", tokens: { input: 100, output: 10, reasoning: 0, cache: { read: 0, write: 0 } } }, parts: [] },
+    { info: { id: "a2", role: "assistant", finish: "stop" }, parts: [{ type: "text", text: "final sin telemetría" }] }
+  ]};
+  assert.equal(extractOpenCodeTokenUsage(partial), null);
+});
+
+test("telemetría P2: parcial por mensajes se concilia con el total oficial de sesión", () => {
+  const partial = { data: [
+    { info: { id: "a1", role: "assistant", finish: "tool-calls", tokens: { input: 100, output: 10, reasoning: 0, cache: { read: 0, write: 0 } } }, parts: [] },
+    { info: { id: "a2", role: "assistant", finish: "stop" }, parts: [] }
+  ]};
+  const session = { data: { tokens: { input: 260, output: 55, reasoning: 5, cache: { read: 70, write: 0 } }, cost: 0 } };
+  const usage = extractOpenCodeTokenUsage(partial, session);
+  assert.equal(usage?.source, "session");
+  assert.equal(usage?.inputTokens, 260);
+  assert.equal(usage?.cacheReadTokens, 70);
+});
+
+test("telemetría P2: suma de mensajes distinta del total de sesión => manda la sesión", () => {
+  const session = { data: { tokens: { input: 9999, output: 295, reasoning: 709, cache: { read: 6888, write: 0 } }, cost: 0 } };
+  const usage = extractOpenCodeTokenUsage(realMessages, session);
+  assert.equal(usage?.source, "session");
+  assert.equal(usage?.inputTokens, 9999);
+});
+
+test("telemetría P2: sin id se deduplica por huella del turno", () => {
+  const msg = { info: { role: "assistant", finish: "tool-calls", cost: 0, tokens: { input: 50, output: 5, reasoning: 0, cache: { read: 0, write: 0 } } }, parts: [] };
+  const usage = extractOpenCodeTokenUsage({ data: [msg, msg] });
+  assert.equal(usage?.inputTokens, 50);
+  assert.equal(usage?.messagesCounted, 1);
+});
+
+test("telemetría P2: agregados que desbordan enteros seguros => null", () => {
+  const big = { data: [
+    { info: { id: "b1", role: "assistant", finish: "tool-calls", tokens: { input: 9007199254740991, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } }, parts: [] },
+    { info: { id: "b2", role: "assistant", finish: "stop", tokens: { input: 5, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } }, parts: [] }
+  ]};
+  assert.equal(extractOpenCodeTokenUsage(big), null);
+});

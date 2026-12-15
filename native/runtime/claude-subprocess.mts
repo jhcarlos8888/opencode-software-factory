@@ -87,10 +87,16 @@ export function runClaudeViaAdapter(input:{
   const child=execFile(file,args,{
    cwd:input.request.cwd, env:input.env,
    timeout:input.request.timeoutMs, signal:input.signal, maxBuffer:2_000_000,
-  },(err,stdout)=>{
+  },(err,stdout,stderr)=>{
    if(err){
     const aborted=input.signal?.aborted===true;
-    done(()=>rejectPromise(Error(aborted?"cancelled":"Claude: proceso adaptador fallido, interrumpido o con timeout.")));
+    if(aborted){done(()=>rejectPromise(Error("cancelled")));return;}
+    // Detalle diagnóstico (P1): exit code/señal/timeout distinguibles sin
+    // secretos (stderr acotado y sin saltos; el llamador redacta al persistir).
+    const e=err as {code?:unknown;signal?:unknown;killed?:boolean};
+    const tail=String(stderr??"").replace(/\s+/g," ").trim().slice(-200);
+    const msg="Claude: proceso adaptador fallido (exit="+String(e.code??"?")+", signal="+String(e.signal??"none")+", killed="+String(e.killed===true)+", timeoutMs="+input.request.timeoutMs+(tail?(", stderr="+tail):"")+")";
+    done(()=>rejectPromise(Error(msg)));
     return;
    }
    let parsed:ClaudeSubprocessResult&{error?:unknown;code?:unknown};

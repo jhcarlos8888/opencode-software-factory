@@ -109,6 +109,10 @@ function selectRoute(args:Record<string,unknown>){
  if(argHarness!=="opencode"&&argHarness!=="claude")throw Error("Invalid harness");
  const at=nowOf(args.at?reqStr(args.at,"at",64):undefined);
  const budgetTokens=optNum(args.budgetTokens,"budgetTokens");
+ // Diagnóstico (P2): selección sin intención de ejecutar jamás crea reserva,
+ // aunque el llamador pase budgetTokens como referencia. Las guardas de
+ // presupuesto siguen evaluándose para el snapshot, pero nada se aparta.
+ const diagnostic=args.diagnostic===true;
  const pref=getPref(agentId);
  // A3: la preferencia persistida manda; el argumento no puede relajarla.
  const harness=typeof pref?.preferredEngine==="string"?(pref.preferredEngine as string):argHarness;
@@ -176,7 +180,7 @@ function selectRoute(args:Record<string,unknown>){
     else{try{const c=JSON.parse(r.consumption_json||"{}") as {inputTokens?:unknown;outputTokens?:unknown;input?:unknown;output?:unknown};activeReserved+=Number(c.inputTokens??c.input??0)+Number(c.outputTokens??c.output??0);}catch{activeReserved+=Number(r.max_tokens);}}
    }
   }
-  const reserveBlocked=typeof prefBudget.maxTokensPerRun==="number"&&budgetTokens!==undefined&&(activeReserved+budgetTokens)>prefBudget.maxTokensPerRun;
+  const reserveBlocked=!diagnostic&&typeof prefBudget.maxTokensPerRun==="number"&&budgetTokens!==undefined&&(activeReserved+budgetTokens)>prefBudget.maxTokensPerRun;
   const selected=candidates[0]??null;
   const blockedNow=!selected||budgetBlocked||reserveBlocked;
   const blockReasons=[...Object.entries(reasons).map(([k,v])=>`${k}:${v}`)];
@@ -185,16 +189,17 @@ function selectRoute(args:Record<string,unknown>){
   if(!selected&&!engineFallback)blockReasons.push(allowEngineChange?"no-candidate-any-harness":"no-candidate (engine fallback no autorizado)");
   if(engineFromPref)blockReasons.push("preferred-engine-applied-over-argument");
   if(anchorProvider)blockReasons.push(`provider-anchor:${anchorProvider}`);
-  const snapshot={version:2,at,agentId,harness,harnessArgument:argHarness,engineFromPref,policy,privacyRequired,dataClassification,ranking,requiredCapabilities:requiredCaps,budgetTokens:budgetTokens??null,activeReservedBefore:activeReserved,budgetReserve:null as null|Record<string,unknown>,selected:selected?{providerId:selected.provider_id,modelId:selected.model_id,exactId:selected.exact_id,costClass:selected.cost_class,quotaKind:selected.quota_kind}:null,engineFallback,candidatesConsidered:candidates.slice(0,10).map(m=>m.exact_id),exclusionReasons:reasons,quotaAssumption:selected&&selected.quota_kind==="unknown"?"unknown-not-assumed-available":"n/a",gateway:"isolated-minimal (ver gateway.mjs; sin upstream real en esta fase)",claudeAdapter:selected&&providers.get(selected.provider_id)?.harness==="claude"?"claude_engine_not_implemented_productively":"n/a"};
+  const snapshot={version:2,at,agentId,harness,harnessArgument:argHarness,engineFromPref,policy,privacyRequired,dataClassification,ranking,requiredCapabilities:requiredCaps,budgetTokens:budgetTokens??null,activeReservedBefore:activeReserved,budgetReserve:(diagnostic?{skipped:"diagnostic-no-execution-intent"}:null) as null|Record<string,unknown>,selected:selected?{providerId:selected.provider_id,modelId:selected.model_id,exactId:selected.exact_id,costClass:selected.cost_class,quotaKind:selected.quota_kind}:null,engineFallback,candidatesConsidered:candidates.slice(0,10).map(m=>m.exact_id),exclusionReasons:reasons,quotaAssumption:selected&&selected.quota_kind==="unknown"?"unknown-not-assumed-available":"n/a",gateway:"isolated-minimal (ver gateway.mjs; sin upstream real en esta fase)",claudeAdapter:selected&&providers.get(selected.provider_id)?.harness==="claude"?"claude_engine_not_implemented_productively":"n/a"};
   const info=db.prepare("INSERT INTO router_decisions (thread_id,agent_id,harness,policy,selected_provider,selected_model,engine_fallback,snapshot_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)").run(threadId,agentId,harness,policy,selected?selected.provider_id:null,selected?selected.model_id:null,engineFallback?1:0,JSON.stringify(snapshot),at);
   const decisionId=Number(info.lastInsertRowid);
-  if(selected&&budgetTokens!==undefined&&!blockedNow){
+  if(selected&&budgetTokens!==undefined&&!blockedNow&&!diagnostic){
    db.prepare("INSERT INTO router_budget_reservations (decision_id,thread_id,agent_id,max_tokens,state,created_at) VALUES (?,?,?,?,'reserved',?)").run(decisionId,threadId,agentId,Math.floor(budgetTokens),at);
    snapshot.budgetReserve={decisionId,maxTokens:Math.floor(budgetTokens),state:"reserved"};
    db.prepare("UPDATE router_decisions SET snapshot_json=? WHERE id=?").run(JSON.stringify(snapshot),decisionId);
   }
   db.exec("COMMIT");
-  return {decisionId,status:blockedNow?"blocked":"selected",selected:selected?{providerId:selected.provider_id,modelId:selected.model_id,exactId:selected.exact_id}:null,engineFallback,blockReasons:blockedNow?blockReasons:[],snapshot,provenance:"runtime",note:"Selección determinista FAMR fase 2; coste desconocido nunca seleccionable; la ejecución sigue requiriendo adaptador autorizado."};
+  if(diagnostic)snapshot.budgetReserve={skipped:"diagnostic-no-execution-intent"};
+  return {decisionId,status:blockedNow?"blocked":"selected",selected:selected?{providerId:selected.provider_id,modelId:selected.model_id,exactId:selected.exact_id}:null,engineFallback,diagnostic,blockReasons:blockedNow?blockReasons:[],snapshot,provenance:"runtime",note:diagnostic?"Selección diagnóstica: ninguna reserva creada (sin intención de ejecutar).":"Selección determinista FAMR fase 2; coste desconocido nunca seleccionable; la ejecución sigue requiriendo adaptador autorizado."};
  }catch(e){try{db.exec("ROLLBACK");}catch{}throw e;}
 }
 
@@ -259,7 +264,7 @@ const defs=[
  {name:"router_status",description:"Estado FAMR fase 2: conteos, reservas vivas, cooldowns por alcance y bloqueos explícitos.",inputSchema:{type:"object",properties:{},additionalProperties:false}},
  {name:"discover_catalog",description:"Registra lo DECLARADO por `opencode models` (o salida inyectada): deshabilitado, coste/cuota desconocidos. No autoriza.",inputSchema:{type:"object",properties:{output:{type:"string",maxLength:200000},at:{type:"string",maxLength:64}},additionalProperties:false}},
  {name:"router_prefs_get",description:"Preferencias FAMR por especialista (lectura). Escritura solo CLI humana.",inputSchema:{type:"object",properties:{agentId:{type:"string",maxLength:64}},additionalProperties:false}},
- {name:"route_select",description:"Selección determinista con reserva transaccional de presupuesto. Coste desconocido jamás seleccionable. No ejecuta inferencia.",inputSchema:{type:"object",properties:{threadId:{type:"string",minLength:1,maxLength:128},agentId:{type:"string",minLength:1,maxLength:64},harness:{type:"string",enum:["opencode","claude"]},requiredCapabilities:{type:"object"},budgetTokens:{type:"number",minimum:0},privacyRequired:{type:"string",enum:["local","cloud"]},at:{type:"string",maxLength:64}},required:["threadId","agentId","harness"],additionalProperties:false}},
+ {name:"route_select",description:"Selección determinista con reserva transaccional de presupuesto. Coste desconocido jamás seleccionable. No ejecuta inferencia. Con diagnostic=true no crea reserva (solo diagnóstico sin intención de ejecutar).",inputSchema:{type:"object",properties:{threadId:{type:"string",minLength:1,maxLength:128},agentId:{type:"string",minLength:1,maxLength:64},harness:{type:"string",enum:["opencode","claude"]},requiredCapabilities:{type:"object"},budgetTokens:{type:"number",minimum:0},diagnostic:{type:"boolean"},privacyRequired:{type:"string",enum:["local","cloud"]},at:{type:"string",maxLength:64}},required:["threadId","agentId","harness"],additionalProperties:false}},
  {name:"route_record_attempt",description:"SOLO telemetría del ejecutor vinculada (decisionId+executorSessionId de execution_agents). El modelo no puede emitirla.",inputSchema:{type:"object",properties:{decisionId:{type:"number"},executorSessionId:{type:"string",minLength:1,maxLength:200},errorKind:{type:"string",maxLength:32},scope:{type:"string",enum:["model","provider","account","connection"]},httpStatus:{type:"number"},retryAfterSeconds:{type:"number",minimum:0},sideEffects:{type:"boolean"},consumption:{type:"object"},at:{type:"string",maxLength:64}},required:["decisionId","executorSessionId","errorKind"],additionalProperties:false}},
  {name:"route_settle_budget",description:"Liquida la reserva de una decisión con consumo de telemetría vinculada; desconocido jamás = 0.",inputSchema:{type:"object",properties:{decisionId:{type:"number"},executorSessionId:{type:"string",minLength:1,maxLength:200},consumption:{type:"object"},at:{type:"string",maxLength:64}},required:["decisionId","executorSessionId"],additionalProperties:false}},
  {name:"route_recover",description:"Recuperación AUTOMÁTICA por expiración de cooldowns (modelo/proveedor). Reactivar disabled: solo CLI humana (models.py recover-model).",inputSchema:{type:"object",properties:{providerId:{type:"string",maxLength:64},modelId:{type:"string",maxLength:200},at:{type:"string",maxLength:64}},additionalProperties:false}},
