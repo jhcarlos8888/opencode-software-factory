@@ -14,3 +14,4 @@ Reglas:
 - La coordinación efectiva la conserva esta sesión de Claude Code; no convoques a los siete especialistas por rutina.
 - El informe debe separar verificado, inferido y pendiente, y proponer qué evidencia reutilizar sin repetir verificaciones.
 - Ninguna propuesta de este comando autoriza escrituras, pruebas ejecutadas o despliegues; las decisiones humanas van por el flujo nativo de permisos.
+- Toda delegación propuesta declara `taskNature`/`requiresEdit`; solo build/implementer escriben (grant `rw` humano + edición en el perfil efectivo verificados) y el cierre declara `objectiveStatus`/`testsStatus` honestos. Instrucciones cortas por rutas, sin pegar código ni diffs enteros.

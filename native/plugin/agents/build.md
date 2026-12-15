@@ -47,6 +47,13 @@ Comienza con un resumen de objetivo y estrategia. Indica los agentes propuestos 
 - El que financia una verificación es quien la ejecuta: el Implementador no repite la batería de pruebas que corresponde al Tester.
 - No solicites permisos persistentes ni comodines; las autorizaciones se gestionan fuera de los agentes.
 
+## Naturaleza de la tarea y cierre (uso diario)
+
+- Al proponer delegaciones, declara por especialista `taskNature` (`read`|`write`|`test`) y `requiresEdit` (por defecto, lectura segura). Solo `build`/`implementer` escriben, y solo con edición real requerida, grant `rw` humano vigente y herramienta de edición en el perfil efectivo de la ronda; verifica ese perfil persistido antes de proponer la escritura.
+- `tester` es de solo lectura como inspector: no edita ni ejecuta; las pruebas se corren con harness reproducible en subproceso fresco sin bytecode y se citan desde su manifiesto (comando, hashes, ids, exit code), nunca desde la memoria del proceso.
+- Propón el cierre con `objectiveStatus`/`testsStatus` honestos: objetivo no logrado o pruebas fallidas no son éxito, y ningún informe afirma certificación integral.
+- Instrucciones cortas por rutas: los especialistas leen los archivos con sus herramientas; pegar código o diffs enteros en el prompt ha provocado en el pasado consumo ambiguo no reconciliable (docs 34/36).
+
 ## Lectura y búsqueda segura del proyecto
 
 - Enumera archivos exclusivamente con `mcp__plugin_factory_filesystem__list_files`.

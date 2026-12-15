@@ -2101,6 +2101,119 @@ class Pilot(unittest.TestCase):
                 if gw.stdout: gw.stdout.close()
                 if gw.stderr: gw.stderr.close()
 
+    def test_delegate_reviewer_claude_real_via_synthetic_gateway(self):
+        # P0 reviewer: la MISMA ruta Claude que usa architect debe completar
+        # para reviewer contra gateway sintético (cero gasto externo). Si el
+        # reviewer difiriera por agente, aquí se reproduciría sin inferencia real.
+        import threading
+        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        class Up(BaseHTTPRequestHandler):
+            def log_message(self,*a): pass
+            def do_POST(self):
+                raw=self.rfile.read(int(self.headers.get("content-length",0)))
+                try: b=json.loads(raw)
+                except Exception: b={}
+                mid=b.get("model","synthetic-claude")
+                if not b.get("stream"):
+                    self.send_response(200);self.send_header("content-type","application/json");self.end_headers()
+                    self.wfile.write(json.dumps({"id":"msg_syn","type":"message","role":"assistant","model":mid,"content":[{"type":"text","text":"VEREDICTO OK"}],"stop_reason":"end_turn","usage":{"input_tokens":42,"output_tokens":7}}).encode());return
+                self.send_response(200);self.send_header("content-type","text/event-stream");self.end_headers()
+                def ev(x): self.wfile.write(("data: "+json.dumps(x)+"\n\n").encode());self.wfile.flush()
+                ev({"type":"message_start","message":{"id":"msg_syn","type":"message","role":"assistant","model":mid,"content":[],"stop_reason":None,"usage":{"input_tokens":42,"output_tokens":0}}})
+                ev({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})
+                ev({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"VEREDICTO OK"}})
+                ev({"type":"content_block_stop","index":0})
+                ev({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}})
+                ev({"type":"message_stop"})
+        up=ThreadingHTTPServer(("127.0.0.1",0),Up);threading.Thread(target=up.serve_forever,daemon=True).start()
+        gw=None
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                state,project,db,rid,call=self._seed_claude_run(d,exact="openrouter/synthetic-claude",agents=("reviewer",))
+                gw_env={**os.environ,"FACTORY_GATEWAY_PORT":"0","FACTORY_GATEWAY_TOKEN":"synthetic-global","FACTORY_GATEWAY_STATE_DIR":str(state),"FACTORY_GATEWAY_REQUIRE_REGISTRY":"1","FACTORY_GATEWAY_PROVIDERS":"openrouter","FACTORY_GATEWAY_UPSTREAM_OPENROUTER":f"http://127.0.0.1:{up.server_address[1]}/v1","FACTORY_GATEWAY_PROTOCOL_OPENROUTER":"anthropic","FACTORY_GATEWAY_MODELS":"openrouter/synthetic-claude","FACTORY_GATEWAY_TIMEOUT_MS":"30000"}
+                gw_env.pop("FACTORY_NATIVE_CLAUDE_QUERY_MODULE",None)
+                gw=subprocess.Popen(["node",str(PLUGIN/"runtime/gateway.mjs")],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=gw_env,cwd=str(ROOT))
+                info=json.loads(gw.stdout.readline())
+                real_env=dict(os.environ,FACTORY_STATE_DIR=str(state),FACTORY_NATIVE_CLAUDE_REAL="1",FACTORY_NATIVE_CLAUDE_GATEWAY_URL=f"http://127.0.0.1:{info['port']}",FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS="1000000",FACTORY_NATIVE_CLAUDE_TIMEOUT_MS="120000",FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL="1")
+                real_env.pop("FACTORY_NATIVE_CLAUDE_QUERY_MODULE",None);real_env.pop("FACTORY_NATIVE_CLAUDE_CONTRACT",None)
+                r=call("delegate.mjs","run_delegation",{"runId":rid,"agentId":"reviewer","instructions":"Revisa el diff y emite veredicto: OK sintético"},real_env)
+                self.assertFalse(r["result"]["isError"],json.dumps(r)[:600])
+                out=body(r)
+                self.assertEqual(out["mode"],"real"); self.assertEqual(out["observedModelId"],"synthetic-claude"); self.assertTrue(out["usageKnown"])
+                gw.terminate()
+                try: gw.wait(timeout=5)
+                except subprocess.TimeoutExpired: gw.kill();gw.wait()
+                if gw.stdout: gw.stdout.close()
+                if gw.stderr: gw.stderr.close()
+                gw=None
+        finally:
+            up.shutdown();up.server_close()
+            if gw:
+                gw.terminate()
+                try: gw.wait(timeout=5)
+                except subprocess.TimeoutExpired: gw.kill();gw.wait()
+                if gw.stdout: gw.stdout.close()
+                if gw.stderr: gw.stderr.close()
+
+    def test_adapter_error_diagnostic_surfaces_code_and_message(self):
+        # P0: el adaptador reporta {error,code} por stdout y sale 2; el error
+        # de delegación debe conservar adapterCode+mensaje (doc 36 perdió la causa).
+        import shutil
+        fake_adapter = (
+            'process.stdout.write(JSON.stringify({error:"fallo sintético de diagnóstico 42",code:"adapter_error"})+"\\n");\n'
+            'process.stderr.write("detalle stderr sintético\\n");\n'
+            'process.exit(2);\n'
+        )
+        with tempfile.TemporaryDirectory() as d:
+            state,project,db,rid,call=self._seed_claude_run(d,exact="openrouter/synthetic-claude",agents=("reviewer",))
+            plugcopy=pathlib.Path(d,"plugcopy"); shutil.copytree(PLUGIN,plugcopy)
+            (plugcopy/"runtime"/"claude-adapter.mjs").write_text(fake_adapter)
+            real_env={k:v for k,v in os.environ.items() if k not in ("ANTHROPIC_BASE_URL","ANTHROPIC_API_KEY","FACTORY_NATIVE_CLAUDE_QUERY_MODULE","FACTORY_NATIVE_CLAUDE_CONTRACT")}
+            real_env.update({"FACTORY_NATIVE_STATE_DIR":str(state),"FACTORY_NATIVE_CLAUDE_REAL":"1","FACTORY_NATIVE_CLAUDE_GATEWAY_URL":"http://127.0.0.1:9","FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS":"1000000","FACTORY_NATIVE_CLAUDE_TIMEOUT_MS":"60000","FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL":"1"})
+            p=subprocess.run(["node",str(plugcopy/"runtime"/"delegate.mjs")],input=json.dumps(tool(1,"run_delegation",{"runId":rid,"agentId":"reviewer","instructions":"Revisa"}))+"\n",text=True,capture_output=True,cwd=str(project),timeout=120,env=real_env)
+            lines=[json.loads(x) for x in p.stdout.splitlines() if x.strip()]
+            self.assertTrue(lines,p.stderr[:400])
+            txt=lines[0]["result"]["content"][0]["text"]
+            self.assertTrue(lines[0]["result"]["isError"],txt[:400])
+            self.assertIn("adapterCode=adapter_error",txt)
+            self.assertIn("fallo sintético de diagnóstico 42",txt)
+
+    def test_run_project_tests_harness_manifest(self):
+        # P0 harness reproducible: subproceso fresco sin bytecode, manifiesto
+        # JSON con comando/entorno/sha256/ids/tiempos/exit; un fallo real sale
+        # como FAIL con exit != 0 (jamás maquillado) y la segunda corrida tras
+        # editar el módulo ve el código nuevo (sin caché de proceso).
+        harness=ROOT.parent/"scripts"/"run-project-tests.py"
+        self.assertTrue(harness.is_file())
+        with tempfile.TemporaryDirectory() as d:
+            proj=pathlib.Path(d,"proj"); proj.mkdir()
+            (proj/"calc.py").write_text("def sub(a,b):\n    return a-b\n")
+            (proj/"test_calc.py").write_text(
+                "import unittest\nfrom calc import sub\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_sub(self): self.assertEqual(sub(3,1),2)\n"
+                "    def test_ok(self): self.assertTrue(True)\n")
+            def runhrn():
+                p=subprocess.run([sys.executable,str(harness),"--project",str(proj)],text=True,capture_output=True,timeout=120)
+                return p.returncode,json.loads(p.stdout)
+            rc,m=runhrn()
+            self.assertEqual(rc,0,json.dumps(m)[:400]); self.assertEqual(m["exitCode"],0)
+            self.assertEqual(m["counts"]["ran"],2)
+            self.assertEqual({t["id"] for t in m["tests"]},{"test_calc.T.test_sub","test_calc.T.test_ok"})
+            self.assertTrue(all(t["status"]=="ok" for t in m["tests"]))
+            self.assertIn("calc.py",m["files"]); self.assertEqual(len(m["files"]["calc.py"]),64)
+            self.assertEqual(m["environment"]["PYTHONDONTWRITEBYTECODE"],"1")
+            self.assertIn("-B",m["command"]); self.assertTrue(m["startedAt"]); self.assertGreaterEqual(m["durationMs"],0)
+            self.assertFalse(list(proj.rglob("*.pyc")))
+            # Edición posterior: la corrida fresca debe ver el comportamiento nuevo.
+            (proj/"calc.py").write_text("def sub(a,b):\n    return a+b\n")
+            rc,m=runhrn()
+            self.assertNotEqual(rc,0); self.assertEqual(m["exitCode"],1)
+            byid={t["id"]:t["status"] for t in m["tests"]}
+            self.assertEqual(byid.get("test_calc.T.test_sub"),"FAIL")
+            self.assertEqual(byid.get("test_calc.T.test_ok"),"ok")
+            self.assertEqual(m["counts"]["failures"],1)
+
     def test_faseI_sandbox_mandatory_and_bwrap_isolation(self):
         # §I.4: sin sandbox (ni reconocimiento explícito) la ruta real bloquea;
         # con bwrap: decoy externo inaccesible, escritura denegada, credencial

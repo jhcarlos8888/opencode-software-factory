@@ -94,8 +94,13 @@ export function runClaudeViaAdapter(input:{
     // Detalle diagnóstico (P1): exit code/señal/timeout distinguibles sin
     // secretos (stderr acotado y sin saltos; el llamador redacta al persistir).
     const e=err as {code?:unknown;signal?:unknown;killed?:boolean};
-    const tail=String(stderr??"").replace(/\s+/g," ").trim().slice(-200);
-    const msg="Claude: proceso adaptador fallido (exit="+String(e.code??"?")+", signal="+String(e.signal??"none")+", killed="+String(e.killed===true)+", timeoutMs="+input.request.timeoutMs+(tail?(", stderr="+tail):"")+")";
+    const clean=(x:unknown):string=>String(x??"").replace(/\s+/g," ").trim().slice(-300);
+    const tail=clean(stderr);
+    // El adaptador reporta su error como JSON en STDOUT y sale con código 2:
+    // sin leerlo, el diagnóstico perdía la causa real (doc 36: exit=2 opaco).
+    let adapterCode="",adapterError="";
+    try{const pj=JSON.parse(String(stdout??"")) as {error?:unknown;code?:unknown};if(typeof pj.code==="string")adapterCode=pj.code;if(typeof pj.error==="string")adapterError=clean(pj.error);}catch{}
+    const msg="Claude: proceso adaptador fallido (exit="+String(e.code??"?")+", signal="+String(e.signal??"none")+", killed="+String(e.killed===true)+", timeoutMs="+input.request.timeoutMs+(adapterCode?(", adapterCode="+adapterCode):"")+(adapterError?(", adapterError="+adapterError):"")+(tail?(", stderr="+tail):"")+")";
     done(()=>rejectPromise(Error(msg)));
     return;
    }
@@ -104,7 +109,7 @@ export function runClaudeViaAdapter(input:{
    if(parsed.error!==undefined||typeof parsed.text!=="string"){
      const code=typeof parsed.code==="string"?parsed.code:"adapter_error";
      if(code==="cancelled")done(()=>rejectPromise(Error("cancelled")));
-     else done(()=>rejectPromise(Error("Claude: adaptador rechazó la ejecución ("+code+").")));
+     else done(()=>rejectPromise(Error("Claude: adaptador rechazó la ejecución ("+code+"): "+String(parsed.error??"").replace(/\s+/g," ").trim().slice(-300))));
      return;
    }
    done(()=>resolvePromise(parsed));

@@ -283,6 +283,7 @@ if(isMain){
  main().catch(e=>{
   const code=e instanceof ClaudeAdapterNotImplemented?e.code:(e instanceof Error&&e.message==="cancelled"?"cancelled":"adapter_error");
   process.stdout.write(JSON.stringify({error:String(e instanceof Error?e.message:e),code})+"\n");
+  try{process.stderr.write("adapter_error code="+code+" "+String(e instanceof Error?e.message:e)+"\n");}catch{}
   process.exit(code==="claude_engine_not_implemented_productively"?3:2);
  });
 }

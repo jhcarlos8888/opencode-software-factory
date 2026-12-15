@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { extractOpenCodeTokenUsage } from "./orchestration.js";
+import { extractOpenCodeTokenUsage, countOpenCodeToolCalls } from "./orchestration.js";
 
 // Fixture con la forma REAL del ejecutor OpenCode v2 instalado (sesión de la
 // aceptación completa RC8): mensajes assistant con info.tokens y totales de
@@ -95,4 +95,28 @@ test("telemetría P2: agregados que desbordan enteros seguros => null", () => {
     { info: { id: "b2", role: "assistant", finish: "stop", tokens: { input: 5, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } }, parts: [] }
   ]};
   assert.equal(extractOpenCodeTokenUsage(big), null);
+});
+
+test("toolCalls P1: forma v1 parts[].tool (captura real RC8)", () => {
+  assert.deepEqual(countOpenCodeToolCalls(realMessages), { read: 1 });
+});
+
+test("toolCalls P1: forma v2 content[] SessionMessageAssistantTool (name)", () => {
+  const v2 = { data: [
+    { id: "m1", type: "user", content: [{ type: "text", text: "edita" }] },
+    { id: "m2", type: "assistant", agent: "build", content: [
+      { type: "text", text: "voy" },
+      { type: "tool", id: "c1", name: "read", state: { type: "completed" } },
+      { type: "tool", id: "c2", name: "edit", state: { type: "completed" } },
+      { type: "tool", id: "c3", name: "edit", state: { type: "completed" } }
+    ] }
+  ] };
+  assert.deepEqual(countOpenCodeToolCalls(v2), { read: 1, edit: 2 });
+  assert.deepEqual(countOpenCodeToolCalls([...v2.data]), { read: 1, edit: 2 });
+});
+
+test("toolCalls P1: sin partes válidas es {} (jamás inventar)", () => {
+  assert.deepEqual(countOpenCodeToolCalls({ data: [] }), {});
+  assert.deepEqual(countOpenCodeToolCalls(null), {});
+  assert.deepEqual(countOpenCodeToolCalls({ data: [{ content: [{ type: "tool" }, { type: "tool", name: 3 }] }] }), {});
 });

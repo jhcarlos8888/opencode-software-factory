@@ -436,6 +436,36 @@ export function extractOpenCodeTokenUsage(payload: unknown, session?: unknown): 
   return assistantSeen === 0 ? sessionResult : null;
 }
 
+/** Conteo de herramientas realmente invocadas por un turno OpenCode, desde
+ * las partes/content de los mensajes devueltos por serve. Formas vivas:
+ * v1 {parts:[{type:"tool",tool:string}]} y v2 (rutas /api/session/:id/message)
+ * SessionMessageAssistant {content:[{type:"tool",name:string}]} según los
+ * tipos del SDK instalado (@opencode-ai/sdk v2, tipos ToolPart /
+ * SessionMessageAssistantTool). Solo nombres y conteos; sin contenido.
+ * Payload sin evidencia válida ⇒ {} (jamás inventar llamadas). */
+export function countOpenCodeToolCalls(payload: unknown): Record<string, number> {
+  const counts: Record<string, number> = {};
+  const add = (name: unknown) => { if (typeof name === "string" && name.trim()) counts[name] = (counts[name] ?? 0) + 1; };
+  let list: unknown[] = [];
+  if (Array.isArray(payload)) list = payload;
+  else if (payload && typeof payload === "object" && Array.isArray((payload as { data?: unknown }).data)) list = (payload as { data: unknown[] }).data;
+  for (const m of list) {
+    if (!m || typeof m !== "object") continue;
+    const msg = m as { parts?: unknown; content?: unknown };
+    if (Array.isArray(msg.parts)) for (const part of msg.parts) {
+      if (!part || typeof part !== "object") continue;
+      const pt = part as { type?: unknown; tool?: unknown };
+      if (pt.type === "tool") add(pt.tool);
+    }
+    if (Array.isArray(msg.content)) for (const item of msg.content) {
+      if (!item || typeof item !== "object") continue;
+      const it = item as { type?: unknown; name?: unknown };
+      if (it.type === "tool") add(it.name);
+    }
+  }
+  return counts;
+}
+
 /** Claude SDK's result event is the canonical final text for a completed turn.
  * Assistant events are streamed content blocks and must only be used for activity logs. */
 export function extractClaudeFinalText(message: unknown): string | null {

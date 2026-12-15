@@ -39,7 +39,7 @@ const {getExecutionSnapshot,listAssignments,addExecutionEvent,updateExecutionAge
 const {redactSecrets}=await import("../../control-center/src/api/redaction.js");
 const {buildOpenCodePermissionRules,buildNativeReadOnlyPermissionRules,buildNativePermissionRules,resolveEffectivePermissionProfile,specialistRoleCap}=await import("../../control-center/src/api/opencode-permissions.js");
 const {prepareFactoryOpenCodeEnvironment,factoryOpenCodeDatabasePath}=await import("../../control-center/src/api/opencode-environment.js");
-const {extractCanonicalOpenCodeAssistantText,extractOpenCodeTokenUsage,createHandoffId,prepareHandoffOutput,createHandoffDescriptor}=await import("../../control-center/src/api/orchestration.js");
+const {extractCanonicalOpenCodeAssistantText,extractOpenCodeTokenUsage,countOpenCodeToolCalls,createHandoffId,prepareHandoffOutput,createHandoffDescriptor}=await import("../../control-center/src/api/orchestration.js");
 const {validateOpenCodeTurnResult}=await import("../../control-center/src/api/opencode-turn-result.js");
 
 const SPECIALISTS=new Set(["architect","build","implementer","reverse","reviewer","tester","cloud-arbiter"]);
@@ -779,8 +779,8 @@ async function call(name:unknown,a:unknown){
    tValidated=Date.now();
    // P2: herramientas realmente invocadas según las partes de los mensajes
    // (solo nombres y conteos; sin contenido) + lecturas repetidas.
-   const toolCounts:Record<string,number>={};
-   try{const mlist=Array.isArray(messages)?messages:(messages as {data?:unknown}|null)?.data;if(Array.isArray(mlist))for(const m of mlist){const parts=(m as {parts?:unknown}|null)?.parts;if(Array.isArray(parts))for(const part of parts){const pt=part as {type?:unknown;tool?:unknown}|null;if(pt&&pt.type==="tool"&&typeof pt.tool==="string")toolCounts[pt.tool]=(toolCounts[pt.tool]??0)+1;}}}catch{/* sin conteo: no inventar */}
+   // Formas v1 (parts[].tool) y v2 (content[].name): ver countOpenCodeToolCalls.
+   const toolCounts=countOpenCodeToolCalls(messages);
    const repeatedToolCalls=Object.values(toolCounts).reduce((acc,n)=>acc+Math.max(0,n-1),0);
    const after=await req("GET","/api/session/"+encodeURIComponent(sessionId),undefined,5000).catch(()=>null);
    // Telemetría auténtica P0: tokens por mensaje assistant terminal (o
