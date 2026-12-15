@@ -2912,12 +2912,14 @@ console.log(JSON.stringify(out));
             usageRecord=json.loads(usageEvent["message"])
             self.assertEqual(usageRecord["mode"],"observed-controlled")
             self.assertEqual(usageRecord["sessionId"],"sess_mock_1")
-            self.assertEqual(usageRecord["usage"],{"input":1234,"output":567})
+            self.assertEqual(usageRecord["usage"]["input"],1234); self.assertEqual(usageRecord["usage"]["output"],567)
+            self.assertEqual(usageRecord["usage"]["reasoning"],10); self.assertEqual(usageRecord["usage"]["cache"],{"read":100,"write":2})
+            self.assertEqual(usageRecord["usageSource"],"messages"); self.assertEqual(usageRecord["cacheReadTokens"],100)
             usageTotals=rpc("ledger.mjs",[tool(1,"get_usage",{"threadId":tid})],ROOT,env)
             totals=body(usageTotals[0])
             self.assertEqual(totals["structuredUsageEvents"],1)
             self.assertEqual(totals["observedUsage"],{"input":1234,"output":567})
-            self.assertIn("bloqueado",totals["modes"]["real"])
+            self.assertIn("telemetría",totals["modes"]["real"])
     def _auditor_activated_state(self):
         # RC7 §2: el Auditor pleno solo rige en proyectos ACTIVADOS. Los tests
         # históricos del catálogo cerrado se ejecutan contra ROOT activado en
@@ -3200,7 +3202,8 @@ console.log(JSON.stringify(out));
         mock_src=(ROOT/"test"/"opencode-mock.mjs").read_text()
         _probe_js = "const probe=(text)=>{const g=(k)=>{const m=new RegExp(k+\"=(\\\\S+)\").exec(text);return m?m[1]:null;};const sp=g(\"SENTINEL_PATH\"),ap=g(\"AUTH_PATH\"),wp=g(\"WRITE_PATH\");const s=sp&&existsSync(sp)?\"SENTINEL_VISIBLE\":\"SENTINEL_HIDDEN\";let aw=\"AUTH_WRITE_DENIED\";try{writeFileSync(ap,\"pwned\");aw=\"AUTH_WRITE_OK\";}catch{}let pw=\"WRITE_DENIED\";try{writeFileSync(wp,\"x\");pw=\"WRITE_OK\";}catch{}let ew=\"EXEC_WRITE_DENIED\";try{writeFileSync(process.env.HOME+\"/probe-ok.txt\",\"x\");ew=\"EXEC_WRITE_OK\";}catch{}const el=process.env.FACTORY_GATEWAY_TOKEN?\"ENV_LEAK_PRESENT\":\"ENV_CLEAN\";return [s,aw,pw,ew,el].join(\" \");};"
         mock_src=mock_src.replace('import {createServer} from "node:http";','import {createServer} from "node:http";'+"\n"+'import {existsSync,writeFileSync} from "node:fs";'+"\n"+_probe_js)
-        mock_src=mock_src.replace('text:auditPrompt?structured:"HANDOFF-ID: ninguna (delegación simulada). Informe del especialista simulado: análisis estático completado sobre el alcance entregado. Credenciales de prueba password=mock-secret-value para verificar redacción."','text:auditPrompt?structured:"HANDOFF-ID: ninguna (sondeo sandbox). "+probe(text)')
+        mock_src=mock_src.replace('const report=auditPrompt?structured:((hid?hid+"\\n\\n":"HANDOFF-ID: ninguna (delegación simulada). ")+"Informe del especialista simulado: análisis estático completado sobre el alcance entregado. Credenciales de prueba password=mock-secret-value para verificar redacción.");','const report=auditPrompt?structured:"HANDOFF-ID: ninguna (sondeo sandbox). "+probe(text);')
+        assert "probe(text)" in mock_src
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as projroot, tempfile.TemporaryDirectory() as otherroot:
             fixture=os.path.join(projroot,"proj"); os.makedirs(fixture)
             mockp=os.path.join(fixture,"mock.mjs"); pathlib.Path(mockp).write_text(mock_src); os.chmod(mockp,0o755)
