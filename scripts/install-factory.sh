@@ -86,9 +86,14 @@ else
       claude plugin marketplace add "$DIST"
     fi
     if claude plugin list 2>/dev/null | grep -q "factory@factory-local"; then
-      echo "plugin ya instalado; actualizando (requiere reiniciar la sesión para aplicar)"
+      # Misma versión (p. ej. 0.1.0-rc.8): `claude plugin update` es un no-op
+      # silencioso y la caché conserva el artefacto anterior (deriva de ocho
+      # archivos detectada 2026-12-15, Fase 1). Se fuerza recopia limpia:
+      # desinstalar conservando datos + instalar desde el marketplace local.
+      echo "plugin ya instalado; resincronizando caché en la misma versión (requiere reiniciar la sesión para aplicar)"
       claude plugin marketplace update factory-local || true
-      claude plugin update factory@factory-local
+      claude plugin uninstall --keep-data factory@factory-local
+      claude plugin install factory@factory-local
     else
       claude plugin install factory@factory-local
     fi
