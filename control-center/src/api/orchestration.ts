@@ -442,25 +442,52 @@ export function extractOpenCodeTokenUsage(payload: unknown, session?: unknown): 
  * SessionMessageAssistant {content:[{type:"tool",name:string}]} según los
  * tipos del SDK instalado (@opencode-ai/sdk v2, tipos ToolPart /
  * SessionMessageAssistantTool). Solo nombres y conteos; sin contenido.
+ * Huella normalizada: hash SHA-256 de los primeros 32 chars del argumento,
+ * decalado a los primeros 8 chars hex (16^8 = 4 mil millones de combinaciones).
  * Payload sin evidencia válida ⇒ {} (jamás inventar llamadas). */
 export function countOpenCodeToolCalls(payload: unknown): Record<string, number> {
   const counts: Record<string, number> = {};
   const add = (name: unknown) => { if (typeof name === "string" && name.trim()) counts[name] = (counts[name] ?? 0) + 1; };
+  const fingerprintArg = (arg: unknown): string => {
+    if (typeof arg === "string" && arg.length > 0) {
+      const prefix = arg.substring(0, Math.min(32, arg.length));
+      return createHash("sha256").update(prefix).digest("hex").substring(0, 8);
+    }
+    return "none";
+  };
   let list: unknown[] = [];
   if (Array.isArray(payload)) list = payload;
   else if (payload && typeof payload === "object" && Array.isArray((payload as { data?: unknown }).data)) list = (payload as { data: unknown[] }).data;
   for (const m of list) {
     if (!m || typeof m !== "object") continue;
-    const msg = m as { parts?: unknown; content?: unknown };
+    const msg = m as { parts?: unknown; content?: unknown; info?: { agent?: string } };
+    // Forma v1: parts[].tool + argumento opcional
     if (Array.isArray(msg.parts)) for (const part of msg.parts) {
       if (!part || typeof part !== "object") continue;
-      const pt = part as { type?: unknown; tool?: unknown };
-      if (pt.type === "tool") add(pt.tool);
+      const pt = part as { type?: unknown; tool?: unknown; argument?: unknown };
+      if (pt.type === "tool" && typeof pt.tool === "string") {
+        const agent = msg.info?.agent ?? "unknown";
+        add(pt.tool);
+        // Fingerprint normalizado del argumento para distinguir llamadas idénticas
+        // de búsquedas con argumentos variables
+        const fp = fingerprintArg(pt.argument);
+        const fpKey = agent + ":" + pt.tool + ":" + fp;
+        // Almacenar fingerprint count separada (tipo number, compatible con contrato)
+        counts[fpKey] = (counts[fpKey] ?? 0) + 1;
+      }
     }
+    // Forma v2: content[].name + argumento opcional
     if (Array.isArray(msg.content)) for (const item of msg.content) {
       if (!item || typeof item !== "object") continue;
-      const it = item as { type?: unknown; name?: unknown };
-      if (it.type === "tool") add(it.name);
+      const it = item as { type?: unknown; name?: unknown; argument?: unknown };
+      if (it.type === "tool" && typeof it.name === "string") {
+        const agent = msg.info?.agent ?? "unknown";
+        add(it.name);
+        // Fingerprint normalizado del argumento
+        const fp = fingerprintArg(it.argument);
+        const fpKey = agent + ":" + it.name + ":" + fp;
+        counts[fpKey] = (counts[fpKey] ?? 0) + 1;
+      }
     }
   }
   return counts;
