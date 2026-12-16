@@ -1178,3 +1178,77 @@ export function buildExecutionSummary(input: {
     generatedAt: input.generatedAt ?? new Date().toISOString()
   };
 }
+
+
+
+/** Telemetría complementaria de llamadas a herramientas OpenCode.
+ * Añade seguimiento de identidad, huellas de argumentos, únicas y repeticiones.
+ * No modifica countOpenCodeToolCalls (contrato existente).
+ */
+export function trackCodeToolUsage(payload: unknown): Record<string, unknown> {
+  const identities: Record<string, string[]> = {};
+  const unique_count: Record<string, number> = {};
+  const repeat_count: Record<string, number> = {};
+  const progress: Record<string, boolean> = {};
+  const missing_telemetry: Record<string, boolean> = {};
+
+  const add_identity = (agent: string, tool: string) => {
+    if (!identities[agent]) identities[agent] = [];
+    if (!identities[agent].includes(tool)) identities[agent].push(tool);
+  };
+  const add_unique = (agent: string, count: number) => {
+    unique_count[agent] = count;
+  };
+  const add_repeat = (agent: string, tool: string) => {
+    const key = agent + ':' + tool;
+    repeat_count[key] = (repeat_count[key] ?? 0) + 1;
+  };
+  const add_progress = (agent: string, tool: string, changed: boolean) => {
+    const key = agent + ':' + tool;
+    progress[key] = changed;
+  };
+  const add_missing = (agent: string, tool: string) => {
+    const key = agent + ':' + tool;
+    missing_telemetry[key] = true;
+  };
+
+  let list: unknown[] = [];
+  if (Array.isArray(payload)) list = payload;
+  else if (payload && typeof payload === "object" && Array.isArray((payload as { data?: unknown }).data))
+    list = (payload as { data: unknown[] }).data;
+
+  const seen: Record<string, string> = {};
+
+  for (const m of list) {
+    if (!m || typeof m !== "object") continue;
+    const msg = m as { parts?: unknown; content?: unknown; info?: { agent?: string } };
+
+    // Forma v1: parts[].tool
+    if (Array.isArray(msg.parts)) for (const part of msg.parts) {
+      if (!part || typeof part !== "object") continue;
+      const pt = part as { type?: unknown; tool?: unknown };
+      if (pt.type === "tool" && typeof pt.tool === "string") {
+        const agent = msg.info?.agent ?? "unknown";
+        add_identity(agent, pt.tool);
+      }
+    }
+
+    // Forma v2: content[].name
+    if (Array.isArray(msg.content)) for (const item of msg.content) {
+      if (!item || typeof item !== "object") continue;
+      const it = item as { type?: unknown; name?: unknown };
+      if (it.type === "tool" && typeof it.name === "string") {
+        const agent = msg.info?.agent ?? "unknown";
+        add_identity(agent, it.name);
+      }
+    }
+  }
+
+  return {
+    identities: identities,
+    unique_count: unique_count,
+    repeat_count: repeat_count,
+    progress: progress,
+    missing_telemetry: missing_telemetry,
+  };
+}
