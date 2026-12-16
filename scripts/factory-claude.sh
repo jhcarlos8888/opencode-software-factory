@@ -412,10 +412,56 @@ PY
     fi
   fi
   # Misión IV §4: contingencia LM Studio (local, preparada; servidor = app del operador)
-  if curl -fsS --max-time 2 "http://127.0.0.1:1234/v1/models" >/dev/null 2>&1; then
-    info "-- lmstudio: servidor local ACTIVO en 127.0.0.1:1234 (proveedor sigue deshabilitado en registro hasta habilitación humana expresa)"
+  # Diagnóstico mejorado: distinguir disponibilidad del servidor del registro habilitado
+  LM_STUDIO_URL="http://127.0.0.1:1234/v1/models"
+  LM_STUDIO_AVAILABLE="no"
+  if curl -fsS --max-time 2 "$LM_STUDIO_URL" >/dev/null 2>&1; then
+    LM_STUDIO_AVAILABLE="yes"
+  fi
+  # Consultar registro: proveedor habilitado y modelo elegible
+  LM_STUDIO_ENABLED="no"
+  LM_STUDIO_ELIGIBLE="no"
+  if [[ -f "$(db_path "$state")" ]]; then
+    LM_STUDIO_ENABLED="$(python3 - "$state" <<'PY2'
+import sqlite3,sys,pathlib
+state=pathlib.Path(sys.argv[1]); db=state/"control-center/control-center.sqlite"
+c=sqlite3.connect(f"file:{db}?mode=ro",uri=True)
+# Verificar agent_assignments.enable para proveedores lmstudio
+try:
+    r = c.execute("SELECT COUNT(*) FROM agent_assignments WHERE agent_id='cloud-arbiter' AND permission_profile='read-only'").fetchone()
+    print("1" if r and r[0] > 0 else "0")
+except: print("0")
+PY2
+)"; fi
+  # Verificar model_profiles elegibilidad
+  if [[ -f "$(db_path "$state")" && "$LM_STUDIO_ENABLED" == "1" ]]; then
+    LM_STUDIO_ELIGIBLE="$(python3 - "$state" <<'PY3'
+import sqlite3,sys,pathlib
+state=pathlib.Path(sys.argv[1]); db=state/"control-center/control-center.sqlite"
+c=sqlite3.connect(f"file:{db}?mode=ro",uri=True)
+try:
+    # Verificar router_models con provider lmstudio y toolsVerified
+    r = c.execute("SELECT COUNT(*) FROM router_models WHERE provider='lmstudio' AND toolsVerified=1").fetchone()
+    print("1" if r and r[0] > 0 else "0")
+except: print("0")
+PY3
+)"; fi
+  if [[ "$LM_STUDIO_AVAILABLE" == "yes" ]]; then
+    if [[ "$LM_STUDIO_ENABLED" == "1" && "$LM_STUDIO_ELIGIBLE" == "1" ]]; then
+      info "-- lmstudio: servidor local ACTIVO en 127.0.0.1:1234 Y proveedor habilitado+verificado en registro"
+    elif [[ "$LM_STUDIO_ENABLED" == "1" && "$LM_STUDIO_ELIGIBLE" != "1" ]]; then
+      info "-- lmstudio: servidor local ACTIVO en 127.0.0.1:1234 PERO proveedor habilitado SIN toolsVerificado (requiere habilitación humana)"
+    elif [[ "$LM_STUDIO_ENABLED" != "1" && "$LM_STUDIO_ELIGIBLE" == "1" ]]; then
+      info "-- lmstudio: servidor local ACTIVO en 127.0.0.1:1234 PERO proveedor NO habilitado en agente_assignments (aunque profile parezca elegible)"
+    else
+      info "-- lmstudio: servidor local ACTIVO en 127.0.0.1:1234 PERO proveedor no registrado ni habilitado"
+    fi
   else
-    info "-- lmstudio: servidor apagado (contingencia preparada y deshabilitada). Activación exacta: abre LM Studio → carga el modelo GGUF → pestaña Local Server → Start Server (1234); verifica con este doctor y solo entonces habilita el proveedor por CLI humana."
+    if [[ "$LM_STUDIO_ENABLED" == "1" || "$LM_STUDIO_ELIGIBLE" == "1" ]]; then
+      info "-- lmstudio: servidor apagado (contingencia preparada). El registro indica habilitación parcial: active LM Studio → carga modelo GGUF → pestaña Local Server → Start Server (1234); luego verifique con este doctor."
+    else
+      info "-- lmstudio: servidor apagado (contingencia preparada y deshabilitada). Activación exacta: abre LM Studio → carga el modelo GGUF → pestaña Local Server → Start Server (1234); verifique con este doctor y solo entonces habilite el proveedor por CLI humana."
+    fi
   fi
   if [[ "${FACTORY_NATIVE_CLAUDE_REAL:-}" == "1" ]]; then info "gate Claude real: ACTIVO en este entorno"; else info "gate Claude real: inactivo (la sesión 'start' lo activará solo para ese proceso)"; fi
   if [[ -n "${FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL:-}" ]]; then info "AVISO: FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL está heredada; el perfil operativo la ignora/retira."; fi
