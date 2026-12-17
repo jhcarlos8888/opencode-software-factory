@@ -3,7 +3,7 @@ import type {IncomingMessage,ServerResponse} from "node:http";
 import {DatabaseSync} from "node:sqlite";
 import {existsSync,lstatSync,realpathSync} from "node:fs";
 import {join,resolve} from "node:path";
-import {evaluateEligibility,mergeCaps,parseJsonObj,publicCatalogVetoes,POLICY_KINDS,type ModelRow,type ProviderRow} from "./router-select.mjs";
+import {evaluateEligibility,mergeCaps,parseJsonObj,publicCatalogVetoes,sessionMode,POLICY_KINDS,type ModelRow,type ProviderRow} from "./router-select.mjs";
 import {routerReserve,routerSettle} from "./router-guard.mjs";
 import {createHash} from "node:crypto";
 
@@ -60,7 +60,9 @@ import {resolveNativeStateDir} from "./state-dir.mjs";
 const _nativeState=resolveNativeStateDir({required:false});
 const STATE_DIR=_nativeState?.dir??null;
 const STATE_DIR_SOURCE=_nativeState?.source??null;
-const REQUIRE_REGISTRY=process.env.FACTORY_GATEWAY_REQUIRE_REGISTRY==="1";
+const SESSION_MODE=sessionMode();
+if(SESSION_MODE===null)throw Error("FACTORY_SESSION_MODE inválido");
+const REQUIRE_REGISTRY=SESSION_MODE!=="inherit"||process.env.FACTORY_GATEWAY_REQUIRE_REGISTRY==="1";
 let db:DatabaseSync|null=null;
 let dbPathGlobal:string|null=null;
 if(STATE_DIR){
@@ -116,7 +118,7 @@ function loadGatewayPref(agent:string):GatewayPref|null{
   };
  }catch{return null;}
 }
-interface GatewayCredentialPolicy{maxTokens?:number;allowedModels?:string[];dataClassification?:string;privacyPolicy?:string;modality?:string}
+interface GatewayCredentialPolicy{maxTokens?:number;allowedModels?:string[];dataClassification?:string;privacyPolicy?:string;modality?:string;sessionMode?:unknown}
 interface GatewayCredential{token_hash:string;token_prefix:string;agent_id:string;run_id:string;thread_id:string;created_at:string;expires_at:string;revoked:number;policy_json?:string|null}
 function credentialPolicy(cred:GatewayCredential|null):GatewayCredentialPolicy{
  if(!cred?.policy_json)return {};
@@ -191,8 +193,8 @@ async function readBoundedErrorText(up:Response,maxBytes=8192):Promise<string>{
  }catch{}finally{try{await reader.cancel();}catch{}}
  return out.slice(0,maxBytes);
 }
-function registryEligibility(exactId:string,pref:GatewayPref|null,privacyEff:"local"|"cloud",cls:"public"|"internal"|"confidential",hasTools:boolean):{ok:boolean;reason:string}{
- if(!db)return REQUIRE_REGISTRY?{ok:false,reason:"registry-unavailable"}:{ok:true,reason:"env-only"};
+function registryEligibility(exactId:string,pref:GatewayPref|null,privacyEff:"local"|"cloud",cls:"public"|"internal"|"confidential",hasTools:boolean,credentialSessionMode?:unknown):{ok:boolean;reason:string}{
+ if(!db)return (REQUIRE_REGISTRY||credentialSessionMode!==undefined)?{ok:false,reason:"registry-unavailable"}:{ok:true,reason:"env-only"};
  const providerId=exactId.split("/")[0];
  const providers=new Map<string,ProviderRow>((db.prepare("SELECT provider_id,harness,kind,privacy,connection_ref,enabled FROM router_providers").all() as ProviderRow[]).map(p=>[p.provider_id,p]));
  const modelId=exactId.slice(providerId.length+1);
@@ -203,7 +205,7 @@ function registryEligibility(exactId:string,pref:GatewayPref|null,privacyEff:"lo
  let anchorProvider:string|null=null;
  if(pref&&!pref.allowProviderChange)anchorProvider=pref.preferredModels.length?pref.preferredModels[0].split("/")[0]:providerId;
  const requiredCapabilities=mergeCaps(pref?.minCapabilities??{},hasTools?{tools:true}:{});
- const r=evaluateEligibility(model,{providers,providerCooldowns:cooldowns,catalogVetoes:STATE_DIR?publicCatalogVetoes(STATE_DIR,[model],new Date().toISOString()):undefined,at:new Date().toISOString(),harness:"claude",privacyRequired:privacyEff,requiredCapabilities,policy:pref?.policy??"subscription+free",anchorProvider,dataClassification:cls});
+ const r=evaluateEligibility(model,{providers,providerCooldowns:cooldowns,catalogVetoes:STATE_DIR?publicCatalogVetoes(STATE_DIR,[model],new Date().toISOString()):undefined,at:new Date().toISOString(),harness:"claude",privacyRequired:privacyEff,requiredCapabilities,policy:pref?.policy??"subscription+free",anchorProvider,dataClassification:cls,credentialSessionMode});
  return r.ok?{ok:true,reason:"registered"}:{ok:false,reason:r.reason};
 }
 function recordAttempt(decisionId:number|null,providerId:string,modelId:string,kind:string,status?:number,retryAfter?:number,consumption?:unknown){
@@ -320,7 +322,7 @@ function toAnthropicContent(choice:Record<string,unknown>):{content:Array<Record
 let inFlight=0;
 async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
  const url=new URL(req.url??"/","http://127.0.0.1");
- if(req.method==="GET"&&url.pathname==="/healthz"){res.writeHead(200,{"content-type":"application/json"});res.end(JSON.stringify({ok:true,loopbackOnly:true,providers:[...UPSTREAMS.keys()],registry:db?"sqlite":"env-only",stateDir:STATE_DIR,stateSource:STATE_DIR_SOURCE,dbPath:dbPathGlobal}));return;}
+ if(req.method==="GET"&&url.pathname==="/healthz"){res.writeHead(200,{"content-type":"application/json"});res.end(JSON.stringify({ok:true,loopbackOnly:true,sessionMode:SESSION_MODE,providers:[...UPSTREAMS.keys()],registry:db?"sqlite":"env-only",stateDir:STATE_DIR,stateSource:STATE_DIR_SOURCE,dbPath:dbPathGlobal}));return;}
  if(url.pathname!=="/v1/messages"||req.method!=="POST"){anthropicError(res,404,"not_found_error","Gateway expone solo POST /v1/messages y GET /healthz.");return;}
  // §2 AUTENTICACIÓN POR CREDENCIAL DE EJECUCIÓN: el token global ya no es
  // suficiente cuando hay registro. Claude Code presenta UN secreto en
@@ -395,6 +397,7 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
  // credencial; el modelo pedido debe estar en el conjunto autorizado.
  const credPol=credentialPolicy(credential);
  if(credential){
+  if(credPol.sessionMode!==undefined&&(typeof credPol.sessionMode!=="string"||sessionMode(credPol.sessionMode)===null)){anthropicError(res,403,"permission_error","Modalidad de credencial inválida.");return;}
   if(credPol.dataClassification!==undefined&&!Object.hasOwn(clsRank,String(credPol.dataClassification))){anthropicError(res,403,"permission_error","Política de credencial inválida (clasificación).");return;}
   if(credPol.dataClassification!==undefined&&clsRank[dataCls]>clsRank[String(credPol.dataClassification)]){anthropicError(res,403,"permission_error","La clasificación efectiva excede la autorizada para esta credencial de ejecución.");return;}
   if(credPol.privacyPolicy!==undefined&&credPol.privacyPolicy!=="local"&&credPol.privacyPolicy!=="cloud"){anthropicError(res,403,"permission_error","Política de credencial inválida (privacidad).");return;}
@@ -421,7 +424,7 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
  if(db){
   try{
    const info=db.prepare("INSERT INTO router_decisions (thread_id,agent_id,harness,policy,selected_provider,selected_model,engine_fallback,snapshot_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)")
-    .run(resolvedThreadId,agent,"claude",pref?.policy??"subscription+free",null,null,0,JSON.stringify({requested,chain,identity:{agent,runId,threadId:resolvedThreadId,boundToRegistry:db!==null,credentialPrefix:credential?credential.token_prefix:null},provenance:"gateway",budgetEstimate:{inputEstimate,outputLimit:maxTokens,reservedTokens,method:"utf8-json-bytes-plus-128-v1"},policy:pref?.policy??"subscription+free",dataClassification:dataCls,privacyRequired:privacyEff,hasPref:pref!==null,at:new Date().toISOString()}),new Date().toISOString());
+    .run(resolvedThreadId,agent,"claude",pref?.policy??"subscription+free",null,null,0,JSON.stringify({requested,chain,identity:{agent,runId,threadId:resolvedThreadId,boundToRegistry:db!==null,credentialPrefix:credential?credential.token_prefix:null},provenance:"gateway",budgetEstimate:{inputEstimate,outputLimit:maxTokens,reservedTokens,method:"utf8-json-bytes-plus-128-v1"},policy:pref?.policy??"subscription+free",dataClassification:dataCls,privacyRequired:privacyEff,sessionMode:SESSION_MODE,credentialSessionMode:credPol.sessionMode??null,hasPref:pref!==null,at:new Date().toISOString()}),new Date().toISOString());
    decisionId=Number(info.lastInsertRowid);
    // C/I.3: reserva ÚNICA atómica combinada (pref persistido ∩ credencial
    // efímera), ANTES de invocar. Sin doble reserva: esta es la única.
@@ -469,7 +472,7 @@ async function handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
    const providerId=exact.split("/")[0];
    const upstream=UPSTREAMS.get(providerId);
    if(!PROVIDERS.includes(providerId)||!upstream){recordAttempt(decisionId,providerId,exact.slice(providerId.length+1),"other",404);lastStatus=404;lastKind="not_found_error";continue;}
-   const elig=registryEligibility(exact,pref,privacyEff,dataCls,hasTools);
+   const elig=registryEligibility(exact,pref,privacyEff,dataCls,hasTools,credPol.sessionMode);
    if(!elig.ok){recordAttempt(decisionId,providerId,exact.slice(providerId.length+1),"other",403);lastStatus=403;lastKind="permission_error";lastReason=elig.reason;continue;}
    const upstreamModel=exact.slice(providerId.length+1);
    const key=upstream.keyEnv?process.env[upstream.keyEnv]??"":"";

@@ -1,7 +1,7 @@
 import {dirname} from "node:path";
 import {DatabaseSync} from "node:sqlite";
 import {createHash,randomBytes} from "node:crypto";
-import {evaluateEligibility,mergeCaps,parseJsonObj,publicCatalogVetoes,type ModelRow,type ProviderRow} from "./router-select.mjs";
+import {evaluateEligibility,mergeCaps,parseJsonObj,publicCatalogVetoes,sessionMode,type ModelRow,type ProviderRow} from "./router-select.mjs";
 
 // Guardia FAMR compartida (fase 3, A1/A2/A3) — FAIL-CLOSED:
 // · Error de apertura/lectura/corrupción/esquema ⇒ BLOQUEADO (jamás
@@ -24,7 +24,7 @@ function openDb(path:string):DatabaseSync{
  return db;
 }
 function hasTable(db:DatabaseSync,name:string):boolean{return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);}
-function legacyAllowed():boolean{return process.env.FACTORY_ROUTER_ALLOW_LEGACY==="1";}
+function legacyAllowed():boolean{return sessionMode()==="inherit"&&process.env.FACTORY_ROUTER_ALLOW_LEGACY==="1";}
 export function routerGuard(input:GuardInput):GuardResult{
  let db:DatabaseSync;
  try{db=openDb(input.dbPath);}catch(e){return {allowed:false,reason:`FAMR: BD del router inaccesible (${String(e).slice(0,120)}); fail-closed`,hasPref:false};}
@@ -71,7 +71,7 @@ export function routerGuard(input:GuardInput):GuardResult{
   }
   let decisionId:number|null=null;
   if(input.record!==false){
-   const snapshot={version:2,at:new Date().toISOString(),agentId:input.agentId,harness:input.engine,exactModelId:input.exactModelId,policy,provenance:input.provenance??"executor-runtime",selected:reason?null:{providerId,modelId,exactId:input.exactModelId},blockedReason:reason??null};
+   const snapshot={version:2,at:new Date().toISOString(),agentId:input.agentId,harness:input.engine,exactModelId:input.exactModelId,policy,sessionMode:sessionMode(),provenance:input.provenance??"executor-runtime",selected:reason?null:{providerId,modelId,exactId:input.exactModelId},blockedReason:reason??null};
    const info=db.prepare("INSERT INTO router_decisions (thread_id,agent_id,harness,policy,selected_provider,selected_model,engine_fallback,snapshot_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)")
     .run(input.threadId,input.agentId,input.engine,policy,reason?null:providerId,reason?null:modelId,0,JSON.stringify(snapshot),snapshot.at);
    decisionId=Number(info.lastInsertRowid);
@@ -195,8 +195,11 @@ export function issueGatewayCredential(dbPath:string,input:{agentId:string;runId
  try{
   ensureGwCredPolicyColumn(db);
   if(!input.agentId||!input.runId||!input.threadId||!Number.isSafeInteger(input.ttlMs)||input.ttlMs<=0)return null;
+  const mode=sessionMode();
+  if(mode===null||(mode!=="inherit"&&!input.policy))return null;
   const policy=sanitizeCredentialPolicy(input.policy);
-  if(input.policy&&!policy)return null; // política inválida ⇒ no emitir (fail-closed)
+  if(input.policy&&!policy)return null;
+  if(policy&&mode!=="inherit")policy.sessionMode=mode; // política inválida ⇒ no emitir (fail-closed)
   const token="fgw_"+randomBytes(32).toString("base64url");
   const hash=createHash("sha256").update(token).digest("hex");
   const now=new Date();const expiresAt=new Date(now.getTime()+input.ttlMs).toISOString();

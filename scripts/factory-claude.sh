@@ -6,7 +6,7 @@
 #   factory-claude init [STATE_DIR]      inicializa el estado nativo canónico
 #   factory-claude doctor [STATE_DIR]    identidad del estado + salud MCP/gateway
 #   factory-claude gateway start|stop|status [STATE_DIR]
-#   factory-claude start [PROYECTO]      gateway + Claude Code con el plugin
+#   factory-claude start [PROYECTO] [--mode subscription|free|local|inherit]      gateway + Claude Code con el plugin
 #   factory-claude coordinator [lmstudio] [PROYECTO] [-- args]
 #                                        Claude Code con el coordinador en LM Studio local
 #                                        (settings por proceso; config. global intacta)
@@ -44,6 +44,45 @@ BACKUPS_DIR="${FACTORY_BACKUPS_DIR:-$HOME/.local/state/factory-integration-backu
 
 err() { echo "ERROR: $*" >&2; exit 2; }
 info() { echo "$*"; }
+session_mode_validate() {
+  case "${FACTORY_SESSION_MODE-inherit}" in
+    inherit|subscription|free|local) ;;
+    *) err "modalidad inválida (subscription|free|local|inherit)" ;;
+  esac
+  export FACTORY_SESSION_MODE="${FACTORY_SESSION_MODE-inherit}"
+}
+strict_go_coordinator_eligible() {
+  local state="$1" model="${FACTORY_COORDINATOR_GO_MODEL:-deepseek-v4.1-flash}"
+  [[ "${FACTORY_COORDINATOR_GO_URL:-https://opencode.ai/inference/go/anthropic}" == "https://opencode.ai/inference/go/anthropic" ]] || return 1
+  node --input-type=module - "$DIST/factory/runtime/router-select.mjs" "$state/control-center/control-center.sqlite" "$model" <<'NODE'
+import {DatabaseSync} from 'node:sqlite';
+import {pathToFileURL} from 'node:url';
+try {
+ const {evaluateEligibility}=await import(pathToFileURL(process.argv[2]).href);
+ const db=new DatabaseSync(process.argv[3],{readOnly:true});
+ const providers=new Map(db.prepare("SELECT * FROM router_providers").all().map(p=>[p.provider_id,p]));
+ const model=db.prepare("SELECT * FROM router_models WHERE exact_id=?").get("opencode-go-claude/"+process.argv[4]);
+ const at=new Date().toISOString();
+ const cooldowns=new Set(db.prepare("SELECT provider_id FROM router_provider_cooldowns WHERE cooldown_until>?").all(at).map(r=>r.provider_id));
+ const result=model&&model.cost_class==="subscription"&&evaluateEligibility(model,{providers,providerCooldowns:cooldowns,at,harness:"claude",privacyRequired:"cloud",requiredCapabilities:{tools:true},policy:"subscription-only",anchorProvider:"opencode-go-claude",dataClassification:"public"});
+ db.close();process.exit(result&&result.ok?0:1);
+} catch {process.exit(1);}
+NODE
+}
+strict_local_coordinator() {
+  local state="$1" base="${FACTORY_COORDINATOR_LMSTUDIO_URL:-http://127.0.0.1:1234}" model="${FACTORY_COORDINATOR_LMSTUDIO_MODEL:-qwen3-coder-30b-a3b-instruct-q4km-autoround}"
+  [[ "$base" =~ ^http://127\.0\.0\.1:[0-9]+$ ]] || { echo "Coordinador local: se exige HTTP loopback literal" >&2; return 1; }
+  local listing
+  listing="$(curl --noproxy '*' -fsS --max-time 5 "$base/v1/models")" || return 1
+  printf '%s' "$listing" | python3 -c 'import json,sys
+try: ok=any(isinstance(m,dict) and m.get("id")==sys.argv[1] for m in json.load(sys.stdin)["data"])
+except Exception: ok=False
+sys.exit(0 if ok else 1)' "$model" || { echo "Modelo local exacto ausente: $model" >&2; return 1; }
+  COORD_FILE="$(mktemp "$state/coordinator-local.XXXXXX.json")"; COORD_KIND="lmstudio"; COORD_TEMP="$COORD_FILE"
+  write_coordinator_settings "$COORD_FILE" "$base" "$model" "lmstudio-local"
+  info "coordinador local: $model (modalidad $FACTORY_SESSION_MODE; catálogo exacto)"
+}
+
 
 ensure_token() {
   local state="$1" tok_file="$1/gateway-token"
@@ -291,6 +330,17 @@ pick_coordinator_settings() { # $1=state → COORD_FILE/COORD_KIND/COORD_TEMP; r
   local state="$1"
   COORD_FILE=""; COORD_KIND=""; COORD_TEMP=""
   mkdir -p "$state"
+  session_mode_validate
+  if [[ "$FACTORY_SESSION_MODE" != "inherit" ]]; then
+    if [[ "$FACTORY_SESSION_MODE" == "subscription" && "${FACTORY_COORDINATOR_SKIP_GO:-0}" != "1" ]] && strict_go_coordinator_eligible "$state" && [[ "$(FACTORY_COORDINATOR_PROBE_INFERENCE=0 coordinator_probe_go "$state")" == "ok" ]]; then
+      COORD_FILE="$(mktemp "$state/coordinator-go.XXXXXX.json")"; COORD_KIND="go-deepseek-flash"; COORD_TEMP="$COORD_FILE"
+      write_coordinator_settings "$COORD_FILE" "https://opencode.ai/inference/go/anthropic" "${FACTORY_COORDINATOR_GO_MODEL:-deepseek-v4.1-flash}" ""
+      info "coordinador Go: registro elegible; cuota restante no garantizada"
+      return 0
+    fi
+    strict_local_coordinator "$state"
+    return $?
+  fi
   local skip=0; [[ "${FACTORY_COORDINATOR_SKIP_PROBE:-}" == "1" ]] && skip=1
   if [[ "${FACTORY_COORDINATOR_SKIP_GO:-0}" != "1" ]] && [[ $skip == 1 || "$(coordinator_probe_go "$state")" == "ok" ]]; then
     COORD_FILE="$state/coordinator-go-settings.json"; COORD_KIND="go-deepseek-flash"
@@ -355,7 +405,8 @@ cmd_coordinator() { # coordinator [lmstudio] [PROYECTO] [-- args...]
   [[ -d "$project" ]] || err "proyecto inexistente: $project"
   local state="${FACTORY_NATIVE_STATE_DIR:-$STATE_DEFAULT}"
   mkdir -p "$state"
-  if [[ "$mode" == "auto" ]]; then
+  if [[ "$mode" == "auto" || "$FACTORY_SESSION_MODE" != "inherit" ]]; then
+    if [[ "$mode" == "lmstudio" ]]; then export FACTORY_SESSION_MODE=local; fi
     if ! pick_coordinator_settings "$state"; then
       err "coordinator auto: sin ruta disponible; no se inicia una sesión destinada a fallar (diagnóstico arriba; FACTORY_COORDINATOR_SKIP_PROBE=1 omite los sondeos bajo tu responsabilidad)."
     fi
@@ -617,12 +668,12 @@ gw_config_fingerprint() { # huella de la configuración NO secreta solicitada (�
   local models="${FACTORY_GATEWAY_MODELS:-$(gw_default_models "$provs")}"
   local lmup="${FACTORY_GATEWAY_UPSTREAM_LMSTUDIO:-http://127.0.0.1:1234/v1}"
   local orup="${FACTORY_GATEWAY_UPSTREAM_OPENROUTER:-https://openrouter.ai/api/v1}"
-  printf '%s|%s|%s|%s' "$provs" "$models" "$lmup" "$orup" | python3 -c 'import hashlib,sys;print(hashlib.sha256(sys.stdin.read().encode()).hexdigest())'
+  printf '%s|%s|%s|%s|%s' "$provs" "$models" "$lmup" "$orup" "${FACTORY_SESSION_MODE:-inherit}" | python3 -c 'import hashlib,sys;print(hashlib.sha256(sys.stdin.read().encode()).hexdigest())'
 }
 gw_write_fingerprint() { # $1=state $2=fingerprint
   local provs="${FACTORY_GATEWAY_PROVIDERS:-openrouter}"
   local models="${FACTORY_GATEWAY_MODELS:-$(gw_default_models "$provs")}"
-  FACTORY_GW_FP="$2" FACTORY_GW_PROVS="$provs" FACTORY_GW_MODELS="$models" FACTORY_GW_FILE="$1/gateway-config.json" python3 -c 'import json,os,datetime; json.dump({"fingerprint":os.environ["FACTORY_GW_FP"],"providers":os.environ["FACTORY_GW_PROVS"],"models":os.environ["FACTORY_GW_MODELS"],"updatedAt":datetime.datetime.now(datetime.timezone.utc).isoformat()},open(os.environ["FACTORY_GW_FILE"],"w"),indent=2)'
+  FACTORY_GW_FP="$2" FACTORY_GW_PROVS="$provs" FACTORY_GW_MODELS="$models" FACTORY_GW_FILE="$1/gateway-config.json" python3 -c 'import json,os,datetime; json.dump({"fingerprint":os.environ["FACTORY_GW_FP"],"providers":os.environ["FACTORY_GW_PROVS"],"models":os.environ["FACTORY_GW_MODELS"],"sessionMode":os.environ.get("FACTORY_SESSION_MODE","inherit"),"updatedAt":datetime.datetime.now(datetime.timezone.utc).isoformat()},open(os.environ["FACTORY_GW_FILE"],"w"),indent=2)'
 }
 cmd_gateway_start() {
   local state="${1:-$STATE_DEFAULT}"
@@ -676,7 +727,18 @@ cmd_gateway_stop() {
 }
 
 cmd_start() {
-  local project="${1:-$PWD}" state="${FACTORY_NATIVE_STATE_DIR:-$STATE_DEFAULT}"
+  local project=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --mode) [[ $# -ge 2 ]] || err "falta valor de --mode"; export FACTORY_SESSION_MODE="$2"; shift 2 ;;
+      --mode=*) export FACTORY_SESSION_MODE="${1#*=}"; shift ;;
+      --*) err "opción start desconocida: $1" ;;
+      *) [[ -z "$project" ]] || err "solo un proyecto"; project="$1"; shift ;;
+    esac
+  done
+  session_mode_validate
+  project="${project:-$PWD}"
+  local state="${FACTORY_NATIVE_STATE_DIR:-$STATE_DEFAULT}"
   [[ -d "$project" ]] || err "proyecto inexistente: $project"
   [[ -f "$(db_path "$state")" ]] || cmd_init "$state"
   # §4 orden operativo: perfil → coordinador → proveedores/modelos del
@@ -716,6 +778,25 @@ ms=[m for m in os.environ["FACTORY_GW_MODELS"].split(",") if m.split("/",1)[0] i
 print(",".join(ms))')"
   fi
   [[ -z "$_gw_models" ]] && _gw_models="$(gw_default_models "$_gw_provs")"
+  if [[ "$FACTORY_SESSION_MODE" != "inherit" ]]; then
+    local _filtered
+    _filtered="$(python3 - "$FACTORY_SESSION_MODE" "$_gw_provs" "$_gw_models" <<'PYMODE'
+import sys
+mode,provs,models=sys.argv[1:]
+allowed={"lmstudio"} if mode=="local" else {"lmstudio","openrouter"} if mode=="free" else {"lmstudio","openrouter","opencode-go-claude"}
+p=[v for v in provs.split(",") if v in allowed]
+m=[v for v in models.split(",") if v.split("/",1)[0] in p and (v.startswith("lmstudio/") or (v.startswith("openrouter/") and v.endswith(":free")) or v.startswith("opencode-go-claude/"))]
+p=[v for v in p if any(x.startswith(v+"/") for x in m)]
+if not p or not m: sys.exit(1)
+print(",".join(p)+"\t"+",".join(m))
+PYMODE
+)" || err "sin modelos gateway compatibles con modalidad $FACTORY_SESSION_MODE"
+    _gw_provs="${_filtered%%$'\t'*}"; _gw_models="${_filtered#*$'\t'}"
+    export FACTORY_ROUTER_ALLOW_LEGACY=0 FACTORY_GATEWAY_REQUIRE_REGISTRY=1
+    if [[ "$FACTORY_SESSION_MODE" == "free" ]]; then export FACTORY_OPENCODE_AUTH_PROVIDERS=opencode
+    elif [[ "$FACTORY_SESSION_MODE" == "local" ]]; then export FACTORY_NATIVE_OPENCODE_REAL=0 FACTORY_OPENCODE_AUTH_PROVIDERS=","
+    fi
+  fi
   export FACTORY_GATEWAY_PROVIDERS="$_gw_provs" FACTORY_GATEWAY_MODELS="$_gw_models"
   local _gw_src="registro persistido"
   [[ -n "${_derived:-}" ]] || _gw_src="defaults del launcher (registro sin filas gateway utilizables)"
@@ -754,7 +835,7 @@ print(",".join(ms))')"
   cd "$project"
   # §4 resumen previo a la sesión (una sola copia del plugin: si está
   # instalado oficialmente se usa él sin --plugin-dir; si no, el artefacto).
-  info "start: proyecto=$project perfil efectivo=$_prof_eff coordinador=$COORD_KIND (--settings $COORD_FILE) gateway=http://127.0.0.1:$port providers=$_gw_provs models=$_gw_models (fuente: $_gw_src)"
+  info "start: modalidad=$FACTORY_SESSION_MODE proyecto=$project perfil efectivo=$_prof_eff coordinador=$COORD_KIND (--settings $COORD_FILE) gateway=http://127.0.0.1:$port providers=$_gw_provs models=$_gw_models (fuente: $_gw_src)"
   local rc=0
   if [[ "${FACTORY_CLAUDE_USE_INSTALLED:-}" == "1" ]] || plugin_is_installed; then
     run_claude_session --settings "$COORD_FILE" || rc=$?
@@ -834,6 +915,7 @@ cmd_rollback() {
 
 main() {
   local cmd="${1:-doctor}"; shift || true
+  session_mode_validate
   case "$cmd" in
     init) cmd_init "${1:-}" ;;
     doctor) cmd_doctor "${1:-}" ;;
@@ -844,7 +926,7 @@ main() {
         status) cmd_doctor "${2:-}" ;;
         *) err "uso: factory-claude gateway start|stop|status [STATE_DIR]" ;;
       esac ;;
-    start) cmd_start "${1:-}" ;;
+    start) cmd_start "$@" ;;
     coordinator) cmd_coordinator "$@" ;;
     models)
       case "${1:-health}" in

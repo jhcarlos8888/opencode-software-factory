@@ -6,7 +6,7 @@ import {mkdirSync,realpathSync,existsSync,lstatSync} from "node:fs";
 import {DatabaseSync} from "node:sqlite";
 import {execFile} from "node:child_process";
 import {promisify} from "node:util";
-import {CHAIN,POLICY_KINDS,evaluateEligibility,mergeCaps,rankModels,parseJsonObj,publicCatalogVetoes} from "./router-select.mjs";
+import {CHAIN,POLICY_KINDS,evaluateEligibility,mergeCaps,rankModels,parseJsonObj,publicCatalogVetoes,sessionMode} from "./router-select.mjs";
 
 // FAMR fase 2 — correcciones A1–A10 (ChatGPT):
 // · Coste desconocido SIEMPRE excluido (sin presupuesto o con él). Clases:
@@ -190,7 +190,7 @@ function selectRoute(args:Record<string,unknown>){
   if(!selected&&!engineFallback)blockReasons.push(allowEngineChange?"no-candidate-any-harness":"no-candidate (engine fallback no autorizado)");
   if(engineFromPref)blockReasons.push("preferred-engine-applied-over-argument");
   if(anchorProvider)blockReasons.push(`provider-anchor:${anchorProvider}`);
-  const snapshot={version:2,at,agentId,harness,harnessArgument:argHarness,engineFromPref,policy,privacyRequired,dataClassification,ranking,requiredCapabilities:requiredCaps,budgetTokens:budgetTokens??null,activeReservedBefore:activeReserved,budgetReserve:(diagnostic?{skipped:"diagnostic-no-execution-intent"}:null) as null|Record<string,unknown>,selected:selected?{providerId:selected.provider_id,modelId:selected.model_id,exactId:selected.exact_id,costClass:selected.cost_class,quotaKind:selected.quota_kind}:null,engineFallback,candidatesConsidered:candidates.slice(0,10).map(m=>m.exact_id),exclusionReasons:reasons,quotaAssumption:selected&&selected.quota_kind==="unknown"?"unknown-not-assumed-available":"n/a",gateway:"isolated-minimal (ver gateway.mjs; sin upstream real en esta fase)",claudeAdapter:selected&&providers.get(selected.provider_id)?.harness==="claude"?"claude_engine_not_implemented_productively":"n/a"};
+  const snapshot={version:2,at,agentId,harness,harnessArgument:argHarness,engineFromPref,policy,sessionMode:sessionMode(),privacyRequired,dataClassification,ranking,requiredCapabilities:requiredCaps,budgetTokens:budgetTokens??null,activeReservedBefore:activeReserved,budgetReserve:(diagnostic?{skipped:"diagnostic-no-execution-intent"}:null) as null|Record<string,unknown>,selected:selected?{providerId:selected.provider_id,modelId:selected.model_id,exactId:selected.exact_id,costClass:selected.cost_class,quotaKind:selected.quota_kind}:null,engineFallback,candidatesConsidered:candidates.slice(0,10).map(m=>m.exact_id),exclusionReasons:reasons,quotaAssumption:selected&&selected.quota_kind==="unknown"?"unknown-not-assumed-available":"n/a",gateway:"isolated-minimal (ver gateway.mjs; sin upstream real en esta fase)",claudeAdapter:selected&&providers.get(selected.provider_id)?.harness==="claude"?"claude_engine_not_implemented_productively":"n/a"};
   const info=db.prepare("INSERT INTO router_decisions (thread_id,agent_id,harness,policy,selected_provider,selected_model,engine_fallback,snapshot_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)").run(threadId,agentId,harness,policy,selected?selected.provider_id:null,selected?selected.model_id:null,engineFallback?1:0,JSON.stringify(snapshot),at);
   const decisionId=Number(info.lastInsertRowid);
   if(selected&&budgetTokens!==undefined&&!blockedNow&&!diagnostic){

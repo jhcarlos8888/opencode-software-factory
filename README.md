@@ -373,6 +373,45 @@ exacto y precio de texto cero por catálogo; no certifica cuota ni tool
 calling. No cambia las asignaciones de los siete especialistas ni habilita
 saldo. Para ellos siguen mandando FAMR y su configuración humana.
 
+## Modalidad económica por sesión
+
+```bash
+factory-claude start --mode subscription
+factory-claude start --mode free
+factory-claude start --mode local
+```
+
+`inherit` (predeterminado) conserva las políticas persistidas. Las tres
+modalidades explícitas añaden un techo al registro FAMR; nunca amplían sus
+permisos, capacidades, clasificación de datos, preferencias de motor, cuota
+ni presupuesto. El router, guardia de ejecución (incluida auditoría) y
+gateway comparten la regla. La credencial efímera conserva el techo de su
+sesión incluso si el gateway admite un conjunto más amplio. No permite
+legacy en las modalidades explícitas.
+
+- `subscription`: suscripción registrada y verificada, gratuitos explícitos
+  y LM Studio; nunca modelos de coste conocido de pago o desconocido.
+  El coordinador Go exige elegibilidad registrada y catálogo exacto;
+  si no, LM Studio. La cuota restante y la configuración real de facturación
+  de la cuenta no se pueden garantizar mediante el catálogo.
+- `free`: solo variantes explícitas `opencode/*-free`,
+  `openrouter/*:free` y LM Studio compatibles con el registro. Se excluyen
+  Go, Groq/NVIDIA sin prueba de plan no facturable, modelos de pago y aliases
+  ambiguos. El coordinador es local, con comprobación fresca de su ID exacto.
+- `local`: solo inferencia LM Studio registrada vía loopback. Los agentes
+  OpenCode quedan bloqueados si no tienen una ruta local autorizada con su
+  motor. No cambia de motor automáticamente. No es un modo offline de todo
+  Claude Code: las herramientas de documentación/navegación conservan sus
+  políticas propias.
+
+La modalidad no aplica ni modifica perfiles o asignaciones permanentes.
+Un gateway existente con huella de configuración distinta se rechaza;
+cierra primero la sesión que lo usa y, si corresponde, ejecuta
+`factory-claude gateway stop` antes de iniciar otra modalidad. No se detiene
+un gateway compartido automáticamente. La política restringe el cableado
+normal de FAMR, no los comandos externos que el operador lance por su cuenta.
+No autoriza enviar datos empresariales a proveedores externos.
+
 ## Limitaciones honestas
 
 - Sin certificación integral; B y C bloqueados; ASE bloqueado. RC ≠ certificación.

@@ -79,10 +79,35 @@ export function publicCatalogVetoes(stateDir:string,models:ModelRow[],at:string)
  }catch{/* no fresh valid observation: preserve the existing FAMR rules */}
  return out;
 }
+// Operator-selected session ceiling; intersection, never a replacement for
+// persisted policy. Invalid settings fail closed, including legacy paths.
+export type SessionMode="inherit"|"subscription"|"free"|"local";
+export function sessionMode(raw:unknown=process.env.FACTORY_SESSION_MODE):SessionMode|null{
+ if(raw===undefined||raw==="inherit")return "inherit";
+ return raw==="subscription"||raw==="free"||raw==="local"?raw:null;
+}
+export function sessionModeRejection(m:ModelRow,p:ProviderRow,raw:unknown):string|null{
+ const mode=sessionMode(raw);
+ if(mode===null)return "session-mode-invalid";
+ if(mode==="inherit")return null;
+ const kind=effectiveModelClass(m,p);
+ const allowed=mode==="subscription"?["subscription","free","local"]:mode==="free"?["free","local"]:["local"];
+ if(!allowed.includes(p.kind)||!allowed.includes(kind))return "session-mode-excluded";
+ if(kind==="local"&&(p.privacy!=="local"||p.provider_id!=="lmstudio"))return "session-mode-local-provider-required";
+ // A cloud model in a zero-cost session needs an explicitly free variant.
+ // Do not infer that a metered API is on its free account tier.
+ if(p.kind==="free"){
+  if(p.provider_id==="opencode"&&!m.model_id.endsWith("-free"))return "session-mode-free-id-required";
+  if(p.provider_id==="openrouter"&&!m.model_id.endsWith(":free"))return "session-mode-free-id-required";
+  if(!["opencode","openrouter"].includes(p.provider_id))return "session-mode-free-provider-unverified";
+ }
+ return null;
+}
 export interface EligibilityContext{
  providers:Map<string,ProviderRow>;
  providerCooldowns:Set<string>;
  catalogVetoes?:Map<string,string>;
+ credentialSessionMode?:unknown;
  at:string;
  harness:string;               // harness efectivo exigido
  privacyRequired:"local"|"cloud";
@@ -147,6 +172,12 @@ export function evaluateEligibility(m:ModelRow,ctx:EligibilityContext):Eligibili
  if(!p.enabled||(!executorNative&&!p.connection_ref))return {ok:false,reason:"provider-not-authorized"};
  if(ctx.anchorProvider&&m.provider_id!==ctx.anchorProvider)return {ok:false,reason:"provider-change-not-allowed"};
  if(ctx.providerCooldowns.has(m.provider_id))return {ok:false,reason:"provider-cooldown"};
+ const sessionVeto=sessionModeRejection(m,p,process.env.FACTORY_SESSION_MODE);
+ if(sessionVeto)return {ok:false,reason:sessionVeto};
+ if(ctx.credentialSessionMode!==undefined){
+  const credentialVeto=sessionModeRejection(m,p,ctx.credentialSessionMode);
+  if(credentialVeto)return {ok:false,reason:credentialVeto};
+ }
  const policyKinds=POLICY_KINDS[ctx.policy]??POLICY_KINDS["subscription+free"];
  if(!policyKinds.includes(p.kind))return {ok:false,reason:"policy-excluded-kind"};
  if(m.cost_class==="unknown")return {ok:false,reason:"cost-unknown-always-excluded"};

@@ -1497,6 +1497,138 @@ class Pilot(unittest.TestCase):
             self.assertIn("fake-model-1",cat2.stdout); self.assertNotIn("fake-model-2",cat2.stdout)  # caché sin refresh
             cat3=subprocess.run([sys.executable,str(ROOT/"models.py"),"catalog","--state-dir",d,"--refresh"],capture_output=True,text=True,timeout=30,env=envcat)
             self.assertIn("fake-model-2",cat3.stdout)  # refresh explícito
+    def test_session_mode_intersects_registry_and_credential(self):
+        # No external inference. The exact same core is used by router, guard and gateway.
+        source = PLUGIN / "runtime" / "router-select.mjs"
+        js = """
+import assert from 'node:assert/strict';
+const {evaluateEligibility}=await import(process.argv[1]);
+const at=new Date().toISOString();
+const elig=JSON.stringify({toolsVerified:true,priceVerifiedAt:at,quotaVerifiedAt:at,additionalBillingBlocked:true});
+const make=(provider_id,kind,privacy,model_id,cost_class='free')=>{
+ const p={provider_id,kind,privacy,harness:'any',connection_ref:'env:FAKE',enabled:1};
+ const m={provider_id,model_id,exact_id:provider_id+'/'+model_id,cost_class,status:'active',quota_kind:'known',cooldown_until:null,capabilities_json:'{"tools":true}',eligibility_json:elig};
+ return {p,m};
+};
+const cases=[
+ make('opencode-go','subscription','cloud','sub','subscription'),
+ make('opencode','free','cloud','test-free'),
+ make('openrouter','free','cloud','vendor/model:free'),
+ make('openrouter','free','cloud','vendor/paid','known'),
+ make('groq','free','cloud','vendor/metered'),
+ make('lmstudio','local','local','test'),
+ make('unknown','local','cloud','fake-local')
+];
+cases[3].m.cost_input_per_1m=1;cases[3].m.cost_output_per_1m=1;
+const check=(i,mode,credentialSessionMode,policy='custom',extra={})=>{
+ if(mode===undefined)delete process.env.FACTORY_SESSION_MODE;else process.env.FACTORY_SESSION_MODE=mode;
+ const {p,m}=cases[i];
+ return evaluateEligibility(m,{providers:new Map([[p.provider_id,p]]),providerCooldowns:new Set(),at,harness:'claude',privacyRequired:'cloud',requiredCapabilities:{tools:true},policy,anchorProvider:null,credentialSessionMode,...extra});
+};
+assert.equal(check(0,'subscription').ok,true);
+assert.equal(check(0,'free').ok,false);
+assert.equal(check(1,'free').ok,true);
+assert.equal(check(2,'free').ok,true);
+assert.equal(check(3,'free').ok,false);
+assert.equal(check(3,'subscription').ok,false);
+assert.equal(check(4,'free').ok,false);
+assert.equal(check(5,'free').ok,true);
+assert.equal(check(5,'local').ok,true);
+assert.equal(check(2,'local').ok,false);
+assert.equal(check(6,'local').ok,false);
+assert.equal(check(0,'inherit','free').ok,false);
+assert.equal(check(2,'local','free').ok,false);
+assert.equal(check(0,'free','subscription').ok,false);
+assert.equal(check(5,'invalid').ok,false);
+assert.equal(check(5,'').ok,false);
+assert.equal(check(5,'free','invalid').ok,false);
+assert.equal(check(1,'free',undefined,'subscription-only').ok,false);
+assert.equal(check(2,'free',undefined,'custom',{privacyRequired:'local'}).ok,false);
+assert.equal(check(2,'free',undefined,'custom',{requiredCapabilities:{tools:true},catalogVetoes:new Map([['openrouter/vendor/model:free','not-listed']])}).ok,false);
+console.log('session economic intersection: 20 assertions passed');
+"""
+        r=subprocess.run(["node","--input-type=module","-e",js,source.as_uri()],capture_output=True,text=True,timeout=15)
+        self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+        self.assertIn("20 assertions passed",r.stdout)
+
+    def test_session_mode_launcher_local_and_free(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        hits=[]
+        class Models(BaseHTTPRequestHandler):
+            def log_message(self,*a): pass
+            def do_GET(self):
+                hits.append(self.path)
+                self.send_response(200); self.send_header("content-type","application/json"); self.end_headers()
+                self.wfile.write(b'{"data":[{"id":"fixture-model"}]}')
+        srv=ThreadingHTTPServer(("127.0.0.1",0),Models)
+        threading.Thread(target=srv.serve_forever,daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                root=pathlib.Path(d);home=root/"home";home.mkdir();bin=root/"bin";bin.mkdir();state=root/"state";state.mkdir()
+                fake=bin/"claude"
+                fake.write_text("#!/usr/bin/env python3\nimport os,sys,json,pathlib\nif 'plugin' in sys.argv: print('factory@factory-local');sys.exit(0)\np=pathlib.Path(sys.argv[sys.argv.index('--settings')+1]);v=json.loads(p.read_text())['env'];print(json.dumps({'base':v['ANTHROPIC_BASE_URL'],'model':v['ANTHROPIC_MODEL'],'mode':os.environ.get('FACTORY_SESSION_MODE')}))\n")
+                fake.chmod(0o700)
+                launcher=str(ROOT.parent/"scripts"/"factory-claude.sh")
+                env=dict(os.environ,HOME=str(home),PATH=str(bin)+os.pathsep+os.environ["PATH"],FACTORY_NATIVE_STATE_DIR=str(state),FACTORY_COORDINATOR_LMSTUDIO_URL=f"http://127.0.0.1:{srv.server_address[1]}",FACTORY_COORDINATOR_LMSTUDIO_MODEL="fixture-model",FACTORY_COORDINATOR_SKIP_PROBE="1",FACTORY_CLAUDE_USE_INSTALLED="1")
+                for mode in ("free","local"):
+                    r=subprocess.run([launcher,"coordinator","auto",d],env=dict(env,FACTORY_SESSION_MODE=mode),capture_output=True,text=True,timeout=15)
+                    self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+                    self.assertIn('"mode": "'+mode+'"',r.stdout)
+                    self.assertIn('"model": "fixture-model"',r.stdout)
+                self.assertEqual(hits,["/v1/models","/v1/models"])
+                self.assertFalse(list(state.glob("coordinator-local.*.json")))
+                for extra in ({"FACTORY_COORDINATOR_LMSTUDIO_MODEL":"absent"},{"FACTORY_COORDINATOR_LMSTUDIO_URL":"https://example.invalid"},{"FACTORY_SESSION_MODE":"invalid"}):
+                    e=dict(env,FACTORY_SESSION_MODE="free");e.update(extra)
+                    r=subprocess.run([launcher,"coordinator","auto",d],env=e,capture_output=True,text=True,timeout=15)
+                    self.assertNotEqual(r.returncode,0,r.stdout+r.stderr)
+        finally: srv.shutdown();srv.server_close()
+
+    def test_session_mode_gateway_denies_before_upstream(self):
+        import threading,urllib.request,urllib.error
+        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        hits=[]
+        class Up(BaseHTTPRequestHandler):
+            def log_message(self,*a):pass
+            def do_POST(self):
+                hits.append(self.path);self.send_response(200);self.send_header("content-type","application/json");self.end_headers()
+                self.wfile.write(b'{"model":"test","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}')
+        srv=ThreadingHTTPServer(("127.0.0.1",0),Up);threading.Thread(target=srv.serve_forever,daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                dbp=pathlib.Path(d,"control-center","control-center.sqlite");dbp.parent.mkdir()
+                now=datetime.datetime.now(datetime.timezone.utc).isoformat()
+                elig={"priceVerifiedAt":now,"toolsVerified":True}
+                self._seed_registry(str(dbp),[("openrouter","vendor/model:free","free","active",elig),("lmstudio","test","free","active",elig)])
+                with _conn(dbp) as c:
+                    c.execute("UPDATE router_providers SET kind='local',privacy='local' WHERE provider_id='lmstudio'")
+                    c.execute("INSERT INTO router_agent_prefs VALUES ('architect',?,?)",(json.dumps({"preferredEngine":"claude","providerPolicy":"subscription+free","budget":{"maxTokensPerRun":100000}}),now))
+                    c.execute("INSERT INTO execution_runs VALUES ('r','t','active')")
+                    c.execute("INSERT INTO execution_agents VALUES ('a','r','architect')")
+                    c.execute("ALTER TABLE gateway_credentials ADD COLUMN policy_json TEXT")
+                    tokenhash=hashlib.sha256(b"fixture-credential").hexdigest()
+                    c.execute("INSERT INTO gateway_credentials VALUES (?,?,?,?,?,?,?,0,?)",(tokenhash,tokenhash[:12],"architect","r","t",now,"2999-01-01T00:00:00Z",json.dumps({"maxTokens":100000,"allowedModels":["openrouter/vendor/model:free","lmstudio/test"],"sessionMode":"local"})))
+                base=f"http://127.0.0.1:{srv.server_address[1]}/v1"
+                env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_GATEWAY_STATE_DIR=d,FACTORY_GATEWAY_TOKEN="fixture-global",FACTORY_GATEWAY_PORT="0",FACTORY_GATEWAY_PROVIDERS="openrouter,lmstudio",FACTORY_GATEWAY_MODELS="openrouter/vendor/model:free,lmstudio/test",FACTORY_GATEWAY_UPSTREAM_OPENROUTER=base,FACTORY_GATEWAY_PROTOCOL_OPENROUTER="openai",FACTORY_GATEWAY_UPSTREAM_LMSTUDIO=base,FACTORY_GATEWAY_PROTOCOL_LMSTUDIO="openai",FACTORY_SESSION_MODE="free")
+                env.pop("FACTORY_NATIVE_STATE_DIR",None)
+                gw=subprocess.Popen(["node",str(PLUGIN/"runtime"/"gateway.mjs")],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,cwd=ROOT)
+                try:
+                    info=json.loads(gw.stdout.readline());url=f"http://127.0.0.1:{info['port']}/v1/messages"
+                    def call(model):
+                        q=urllib.request.Request(url,data=json.dumps({"model":model,"max_tokens":64,"messages":[{"role":"user","content":"fixture"}]}).encode(),headers={"content-type":"application/json","authorization":"Bearer fixture-credential"})
+                        try:
+                            with urllib.request.urlopen(q,timeout=5) as r:return r.status,r.read().decode()
+                        except urllib.error.HTTPError as e:
+                            try:return e.code,e.read().decode()
+                            finally:e.close()
+                    code,msg=call("openrouter/vendor/model:free")
+                    self.assertEqual(code,403,msg);self.assertFalse(hits)
+                    code,msg=call("lmstudio/test")
+                    self.assertEqual(code,200,msg);self.assertEqual(len(hits),1)
+                finally:
+                    gw.terminate();gw.wait(timeout=5);gw.stdout.close();gw.stderr.close()
+        finally:srv.shutdown();srv.server_close()
+
     def test_catalog_lifecycle_exact_ids_and_public_veto(self):
         import native.models as m
         import time
