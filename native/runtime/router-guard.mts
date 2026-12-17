@@ -1,6 +1,7 @@
+import {dirname} from "node:path";
 import {DatabaseSync} from "node:sqlite";
 import {createHash,randomBytes} from "node:crypto";
-import {evaluateEligibility,mergeCaps,parseJsonObj,type ModelRow,type ProviderRow} from "./router-select.mjs";
+import {evaluateEligibility,mergeCaps,parseJsonObj,publicCatalogVetoes,type ModelRow,type ProviderRow} from "./router-select.mjs";
 
 // Guardia FAMR compartida (fase 3, A1/A2/A3) — FAIL-CLOSED:
 // · Error de apertura/lectura/corrupción/esquema ⇒ BLOQUEADO (jamás
@@ -64,7 +65,7 @@ export function routerGuard(input:GuardInput):GuardResult{
    const rawCls=pref.dataClassification;
    const dataClassification=rawCls==="internal"||rawCls==="confidential"||rawCls==="public"?rawCls:"public";
    if(rawCls!==undefined&&rawCls!=="internal"&&rawCls!=="confidential"&&rawCls!=="public")reason=`FAMR: dataClassification persistida inválida (${String(rawCls).slice(0,40)})`;
-   const r=reason?{ok:false as const,reason:"invalid-data-classification"}:evaluateEligibility(model,{providers,providerCooldowns,at:new Date().toISOString(),harness:eligibleHarness,privacyRequired:privacyRequired as "local"|"cloud",requiredCapabilities:requiredCaps,policy,anchorProvider,dataClassification});
+   const r=reason?{ok:false as const,reason:"invalid-data-classification"}:evaluateEligibility(model,{providers,providerCooldowns,catalogVetoes:publicCatalogVetoes(dirname(dirname(input.dbPath)),[model],new Date().toISOString()),at:new Date().toISOString(),harness:eligibleHarness,privacyRequired:privacyRequired as "local"|"cloud",requiredCapabilities:requiredCaps,policy,anchorProvider,dataClassification});
    if(!r.ok)reason=`FAMR: ${r.reason} (${input.exactModelId})`;
    if(!reason&&eligibleHarness!==input.engine)reason=`FAMR: preferredEngine persistido (${eligibleHarness}) ≠ motor solicitado (${input.engine})`;
   }

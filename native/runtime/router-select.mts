@@ -1,3 +1,5 @@
+import {lstatSync,readFileSync} from "node:fs";
+import {join} from "node:path";
 // Núcleo ÚNICO de elegibilidad FAMR (fase 3, A2): selector y ejecutores
 // (delegate/audit/gateway) comparten exactamente estas reglas. Un
 // candidato bloqueado aquí jamás puede ejecutarlo ningún adaptador.
@@ -54,9 +56,33 @@ export const CHAIN=["subscription","free","local","other"];
 export const EXECUTOR_NATIVE_PROVIDERS=new Set(["opencode-go","opencode"]);
 export interface ProviderRow{provider_id:string;harness:string;kind:string;privacy:string;connection_ref:string|null;enabled:number}
 export interface ModelRow{provider_id:string;model_id:string;exact_id:string;capabilities_json:string;eligibility_json?:string;cost_class:string;quota_kind:string;status:string;cooldown_until:string|null;cost_input_per_1m?:number|null;cost_output_per_1m?:number|null}
+/** Fresh negative public catalog observations are additional DENIALS only.
+ * CLI catalog omissions are advisory (executor/account coverage can vary).
+ * A cache never authorizes a model, modifies preferences or grants capability. */
+export function publicCatalogVetoes(stateDir:string,models:ModelRow[],at:string):Map<string,string>{
+ const out=new Map<string,string>();
+ try{
+  const path=join(stateDir,"model-catalog-health.json");const st=lstatSync(path);
+  if(!st.isFile()||st.isSymbolicLink()||(st.mode&0o077)!==0||st.size>2_000_000)return out;
+  const cache=JSON.parse(readFileSync(path,"utf8"));
+  if(cache.version!==1)return out;
+  const source=cache.sources?.["public:openrouter"];
+  const delta=Date.parse(at)/1000-source?.checkedAt;
+  if(typeof source?.checkedAt!=="number"||!Number.isFinite(delta)||delta<0||delta>21600)return out;
+  const entries=source.models;
+  if(!entries||typeof entries!=="object"||Array.isArray(entries)||!Object.keys(entries).length)return out;
+  for(const m of models){
+   if(m.provider_id!=="openrouter")continue;
+   if(!Object.hasOwn(entries,m.exact_id))out.set(m.exact_id,"public-catalog-not-listed");
+   else if(m.cost_class==="free"&&entries[m.exact_id]?.price==="nonzero-text")out.set(m.exact_id,"public-catalog-price-conflict");
+  }
+ }catch{/* no fresh valid observation: preserve the existing FAMR rules */}
+ return out;
+}
 export interface EligibilityContext{
  providers:Map<string,ProviderRow>;
  providerCooldowns:Set<string>;
+ catalogVetoes?:Map<string,string>;
  at:string;
  harness:string;               // harness efectivo exigido
  privacyRequired:"local"|"cloud";
@@ -129,6 +155,7 @@ export function evaluateEligibility(m:ModelRow,ctx:EligibilityContext):Eligibili
  if(!policyKinds.includes(modelClass))return {ok:false,reason:"policy-excluded-model-class"};
  if(ctx.privacyRequired==="local"&&p.privacy!=="local")return {ok:false,reason:"privacy-incompatible"};
  if(m.status==="disabled")return {ok:false,reason:"model-disabled"};
+ const catalogVeto=ctx.catalogVetoes?.get(m.exact_id);if(catalogVeto)return {ok:false,reason:catalogVeto};
  const atMs=new Date(ctx.at).getTime();
  if(m.cooldown_until&&new Date(m.cooldown_until).getTime()>atMs)return {ok:false,reason:"cooldown"};
  if(m.quota_kind==="exhausted")return {ok:false,reason:"quota-exhausted"};

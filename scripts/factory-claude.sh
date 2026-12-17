@@ -10,6 +10,7 @@
 #   factory-claude coordinator [lmstudio] [PROYECTO] [-- args]
 #                                        Claude Code con el coordinador en LM Studio local
 #                                        (settings por proceso; config. global intacta)
+#   factory-claude models health|refresh|list   observaciones de catálogos, sin inferencia
 #   factory-claude config [STATE_DIR]    configuración efectiva (sin valores secretos)
 #   factory-claude recover [STATE_DIR]   recuperación de ejecuciones interrumpidas
 #   factory-claude update                reconstruir artefacto (con respaldo) + validar
@@ -135,6 +136,11 @@ coordinator_probe_go() { # $1=state → ok|ko. Aceptación §1: catálogo ≠ cu
   # escribe evidencia vigente. Caché de catálogo 1h sin secretos; la evidencia
   # de cuota se evalúa SIEMPRE antes que la caché de catálogo.
   local state="$1" cache="$state/coordinator-probe-go.json" cached=""
+  local model="${FACTORY_COORDINATOR_GO_MODEL:-deepseek-v4.1-flash}"
+  [[ "$model" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo ko; return 0; }
+  if [[ "$model" != "deepseek-v4.1-flash" ]]; then
+    cache="$state/coordinator-probe-go-$(printf '%s' "$model" | sha256sum | cut -c1-20).json"
+  fi
   COORD_GO_NOTE="catalogo-ok-cuota-no-verificada"
   if coordinator_go_quota_exhausted "$state"; then
     COORD_GO_NOTE="cuota-agotada-evidencia-vigente"
@@ -156,10 +162,16 @@ except Exception: print("catalogo-ok-cuota-no-verificada")' 2>/dev/null || echo 
   if [[ -n "$tok" ]] && command -v curl >/dev/null 2>&1; then
     bodyf="$(mktemp "$state/.go-models.XXXXXX.json" 2>/dev/null || echo "$state/.go-models.json")"
     code="$(curl -s -o "$bodyf" -w '%{http_code}' -m 15 -A "Claude-Code/1.0" -H "Authorization: Bearer $tok" -H "anthropic-version: 2023-06-01" "${base%/}/v1/models" 2>/dev/null || true)"
-    if [[ "$code" == "200" ]] && grep -q "${FACTORY_COORDINATOR_GO_MODEL:-deepseek-v4.1-flash}" "$bodyf" 2>/dev/null; then ok=true; fi
+    if [[ "$code" == "200" ]] && FACTORY_PROBE_BODY="$bodyf" FACTORY_PROBE_MODEL="$model" python3 -c 'import json,os,sys
+try:
+    data=json.load(open(os.environ["FACTORY_PROBE_BODY"])).get("data",[])
+    ok=isinstance(data,list) and any(isinstance(x,dict) and x.get("id")==os.environ["FACTORY_PROBE_MODEL"] for x in data)
+except Exception: ok=False
+sys.exit(0 if ok else 1)' 2>/dev/null; then ok=true; fi
     if $ok && [[ "${FACTORY_COORDINATOR_PROBE_INFERENCE:-}" == "1" ]]; then
-      local icode
-      icode="$(curl -s -o /dev/null -w '%{http_code}' -m 15 -A "Claude-Code/1.0" -H "Authorization: Bearer $tok" -H "anthropic-version: 2023-06-01" -H "x-opencode-session: factory-coordinator" -H "content-type: application/json" -d '{"model":"deepseek-v4.1-flash","max_tokens":1,"messages":[{"role":"user","content":"ok"}]}' "${base%/}/v1/messages" 2>/dev/null || true)"
+      local icode payload
+      payload="$(FACTORY_PROBE_MODEL="$model" python3 -c 'import json,os; print(json.dumps({"model":os.environ["FACTORY_PROBE_MODEL"],"max_tokens":1,"messages":[{"role":"user","content":"ok"}]}))')"
+      icode="$(curl -s -o /dev/null -w '%{http_code}' -m 15 -A "Claude-Code/1.0" -H "Authorization: Bearer $tok" -H "anthropic-version: 2023-06-01" -H "x-opencode-session: factory-coordinator" -H "content-type: application/json" -d "$payload" "${base%/}/v1/messages" 2>/dev/null || true)"
       if [[ "$icode" == "200" ]]; then
         note="catalogo+inferencia-1tok-ok-cuota-verificada-al-instante"
         rm -f "$state/coordinator-quota-go.json"
@@ -183,21 +195,43 @@ except Exception: print("catalogo-ok-cuota-no-verificada")' 2>/dev/null || echo 
 coordinator_probe_openrouter() { # $1=state → ok|ko. Catálogo público sin clave ni inferencia:
   # exige HTTP 200 y precio 0/0 declarado del modelo gratuito.
   local state="$1" cache="$state/coordinator-probe-openrouter.json" cached=""
+  local model="${FACTORY_COORDINATOR_OPENROUTER_MODEL:-meta/muse-ember-1.1:free}"
+  # Explicit choice by the operator, not a guess from a similar model name.
+  [[ "$model" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*/[a-zA-Z0-9][a-zA-Z0-9._-]*:free$ ]] || { echo ko; return 0; }
+  if [[ "$model" != "meta/muse-ember-1.1:free" ]]; then
+    cache="$state/coordinator-probe-openrouter-$(printf '%s' "$model" | sha256sum | cut -c1-20).json"
+  fi
+  # A newer public observation must supersede a cached positive probe.
+  local health_veto
+  health_veto="$(python3 - "$state" "$model" <<'PYHEALTH'
+import pathlib,json,sys,time
+try:
+    p=pathlib.Path(sys.argv[1])/"model-catalog-health.json"
+    if p.is_symlink() or p.stat().st_mode & 0o077 or p.stat().st_size>2000000: raise ValueError()
+    d=json.loads(p.read_text())
+    if d.get("version")!=1: raise ValueError()
+    src=d["sources"]["public:openrouter"]; ts=src["checkedAt"]; models=src["models"]
+    if isinstance(models,dict) and models and 0<=time.time()-ts<=21600:
+        item=models.get("openrouter/"+sys.argv[2])
+        if item is None or item.get("price")=="nonzero-text": print("ko")
+except Exception: pass
+PYHEALTH
+)"
+  [[ "$health_veto" != "ko" ]] || { echo ko; return 0; }
   cached="$(probe_cache_read "$cache")"
   [[ -n "$cached" ]] && { echo "$cached"; return 0; }
   local base="${FACTORY_COORDINATOR_OPENROUTER_URL:-https://openrouter.ai/api/v1}" code="" ok=false note="catalogo-ko"
   if command -v curl >/dev/null 2>&1; then
     local bodyf; bodyf="$(mktemp "$state/.or-models.XXXXXX.json" 2>/dev/null || echo "$state/.or-models.json")"
-    code="$(curl -s -o "$bodyf" -w '%{http_code}' -m 15 "${base%/}/models/meta/muse-ember-1.1:free" 2>/dev/null || true)"
-    if [[ "$code" == "200" ]] && FACTORY_PROBE_BODY="$bodyf" python3 -c 'import json,os,sys
+    code="$(curl -s -o "$bodyf" -w '%{http_code}' -m 15 "${base%/}/models" 2>/dev/null || true)"
+    if [[ "$code" == "200" ]] && FACTORY_PROBE_BODY="$bodyf" FACTORY_PROBE_MODEL="$model" python3 -c 'import json,os,sys
 try:
     d=json.load(open(os.environ["FACTORY_PROBE_BODY"]))
-    p=(d.get("data") or {}).get("pricing") or {}
-    # tolera tanto el detalle individual como la lista /models
-    if not p and isinstance(d.get("data"),list):
-        m=next((x for x in d["data"] if x.get("id")=="meta/muse-ember-1.1:free"),None)
-        p=(m or {}).get("pricing") or {}
-    ok = str(p.get("prompt")) in ("0","0.0") and str(p.get("completion")) in ("0","0.0")
+    data=d.get("data")
+    if isinstance(data,list): data=next((x for x in data if isinstance(x,dict) and x.get("id")==os.environ["FACTORY_PROBE_MODEL"]),None)
+    p=data.get("pricing",{}) if isinstance(data,dict) and data.get("id")==os.environ["FACTORY_PROBE_MODEL"] else {}
+    from decimal import Decimal
+    ok=Decimal(str(p["prompt"]))==0 and Decimal(str(p["completion"]))==0
 except Exception: ok=False
 sys.exit(0 if ok else 1)' 2>/dev/null; then ok=true; note="catalogo-gratuito-verificado"; fi
     rm -f "$bodyf"
@@ -248,7 +282,7 @@ coordinator_or_key() { # clave SOLO en memoria del proceso; jamás se imprime ni
 }
 
 pick_coordinator_settings() { # $1=state → COORD_FILE/COORD_KIND/COORD_TEMP; retorno 1 = sin ruta (diagnóstico ya impreso)
-  # Orden §5: Go → OpenRouter Ember Free → LM Studio. §3: disponibilidad por
+  # Orden §5: Go → OpenRouter gratuito elegido por el operador → LM Studio. §3: disponibilidad por
   # catálogo (sin inferencia salvo opt-in expreso); OpenRouter usa archivo
   # --settings temporal 0600 con SOLO la clave OpenRouter (borrado al terminar
   # la sesión vía run_claude_session) porque el env de ~/.claude/settings.json
@@ -258,19 +292,19 @@ pick_coordinator_settings() { # $1=state → COORD_FILE/COORD_KIND/COORD_TEMP; r
   COORD_FILE=""; COORD_KIND=""; COORD_TEMP=""
   mkdir -p "$state"
   local skip=0; [[ "${FACTORY_COORDINATOR_SKIP_PROBE:-}" == "1" ]] && skip=1
-  if [[ $skip == 1 || "$(coordinator_probe_go "$state")" == "ok" ]]; then
+  if [[ "${FACTORY_COORDINATOR_SKIP_GO:-0}" != "1" ]] && [[ $skip == 1 || "$(coordinator_probe_go "$state")" == "ok" ]]; then
     COORD_FILE="$state/coordinator-go-settings.json"; COORD_KIND="go-deepseek-flash"
     write_coordinator_settings "$COORD_FILE" "${FACTORY_COORDINATOR_GO_URL:-https://opencode.ai/inference/go/anthropic}" "${FACTORY_COORDINATOR_GO_MODEL:-deepseek-v4.1-flash}" ""
-    info "coordinador: OpenCode Go DeepSeek V4.1 Flash (estado: ${COORD_GO_NOTE:-catalogo-ok-cuota-no-verificada}; el catálogo NO prueba cuota restante y sin evidencia vigente de agotamiento se selecciona; la credencial se hereda de tu sesión de Claude Code: el archivo NO lleva clave). Capas separadas: el coordinador no cambia asignaciones de especialistas."
+    info "coordinador: OpenCode Go ${FACTORY_COORDINATOR_GO_MODEL:-DeepSeek V4.1 Flash} (estado: ${COORD_GO_NOTE:-catalogo-ok-cuota-no-verificada}; el catálogo NO prueba cuota restante y sin evidencia vigente de agotamiento se selecciona; la credencial se hereda de tu sesión de Claude Code: el archivo NO lleva clave). Capas separadas: el coordinador no cambia asignaciones de especialistas."
     return 0
   fi
   local _orkey=""; _orkey="$(coordinator_or_key)"
-  if [[ -n "$_orkey" ]] && { [[ $skip == 1 ]] || [[ "$(coordinator_probe_openrouter "$state")" == "ok" ]]; }; then
+  if [[ -n "$_orkey" ]] && { [[ $skip == 1 && -z "${FACTORY_COORDINATOR_OPENROUTER_MODEL:-}" ]] || [[ "$(coordinator_probe_openrouter "$state")" == "ok" ]]; }; then
     local tmpf; tmpf="$(mktemp "$state/coordinator-openrouter.XXXXXX.json")"
     COORD_FILE="$tmpf"; COORD_KIND="openrouter-ember-free"; COORD_TEMP="$tmpf"
-    write_coordinator_settings "$COORD_FILE" "https://openrouter.ai/api" "meta/muse-ember-1.1:free" "$_orkey"
+    write_coordinator_settings "$COORD_FILE" "https://openrouter.ai/api" "${FACTORY_COORDINATOR_OPENROUTER_MODEL:-meta/muse-ember-1.1:free}" "$_orkey"
     unset _orkey
-    info "coordinador: OpenRouter Muse Ember Free (gratuito verificado por catálogo; SOLO la clave OpenRouter viaja en el --settings temporal 0600 de esta sesión, borrado al terminar; jamás la credencial global). Capas separadas: el coordinador no cambia asignaciones de especialistas."
+    info "coordinador: OpenRouter ${FACTORY_COORDINATOR_OPENROUTER_MODEL:-Muse Ember Free} (precio de texto cero declarado por catálogo; SOLO la clave OpenRouter viaja en el --settings temporal 0600 de esta sesión, borrado al terminar; jamás la credencial global). Capas separadas: el coordinador no cambia asignaciones de especialistas."
     return 0
   fi
   unset _orkey
@@ -396,6 +430,9 @@ PY
   if [[ -f "$(db_path "$state")" ]]; then
     info "-- ledger_status:"; rpc_once ledger.mjs ledger_status '{}' "$state" | python3 -c 'import json,sys; r=json.load(sys.stdin); print(r["result"]["content"][0]["text"][:500])' || info "(ledger no respondió)"
     info "-- router_status:"; rpc_once router.mjs router_status '{}' "$state" | python3 -c 'import json,sys; r=json.load(sys.stdin); d=json.loads(r["result"]["content"][0]["text"]); print("stateDir:",d.get("stateDir"),"| source:",d.get("stateSource"),"| proveedores autorizados:",d.get("authorizedProviders"))' || info "(router no respondió)"
+  fi
+  if [[ -f "$(db_path "$state")" ]]; then
+    python3 "$REPO_ROOT/native/models.py" catalog-health --state-dir "$state" --summary || info "AVISO: salud de catálogos no verificable"
   fi
   info "-- gateway:"
   if [[ -f "$state/gateway.port" ]] && curl -fsS --max-time 3 "http://127.0.0.1:$(cat "$state/gateway.port")/healthz" >/dev/null 2>&1; then
@@ -655,6 +692,7 @@ try:
     print(a.get("profile") or ("desactivado" if d.get("activation") is not None else "sin-activar"))
 except Exception: print("sin-activar")' 2>/dev/null || echo sin-activar)"
   fi
+  python3 "$REPO_ROOT/native/models.py" catalog-health --state-dir "$state" --summary || info "AVISO: salud de catálogos no verificable"
   if ! pick_coordinator_settings "$state"; then
     err "start: sin coordinador disponible; no se inicia gateway ni sesión (diagnóstico arriba). Nada quedó en marcha por este intento."
   fi
@@ -808,6 +846,13 @@ main() {
       esac ;;
     start) cmd_start "${1:-}" ;;
     coordinator) cmd_coordinator "$@" ;;
+    models)
+      case "${1:-health}" in
+        health) python3 "$REPO_ROOT/native/models.py" catalog-health --state-dir "$STATE_DEFAULT" --summary ;;
+        refresh) python3 "$REPO_ROOT/native/models.py" catalog-health --state-dir "$STATE_DEFAULT" --refresh --summary ;;
+        list) if [[ -n "${2:-}" ]]; then python3 "$REPO_ROOT/native/models.py" catalog-health --state-dir "$STATE_DEFAULT" --provider "$2"; else python3 "$REPO_ROOT/native/models.py" catalog-health --state-dir "$STATE_DEFAULT" --list-catalogs; fi ;;
+        *) err "uso: factory-claude models health|refresh|list" ;;
+      esac ;;
     config) cmd_config "${1:-}" ;;
     recover) cmd_recover "${1:-}" ;;
     update) cmd_update ;;

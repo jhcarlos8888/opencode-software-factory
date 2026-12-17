@@ -3,7 +3,7 @@ import type {IncomingMessage,ServerResponse} from "node:http";
 import {DatabaseSync} from "node:sqlite";
 import {existsSync,lstatSync,realpathSync} from "node:fs";
 import {join,resolve} from "node:path";
-import {evaluateEligibility,mergeCaps,parseJsonObj,POLICY_KINDS,type ModelRow,type ProviderRow} from "./router-select.mjs";
+import {evaluateEligibility,mergeCaps,parseJsonObj,publicCatalogVetoes,POLICY_KINDS,type ModelRow,type ProviderRow} from "./router-select.mjs";
 import {routerReserve,routerSettle} from "./router-guard.mjs";
 import {createHash} from "node:crypto";
 
@@ -203,7 +203,7 @@ function registryEligibility(exactId:string,pref:GatewayPref|null,privacyEff:"lo
  let anchorProvider:string|null=null;
  if(pref&&!pref.allowProviderChange)anchorProvider=pref.preferredModels.length?pref.preferredModels[0].split("/")[0]:providerId;
  const requiredCapabilities=mergeCaps(pref?.minCapabilities??{},hasTools?{tools:true}:{});
- const r=evaluateEligibility(model,{providers,providerCooldowns:cooldowns,at:new Date().toISOString(),harness:"claude",privacyRequired:privacyEff,requiredCapabilities,policy:pref?.policy??"subscription+free",anchorProvider,dataClassification:cls});
+ const r=evaluateEligibility(model,{providers,providerCooldowns:cooldowns,catalogVetoes:STATE_DIR?publicCatalogVetoes(STATE_DIR,[model],new Date().toISOString()):undefined,at:new Date().toISOString(),harness:"claude",privacyRequired:privacyEff,requiredCapabilities,policy:pref?.policy??"subscription+free",anchorProvider,dataClassification:cls});
  return r.ok?{ok:true,reason:"registered"}:{ok:false,reason:r.reason};
 }
 function recordAttempt(decisionId:number|null,providerId:string,modelId:string,kind:string,status?:number,retryAfter?:number,consumption?:unknown){

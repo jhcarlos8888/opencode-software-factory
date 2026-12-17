@@ -27,7 +27,7 @@ Subcomandos:
   validate --file FILE
 
 Sin credenciales en el JSON. Sin escritura en la fábrica original."""
-import argparse, hashlib, json, os, pathlib, re, secrets, sqlite3, subprocess, sys, datetime
+import argparse, hashlib, json, os, pathlib, re, secrets, sqlite3, subprocess, sys, datetime, shutil, tempfile, time, urllib.request, urllib.error, decimal, contextlib
 
 AGENTS = ("architect", "build", "implementer", "reviewer", "tester", "reverse", "cloud-arbiter")
 ENGINES = ("opencode", "claude")
@@ -482,12 +482,169 @@ def cmd_migrate(args):
     if errors: sys.exit("El contenido original no superó la validación:\n- " + "\n- ".join(errors))
     emit(payload, args.out)
 
+CATALOG_HEALTH_TTL = 21600
+CATALOG_HEALTH_FILE = "model-catalog-health.json"
+CATALOG_PROVIDERS = ("opencode-go", "opencode", "groq", "openrouter", "nvidia")
+def opencode_cli():
+    # Prefer PATH for explicit installations/fixtures, then the official home binary.
+    path = shutil.which("opencode")
+    fallback = pathlib.Path.home() / ".opencode/bin/opencode"
+    if path: return path
+    if fallback.is_file() and os.access(fallback, os.X_OK): return str(fallback)
+    raise FileNotFoundError("opencode")
+
+def catalog_identifier(value):
+    # Read-only discovery includes provider aliases (~vendor/model). Do not
+    # relax the stricter administrative valid_model_id() for execution.
+    return isinstance(value, str) and len(value) <= 240 and bool(re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9._+\-]*(?:/~?[A-Za-z0-9][A-Za-z0-9._+\-]*){1,3}(?::[A-Za-z0-9][A-Za-z0-9._\-]*)?", value))
+
+def parse_cli_catalog(output):
+    groups = {p: {} for p in CATALOG_PROVIDERS}
+    for line in output.splitlines():
+        exact = line.strip()
+        if not catalog_identifier(exact): continue
+        provider = exact.split("/", 1)[0]
+        if provider in groups: groups[provider][exact] = {"price": "unknown", "toolsDeclared": None}
+    return groups
+
+def parse_public_openrouter(payload):
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or not rows or payload.get("has_more") or payload.get("next"): raise ValueError("empty, partial or invalid catalog")
+    models = {}
+    for row in rows:
+        if not isinstance(row, dict): raise ValueError("invalid model row")
+        exact = "openrouter/" + str(row.get("id", ""))
+        if not catalog_identifier(exact) or exact in models: raise ValueError("invalid or duplicate model identifier")
+        pricing = row.get("pricing") or {}
+        price = "unknown"
+        try:
+            a, b = (decimal.Decimal(str(pricing[k])) for k in ("prompt", "completion"))
+            if a.is_finite() and b.is_finite() and a >= 0 and b >= 0:
+                price = "zero-text" if a == b == 0 else "nonzero-text"
+        except (KeyError, TypeError, decimal.InvalidOperation): pass
+        tools = row.get("supported_parameters")
+        models[exact] = {"price": price, "toolsDeclared": "tools" in tools if isinstance(tools, list) else None}
+    return models
+
+def safe_catalog_read(sd):
+    p = sd / CATALOG_HEALTH_FILE
+    if not p.is_file() or p.is_symlink(): return {"version": 1, "sources": {}, "errors": {}}
+    try:
+        if p.stat().st_size > 2_000_000 or p.stat().st_mode & 0o077: raise ValueError()
+        v = json.loads(p.read_text())
+        if v.get("version") != 1 or not isinstance(v.get("sources"), dict): raise ValueError()
+        for k, source in v["sources"].items():
+            if k not in {"cli:"+p for p in CATALOG_PROVIDERS} | {"public:openrouter"} or not isinstance(source,dict) or not isinstance(source.get("models"),dict): raise ValueError()
+            if not all(catalog_identifier(m) and isinstance(value,dict) for m,value in source["models"].items()): raise ValueError()
+        return v
+    except (ValueError, OSError, TypeError, AttributeError):
+        return {"version": 1, "sources": {}, "errors": {"cache": "invalid"}}
+
+def source_fresh(source, now):
+    ts = source.get("checkedAt")
+    return isinstance(ts, (int, float)) and not isinstance(ts, bool) and 0 <= now-ts <= CATALOG_HEALTH_TTL
+
+def collect_catalog_health(sd):
+    snapshot = safe_catalog_read(sd); errors = {}; sources = snapshot["sources"]
+    try:
+        r = subprocess.run([opencode_cli(), "models"], capture_output=True, text=True, timeout=15, check=True)
+        if len(r.stdout) > 1_000_000: raise ValueError("catalog too large")
+        groups = parse_cli_catalog(r.stdout)
+        if not any(groups.values()): raise ValueError("empty catalog")
+        for provider, models in groups.items():
+            if models: sources["cli:"+provider] = {"checkedAt": time.time(), "models": models}
+            else: errors["cli:"+provider] = "provider-not-listed"
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        errors["opencode-cli"] = type(e).__name__
+    try:
+        # Public, fixed endpoint: no user keys, no inference, no private project data.
+        req = urllib.request.Request("https://openrouter.ai/api/v1/models", headers={"Accept":"application/json", "User-Agent":"SoftwareFactory/catalog-health"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            if r.status != 200: raise ValueError("HTTP status")
+            body = r.read(8_000_001)
+            if len(body) > 8_000_000: raise ValueError("catalog too large")
+        models = parse_public_openrouter(json.loads(body))
+        sources["public:openrouter"] = {"checkedAt": time.time(), "models": models}
+    except (OSError, ValueError, TypeError, urllib.error.URLError) as e:
+        errors["public:openrouter"] = type(e).__name__
+    snapshot = {"version":1,"sources":sources,"errors":errors}
+    # Atomic private cache; failed fetch never invents absence or erases last good observation.
+    fd, tmp = tempfile.mkstemp(prefix=".catalog-health-", dir=sd)
+    try:
+        with os.fdopen(fd, "w") as f: json.dump(snapshot, f, ensure_ascii=False, separators=(",",":"))
+        os.replace(tmp, sd / CATALOG_HEALTH_FILE)
+    finally:
+        if os.path.exists(tmp): os.unlink(tmp)
+    return snapshot
+
+def observe_exact(exact, sources, now):
+    provider, _, model = exact.partition("/")
+    if not model: return {"status":"unresolved-identifier","source":None,"price":"unknown"}
+    # Only provider namespace aliases, NEVER silently change a model suffix.
+    declared = "opencode-go/"+model if provider=="opencode-go-claude" else exact
+    source_id = "public:openrouter" if provider=="openrouter" and source_fresh(sources.get("public:openrouter",{}), now) else "cli:"+("opencode-go" if provider=="opencode-go-claude" else provider)
+    source = sources.get(source_id, {})
+    if not source_fresh(source, now):
+        return {"status":"unobserved-or-stale","source":source_id,"price":"unknown"}
+    models = source.get("models", {})
+    item = models.get(declared)
+    return {"status":"listed" if item is not None else "not-listed","source":source_id,"observedExactId":declared,
+            "price":item.get("price","unknown") if item else "unknown","toolsDeclared":item.get("toolsDeclared") if item else None}
+
+def catalog_health_report(sd, snapshot):
+    now=time.time(); sources=snapshot["sources"]
+    with contextlib.closing(open_ro(db_path(sd))) as c:
+        favorites, assignments = read_config(c); reg=read_registry(c); profiles=read_profiles(c) or {}
+    registry={m["exactId"]:m for m in reg["models"]}
+    uses={}
+    def add(exact, label):
+        if isinstance(exact,str): uses.setdefault(exact, []).append(label)
+    for m in reg["models"]: add(m["exactId"], "registry")
+    for f in favorites:
+        add(f["provider"]+"/"+f["modelId"], "favorite:"+f["engine"])
+    for a in assignments: add(a["modelId"], "assignment:"+a["agentId"])
+    for pref in reg["agentPrefs"]:
+        for exact in pref.get("preferredModels",[]): add(exact,"preference:"+pref["agentId"])
+    for name, profile in profiles.items():
+        for agent, exact in profile.get("assignments",{}).items(): add(exact,"profile:"+name+":"+agent)
+    rows=[]
+    for exact, refs in sorted(uses.items()):
+        obs=observe_exact(exact,sources,now); m=registry.get(exact)
+        if m and m["costClass"]=="free" and obs["price"]=="nonzero-text": obs["status"]="price-conflict"
+        rows.append({"exactId":exact,"uses":sorted(set(refs)),"registryStatus":m["status"] if m else None,
+                     "quotaKind":m["quotaKind"] if m else "unknown","toolsVerified":(m or {}).get("eligibility",{}).get("toolsVerified",False),**obs})
+    alerts=[r for r in rows if r["status"] in ("not-listed","price-conflict","unresolved-identifier") and r["registryStatus"]!="disabled"]
+    public=sources.get("public:openrouter",{})
+    free_candidates=[{"exactId":k,"toolsDeclared":v.get("toolsDeclared"),"registered":k in registry,
+                      "toolsVerified":registry.get(k,{}).get("eligibility",{}).get("toolsVerified",False)}
+                     for k,v in sorted(public.get("models",{}).items()) if v.get("price")=="zero-text"] if source_fresh(public,now) else []
+    return {"openrouterZeroTextPriceCandidates":free_candidates,"sources":{k:{"fresh":source_fresh(v,now),"count":len(v.get("models",{})),"checkedAt":v.get("checkedAt")} for k,v in sources.items()},
+            "errors":snapshot.get("errors",{}),"alerts":alerts,"models":rows,
+            "note":"Catálogo declarado ≠ cuota, autorización, herramientas verificadas ni retiro definitivo. No se cambian asignaciones. Alias y variantes de pago no se sustituyen automáticamente."}
+
+def cmd_catalog_health(args):
+    sd=canonical_state_dir(args.state_dir); require_db(db_path(sd))
+    snapshot=collect_catalog_health(sd) if args.refresh else safe_catalog_read(sd)
+    report=catalog_health_report(sd,snapshot)
+    if args.summary:
+        print("Catálogos FAMR:",", ".join(k+"="+str(v["count"])+("" if v["fresh"] else " (vencido)") for k,v in report["sources"].items()) or "sin observaciones; ejecuta factory-claude models refresh")
+        for a in report["alerts"]:
+            print("AVISO MODELO:",a["exactId"],a["status"],"—",", ".join(a["uses"]))
+        if report["errors"]: print("Observaciones incompletas:",", ".join(report["errors"]))
+        if any(not v["fresh"] for v in report["sources"].values()): print("AVISO: catálogos vencidos; ejecuta factory-claude models refresh.")
+        if report["alerts"]: print("Consulta /factory:models y /factory:router; cambios permanentes solo por CLI humana.")
+    else:
+        if args.list_catalogs or args.provider:
+            report["catalogs"]={k:sorted(v.get("models",{})) for k,v in snapshot["sources"].items() if not args.provider or k.endswith(":"+args.provider)}
+        print(json.dumps(report,ensure_ascii=False,indent=2))
+
 def cmd_catalog(args):
     sd = canonical_state_dir(args.state_dir)
     cache = sd / "model-catalog.json"
     if args.refresh or not cache.is_file():
         try:
-            result = subprocess.run(["opencode", "models"], capture_output=True, text=True, timeout=30, check=False)
+            result = subprocess.run([opencode_cli(), "models"], capture_output=True, text=True, timeout=30, check=False)
             if result.returncode != 0: sys.exit(f"ERROR: `opencode models` falló (código {result.returncode}).")
             cache.write_text(json.dumps({"fetchedAt": datetime.datetime.now().isoformat(), "kind": "declared-not-probed", "output": result.stdout[:100000]}, indent=2) + "\n")
         except FileNotFoundError:
@@ -515,7 +672,7 @@ def cmd_discover(args):
     if args.file:
         output = pathlib.Path(args.file).read_text()
     else:
-        r = subprocess.run(["opencode", "models"], capture_output=True, text=True, timeout=30)
+        r = subprocess.run([opencode_cli(), "models"], capture_output=True, text=True, timeout=30)
         if r.returncode != 0: sys.exit(f"ERROR: opencode models falló ({r.returncode})")
         output = r.stdout
     seg = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]*$")
@@ -777,6 +934,7 @@ def main():
     p = sub.add_parser("revert"); p.add_argument("--state-dir", required=True); p.add_argument("--backup", required=True); p.set_defaults(fn=cmd_revert)
     p = sub.add_parser("migrate-from-original"); p.add_argument("--db"); p.add_argument("--out"); p.set_defaults(fn=cmd_migrate)
     p = sub.add_parser("catalog"); p.add_argument("--state-dir", required=True); p.add_argument("--refresh", action="store_true"); p.set_defaults(fn=cmd_catalog)
+    p = sub.add_parser("catalog-health"); p.add_argument("--state-dir", required=True); p.add_argument("--refresh", action="store_true"); p.add_argument("--summary", action="store_true"); p.add_argument("--list-catalogs", action="store_true"); p.add_argument("--provider", choices=CATALOG_PROVIDERS); p.set_defaults(fn=cmd_catalog_health)
     p = sub.add_parser("validate"); p.add_argument("--file", required=True); p.set_defaults(fn=cmd_validate)
     p = sub.add_parser("discover"); p.add_argument("--state-dir", required=True); p.add_argument("--file"); p.set_defaults(fn=cmd_discover)
     p = sub.add_parser("provider-connect"); p.add_argument("--state-dir", required=True); p.add_argument("--provider", required=True); p.add_argument("--kind", required=True, choices=["subscription","free","local","other"]); p.add_argument("--privacy", default="cloud", choices=["local","cloud"]); p.add_argument("--harness", default="opencode", choices=["opencode","claude","any"]); p.add_argument("--connection-ref", required=True); p.add_argument("--display-name"); p.add_argument("--disable", action="store_true"); p.set_defaults(fn=cmd_provider_connect)

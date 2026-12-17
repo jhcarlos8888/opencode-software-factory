@@ -1497,6 +1497,47 @@ class Pilot(unittest.TestCase):
             self.assertIn("fake-model-1",cat2.stdout); self.assertNotIn("fake-model-2",cat2.stdout)  # caché sin refresh
             cat3=subprocess.run([sys.executable,str(ROOT/"models.py"),"catalog","--state-dir",d,"--refresh"],capture_output=True,text=True,timeout=30,env=envcat)
             self.assertIn("fake-model-2",cat3.stdout)  # refresh explícito
+    def test_catalog_lifecycle_exact_ids_and_public_veto(self):
+        import native.models as m
+        import time
+        now=time.time()
+        groups=m.parse_cli_catalog("opencode-go/muse-ember-1.1\nopencode/muse-ember-1.1-free\nopenrouter/~vendor/alias:free\n")
+        public=m.parse_public_openrouter({"data":[{"id":"meta/muse-ember-1.1","pricing":{"prompt":"0.1","completion":"0.2"},"supported_parameters":["tools"]},{"id":"vendor/free:free","pricing":{"prompt":"0","completion":"0"}}]})
+        sources={"cli:"+k:{"checkedAt":now,"models":v} for k,v in groups.items() if v}
+        sources["public:openrouter"]={"checkedAt":now,"models":public}
+        self.assertEqual(m.observe_exact("opencode-go-claude/muse-ember-1.1",sources,now)["status"],"listed")
+        self.assertEqual(m.observe_exact("opencode-go/muse-ember-1.1-free",sources,now)["status"],"not-listed")
+        self.assertEqual(m.observe_exact("opencode/muse-ember-1.1-free",sources,now)["status"],"listed")
+        self.assertEqual(m.observe_exact("openrouter/meta/muse-ember-1.1:free",sources,now)["status"],"not-listed")
+        self.assertEqual(m.observe_exact("openrouter/meta/muse-ember-1.1",sources,now)["price"],"nonzero-text")
+        self.assertEqual(m.observe_exact("opencode/muse-ember-1.1-free",sources,now+21601)["status"],"unobserved-or-stale")
+        with self.assertRaises(ValueError): m.parse_public_openrouter({"data":[]})
+        with self.assertRaises(ValueError): m.parse_public_openrouter({"has_more":True,"data":[{"id":"vendor/free:free"}]})
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,FACTORY_STATE_DIR=d)
+            rpc("ledger.mjs",[tool(1,"create_task",{"objective":"catalog lifecycle"})],ROOT,env)
+            rpc("router.mjs",[tool(1,"router_status",{})],ROOT,env)
+            dbp=pathlib.Path(d,"control-center","control-center.sqlite")
+            elig={"priceVerifiedAt":datetime.datetime.now(datetime.timezone.utc).isoformat(),"toolsVerified":True}
+            self._seed_registry(str(dbp),[("openrouter","meta/muse-ember-1.1:free","free","active",elig),("openrouter","meta/muse-ember-1.1","free","active",elig),("openrouter","vendor/free:free","free","active",elig)])
+            with _conn(dbp) as c:
+                c.execute("UPDATE router_models SET capabilities_json=?", (json.dumps({"tools":True}),))
+            cache=pathlib.Path(d,"model-catalog-health.json");cache.write_text(json.dumps({"version":1,"sources":sources,"errors":{}}));cache.chmod(0o600)
+            result=body(rpc("router.mjs",[tool(1,"route_select",{"threadId":"catalog-fixture","agentId":"architect","harness":"claude","requiredCapabilities":{"tools":True},"diagnostic":True})],ROOT,env)[0])
+            self.assertEqual(result["selected"]["exactId"],"openrouter/vendor/free:free")
+            health=body(rpc("router.mjs",[tool(1,"catalog_health",{"provider":"openrouter"})],ROOT,env)[0])
+            alerts={a["exactId"]:a["status"] for a in health["alerts"]}
+            self.assertEqual(alerts["openrouter/meta/muse-ember-1.1:free"],"not-listed")
+            self.assertEqual(alerts["openrouter/meta/muse-ember-1.1"],"price-conflict")
+            with _conn(dbp) as c:
+                self.assertEqual(c.execute("SELECT count(*) FROM router_models WHERE status='active'").fetchone()[0],3)
+                self.assertEqual(c.execute("SELECT count(*) FROM router_budget_reservations").fetchone()[0],0)
+            # Old observations cannot become permanent retirement decisions.
+            sources["public:openrouter"]["checkedAt"]=now-21601
+            cache.write_text(json.dumps({"version":1,"sources":sources,"errors":{}}))
+            result=body(rpc("router.mjs",[tool(1,"route_select",{"threadId":"catalog-stale","agentId":"architect","harness":"claude","diagnostic":True})],ROOT,env)[0])
+            self.assertEqual(result["selected"]["exactId"],"openrouter/meta/muse-ember-1.1")
+
     def test_famr_router(self):
         import re as _re
         with tempfile.TemporaryDirectory() as d:
@@ -4961,6 +5002,12 @@ else process.exit(2);
                 self.assertNotEqual(r.returncode,0)
                 self.assertIn("sin coordinador disponible",r.stdout+r.stderr)
                 self.assertFalse(os.path.exists(log2))
+                # A similarly named but absent free variant must not inherit the cached success.
+                log4=os.path.join(d,"claude4.log")
+                env4=dict(env,FACTORY_COORDINATOR_SKIP_GO="1",FACTORY_COORDINATOR_OPENROUTER_MODEL="meta/absent:free",FAKE_CLAUDE_LOG=log4)
+                r=subprocess.run([launcher,"coordinator","auto",proj,"--","-p","hola"],cwd="/",env=env4,capture_output=True,text=True,timeout=120)
+                self.assertNotEqual(r.returncode,0)
+                self.assertFalse(os.path.exists(log4))
                 # start sin coordinador: no arranca gateway ni sesión
                 state3=os.path.join(d,"state3"); os.makedirs(state3); log3=os.path.join(d,"claude3.log")
                 env3=dict(env2,FACTORY_NATIVE_STATE_DIR=state3,FAKE_CLAUDE_LOG=log3)

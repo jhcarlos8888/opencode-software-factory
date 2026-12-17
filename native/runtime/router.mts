@@ -1,11 +1,12 @@
+import {fileURLToPath} from "node:url";
 import {createInterface} from "node:readline";
 import {homedir} from "node:os";
-import {join,resolve,relative} from "node:path";
+import {join,resolve,relative,dirname} from "node:path";
 import {mkdirSync,realpathSync,existsSync,lstatSync} from "node:fs";
 import {DatabaseSync} from "node:sqlite";
 import {execFile} from "node:child_process";
 import {promisify} from "node:util";
-import {CHAIN,POLICY_KINDS,evaluateEligibility,mergeCaps,rankModels,parseJsonObj} from "./router-select.mjs";
+import {CHAIN,POLICY_KINDS,evaluateEligibility,mergeCaps,rankModels,parseJsonObj,publicCatalogVetoes} from "./router-select.mjs";
 
 // FAMR fase 2 — correcciones A1–A10 (ChatGPT):
 // · Coste desconocido SIEMPRE excluido (sin presupuesto o con él). Clases:
@@ -153,7 +154,7 @@ function selectRoute(args:Record<string,unknown>){
  };
  const cmp=(a:ModelRow,b:ModelRow)=>{const ra=rankOf(a),rb=rankOf(b);for(let i=0;i<ra.length;i++){if(ra[i]<rb[i])return -1;if(ra[i]>rb[i])return 1;}return 0;};
  const evaluate=(wantHarness:string)=>{
-  const ctxBase={providers,providerCooldowns,at,privacyRequired,requiredCapabilities:mergeCaps(prefCaps,argCaps),policy,anchorProvider,dataClassification};
+  const ctxBase={providers,providerCooldowns,catalogVetoes:publicCatalogVetoes(explicitReal,models,new Date().toISOString()),at,privacyRequired,requiredCapabilities:mergeCaps(prefCaps,argCaps),policy,anchorProvider,dataClassification};
   const cands:ModelRow[]=[];
   for(const m of models){
    const r=evaluateEligibility(m,{...ctxBase,harness:wantHarness});
@@ -261,6 +262,8 @@ function parseCatalog(output:string):{providers:number;models:number;skipped:num
 }
 
 const defs=[
+ {name:"catalog_health",description:"Compara referencias de modelos con observaciones guardadas; sin inferencia, sin modificar registro. Incluye alertas y vigencia; provider permite enumerar el catálogo exacto de ese proveedor.",inputSchema:{type:"object",properties:{provider:{type:"string",enum:["opencode-go","opencode","groq","openrouter","nvidia"]}},additionalProperties:false}},
+ {name:"catalog_refresh",description:"Consulta catálogo CLI OpenCode y catálogo público OpenRouter; guarda solo observaciones privadas, jamás cambia permisos/asignaciones ni ejecuta inferencia.",inputSchema:{type:"object",properties:{},additionalProperties:false}},
  {name:"router_status",description:"Estado FAMR fase 2: conteos, reservas vivas, cooldowns por alcance y bloqueos explícitos.",inputSchema:{type:"object",properties:{},additionalProperties:false}},
  {name:"discover_catalog",description:"Registra lo DECLARADO por `opencode models` (o salida inyectada): deshabilitado, coste/cuota desconocidos. No autoriza.",inputSchema:{type:"object",properties:{output:{type:"string",maxLength:200000},at:{type:"string",maxLength:64}},additionalProperties:false}},
  {name:"router_prefs_get",description:"Preferencias FAMR por especialista (lectura). Escritura solo CLI humana.",inputSchema:{type:"object",properties:{agentId:{type:"string",maxLength:64}},additionalProperties:false}},
@@ -272,6 +275,13 @@ const defs=[
 ];
 
 async function call(name:string,args:Record<string,unknown>):Promise<unknown>{
+ if(name==="catalog_health"||name==="catalog_refresh"){
+  const provider=args.provider;
+  if(Object.keys(args).some(k=>k!=="provider")||(provider!==undefined&&(name!=="catalog_health"||typeof provider!=="string"||!["opencode-go","opencode","groq","openrouter","nvidia"].includes(provider))))throw Error("Unexpected catalog arguments");
+  const path=join(dirname(fileURLToPath(import.meta.url)),"..","scripts","models.py");
+  const r=await promisify(execFile)("python3",[path,"catalog-health","--state-dir",explicitReal,...(name==="catalog_refresh"?["--refresh"]:[]),...(typeof provider==="string"?["--provider",provider]:[])],{timeout:35000,maxBuffer:2_000_000});
+  return JSON.parse(r.stdout);
+ }
  if(name==="router_status"){
   if(Object.keys(args).length)throw Error("Unexpected arguments");
   const byStatus=db.prepare("SELECT status,cost_class,COUNT(*) c FROM router_models GROUP BY status,cost_class").all();

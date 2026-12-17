@@ -1,7 +1,7 @@
 ---
 description: Prepara un cambio de asignación de modelo por especialista (aplicación solo por CLI humana).
 argument-hint: "[especialista y modelo deseado]"
-allowed-tools: mcp__plugin_factory_ledger__get_model_config
+allowed-tools: mcp__plugin_factory_router__catalog_health mcp__plugin_factory_ledger__get_model_config
 ---
 
 # Asignación de modelos por especialista
@@ -12,3 +12,5 @@ allowed-tools: mcp__plugin_factory_ledger__get_model_config
 4. Nunca declares el cambio como aplicado: solo `get_model_config` tras su aplicación confirma el estado real.
 
 Aclara el efecto: las rondas futuras nacen con el snapshot de las asignaciones vigentes en ese momento (identidad histórica inmutable); las rondas ya creadas conservan su asignación original.
+
+Antes de proponer cambios consulta `catalog_health`. Distingue modelos observados, candidatos autorizados y modelos aún no verificados. No borres favoritos ni reasignes especialistas automáticamente.

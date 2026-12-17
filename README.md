@@ -334,6 +334,45 @@ FACTORY_BACKUPS_DIR="$HOME/.local/state/factory-integration-backups" bash script
 #    previo en native/dist), con las pruebas del piloto contra el dist nuevo.
 ```
 
+## Salud de catálogos y selección de reemplazos
+
+```bash
+factory-claude models refresh           # CLI OpenCode + API pública OpenRouter, sin inferencia
+factory-claude models health            # alertas: referencias exactas, precio, vigencia
+factory-claude models list opencode-go  # lista observada de ese proveedor (JSON)
+factory-claude models list openrouter  # incluye fuentes CLI y API pública
+```
+
+En Claude Code: `/factory:models refresh`, `/factory:models health` y
+`/factory:models openrouter` consultan el registro y las observaciones.
+`/factory:assign` prepara cambios y el canal administrativo humano conserva
+la doble validación por hash, respaldo y reversión. No se autoriza ningún
+modelo por aparecer en un catálogo.
+
+El estado observado se guarda en un archivo privado, atómico, independiente
+del registro SQLite (`model-catalog-health.json`, vigencia 6 h). El launcher
+muestra alertas en start/doctor; refresh es explícito, no se consulta una API
+en cada delegación. Go, Free, Groq y NVIDIA se observan mediante el CLI
+configurado; OpenRouter se contrasta además con su API pública completa.
+Ausencia del CLI es solo aviso; una observación pública fresca de OpenRouter
+puede excluir temporalmente el ID exacto ausente o de precio de texto no
+cero registrado como free. No elimina ni reactiva registros; las demás
+restricciones FAMR permanecen. La cuota y las herramientas reales se
+verifican por separado. Fallos de consulta no inventan ausencias.
+
+Si el operador sabe que Go está agotado, puede omitirlo para el **coordinador
+de esa sesión**, y elegir explícitamente otro ID gratuito de OpenRouter:
+
+```bash
+FACTORY_COORDINATOR_SKIP_GO=1 FACTORY_COORDINATOR_OPENROUTER_MODEL='proveedor/modelo:free' factory-claude start
+```
+
+Sustituye el identificador de ejemplo por uno existente, evaluado y
+autorizado para los datos que vas a manejar. La selección verifica el ID
+exacto y precio de texto cero por catálogo; no certifica cuota ni tool
+calling. No cambia las asignaciones de los siete especialistas ni habilita
+saldo. Para ellos siguen mandando FAMR y su configuración humana.
+
 ## Limitaciones honestas
 
 - Sin certificación integral; B y C bloqueados; ASE bloqueado. RC ≠ certificación.
