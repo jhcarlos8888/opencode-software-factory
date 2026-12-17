@@ -107,7 +107,7 @@ const server=createServer(async (req,res)=>{
     s.messages=[
      {id:"msg_user_1",info:{role:"user",finish:"stop"},parts:[{type:"text",text}]},
      {id:"msg_assistant_1",info:{role:"assistant",finish:"tool-calls",...(t1?{tokens:t1,cost:0}:{})},parts:[{type:"tool",tool:"read"}]},
-     {id:"msg_assistant_2",info:{role:"assistant",finish:"stop",...(t2?{tokens:t2,cost:0}:{})},parts:[{type:"text",text:(!auditPrompt&&longMatch)?longReport:report}]}
+     {id:"msg_assistant_2",info:{role:"assistant",finish:"stop",...(t2?{tokens:t2,cost:0}:{})},parts:[{type:"text",text:(!auditPrompt&&text.includes("SOLO_ID_HANDOFF"))?hid:(!auditPrompt&&longMatch)?longReport:report}]}
     ];
     s.prompted=true;
    };

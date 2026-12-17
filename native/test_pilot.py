@@ -3705,6 +3705,34 @@ console.log(JSON.stringify(out));
             # Cancelar un run ya cerrado: rechazado
             again=rpc("audit.mjs",[tool(1,"audit_cancel_run",{"runId":run_id})],ROOT,env)
             self.assertTrue(again[0]["result"]["isError"])
+    def test_handoff_identifier_only_rejected_and_scoped_retry(self):
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_OPENCODE_ENABLED="1",FACTORY_NATIVE_OPENCODE_MOCK=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="30000")
+            tid=body(rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Handoff quality"})],ROOT,env)[0])["threadId"]
+            seed_assignments(d,agents=("architect",))
+            def start():
+                return body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect"]})],ROOT,env)[0])["runId"]
+            rid=start()
+            r=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":"SOLO_ID_HANDOFF","taskNature":"read"})],ROOT,env)[0]
+            self.assertTrue(r["result"]["isError"],r)
+            self.assertIn("HANDOFF_EMPTY_BODY",r["result"]["content"][0]["text"])
+            snap=body(rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,env)[0])
+            self.assertEqual(snap["agents"][0]["status"],"failed")
+            kinds=[e["kind"] for e in snap["events"]]
+            self.assertIn("handoff-observed",kinds)
+            self.assertIn("usage-tokens",kinds)
+            self.assertNotIn("handoff-recorded",kinds)
+            self.assertNotIn("delegation-executed",kinds)
+            bad=rpc("ledger.mjs",[tool(1,"finish_run",{"runId":rid,"status":"succeeded"})],ROOT,env)[0]
+            self.assertTrue(bad["result"]["isError"])
+            body(rpc("ledger.mjs",[tool(1,"finish_run",{"runId":rid,"status":"failed"})],ROOT,env)[0])
+            retry=start()
+            ok=body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":retry,"agentId":"architect","instructions":"Informe técnico completo","taskNature":"read"})],ROOT,env)[0])
+            self.assertIn("Informe del especialista",ok["resultText"])
+            self.assertEqual(body(rpc("ledger.mjs",[tool(1,"finish_run",{"runId":retry,"status":"succeeded"})],ROOT,env)[0])["status"],"succeeded")
+            self.assertNotEqual(rid,retry)
+
     def test_delegate_execution_mock(self):
         mock=str(ROOT/"test"/"opencode-mock.mjs")
         with tempfile.TemporaryDirectory() as d:
@@ -4652,6 +4680,25 @@ console.log(JSON.stringify(out));
             self.assertEqual((agB["engine"],agB["modelId"]),("claude","anthropic/claude-sonnet-4-5")); self.assertEqual(snapB["projectProfile"],"premium")
             agC,snapC=resolved_model(projC)
             self.assertEqual((agC["engine"],agC["modelId"]),("opencode","opencode-go/deepseek-v4.1-flash")); self.assertIsNone(snapC["projectProfile"])
+            # In the actual delegation the explicit profile seed wins over global
+            # preferences, while a disabled seed falls back through the guard.
+            import datetime as dt
+            now=dt.datetime.now(dt.timezone.utc).isoformat()
+            with _conn(dbp) as c:
+                c.execute("UPDATE router_providers SET connection_ref='env:TEST', enabled=1 WHERE provider_id='opencode-go'")
+                c.execute("UPDATE router_models SET cost_class='free',quota_kind='known',capabilities_json=?,eligibility_json=?,status='active' WHERE provider_id='opencode-go'",(json.dumps({"tools":True}),json.dumps({"toolsVerified":True,"priceVerifiedAt":now,"quotaVerifiedAt":now,"additionalBillingBlocked":True})))
+                c.execute("INSERT OR REPLACE INTO router_agent_prefs VALUES ('architect',?,?)",(json.dumps({"preferredEngine":"opencode","preferredModels":["opencode-go/deepseek-v4.1-flash"],"providerPolicy":"subscription+free","budget":{"maxTokensPerRun":100000}}),now))
+            mock=str(ROOT/"test"/"opencode-mock.mjs")
+            de=dict(env,FACTORY_NATIVE_OPENCODE_ENABLED="1",FACTORY_NATIVE_OPENCODE_MOCK=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="30000")
+            def delegate_profile():
+                tid=body(rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Profile priority"})],projA,de)[0])["threadId"]
+                r=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect"]})],projA,de)[0])
+                self.assertEqual(r["configurationSnapshot"]["projectProfileModels"]["architect"],"opencode-go/kimi-k3.1-pro")
+                return body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":r["runId"],"agentId":"architect","instructions":"Technical report"})],projA,de)[0])
+            self.assertEqual(delegate_profile()["modelId"],"opencode-go/kimi-k3.1-pro")
+            with _conn(dbp) as c:
+                c.execute("UPDATE router_models SET status='disabled' WHERE exact_id='opencode-go/kimi-k3.1-pro'")
+            self.assertEqual(delegate_profile()["modelId"],"opencode-go/deepseek-v4.1-flash")
             # La asignación GLOBAL permanece intacta
             with _conn(dbp) as c:
                 row=c.execute("SELECT engine,model_id FROM agent_assignments WHERE agent_id='architect'").fetchone()

@@ -240,11 +240,12 @@ async function runClaudeContract(runId:string,agentId:string,args:Record<string,
   // completo se REDACTA completo antes de persistir/devolver; el límite de la
   // vista inline lo aplica el ledger y la vista de resultado, nunca un slice.
   const safeText=redactSecrets(r.text);
+  addExecutionEvent(runId,"delegate","handoff-observed",safeText,agent.id);
+  addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"claude",agent:agentId,model:agent.modelId,sessionId:r.sessionId,mode:"contract-test",usage:{input:i,output:o},usageKnown:true,budgetTokens:budget}));
+  assertHandoffBody(safeText,handoffIdContract);
   const done=db.prepare("UPDATE execution_agents SET status='succeeded',session_id=?,finished_at=? WHERE id=? AND status='running' AND EXISTS (SELECT 1 FROM execution_runs WHERE id=? AND status IN ('queued','running','waiting'))").run(r.sessionId,new Date().toISOString(),agent.id,runId);
   if(Number(done.changes)!==1)throw Error("Claude: ronda cerrada durante ejecución.");
   addExecutionEvent(runId,"delegate","delegation-executed","Claude contract-test; agente="+agentId+" modelo="+agent.modelId);
-  addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"claude",agent:agentId,model:agent.modelId,sessionId:r.sessionId,mode:"contract-test",usage:{input:i,output:o},usageKnown:true,budgetTokens:budget}));
-  addExecutionEvent(runId,"delegate","handoff-observed",safeText,agent.id);
   const handoffRecorded=recordRuntimeHandoff(runId,agent.id,agentId,"claude",agent.modelId,agent.modelId,String(r.sessionId),startedAt,new Date().toISOString(),safeText,handoffIdContract);
   const resultView=boundedInlineResultView(recoverHandoffOriginal(handoffRecorded.record).content);
   return {runId,agentId,engine:"claude",modelId:agent.modelId,handoffId:handoffRecorded.handoffId,sessionId:r.sessionId,mode:"contract-test",usage:{input:i,output:o},usageKnown:true,resultText:resultView.text,...inlineResultFlags(resultView),provenance:"observed",productionCertified:false,handoffIntegrity:{sha256:handoffRecorded.record.sha256,sourceSha256:handoffRecorded.record.sourceSha256,contentLength:handoffRecorded.record.contentLength,sourceLength:handoffRecorded.record.sourceLength,sourceStoredFully:handoffRecorded.record.sourceStoredFully,viewTruncated:handoffRecorded.record.truncated,chunks:handoffRecorded.record.sourceChunkCount,recoveryTool:"get_handoff"},...(contractComposition.optimization?{optimization:contractComposition.optimization}:{})};
@@ -447,11 +448,12 @@ async function runClaudeReal(runId:string,agentId:string,args:Record<string,unkn
   if(i+o>budget)throw Error("Claude real: presupuesto efectivo excedido.");
   // Texto completo redactado antes de persistir/devolver; sin slice silencioso.
   const safeText=redactSecrets(r.text);
+  addExecutionEvent(runId,"delegate","handoff-observed",safeText,agent.id);
+  addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"claude",agent:agentId,model:effectiveModelId,requestedModel:agent.modelId,observedModel:r.observedModelId,observedModels:observedIds,sessionId:r.sessionId,mode:"real",gateway:true,credentialPrefix,usage:{input:i,output:o},cacheReadTokens:gwUsage.cacheReadTokens,cacheCreationTokens:gwUsage.cacheCreationTokens,usageKnown:true,usageSource:"gateway-reservations",budgetTokens:budget,toolsUsed:r.toolsUsed}));
+  assertHandoffBody(safeText,handoffIdClaude);
   const done=db.prepare("UPDATE execution_agents SET status='succeeded',session_id=?,finished_at=? WHERE id=? AND status='running' AND EXISTS (SELECT 1 FROM execution_runs WHERE id=? AND status IN ('queued','running','waiting'))").run(r.sessionId,new Date().toISOString(),agent.id,runId);
   if(Number(done.changes)!==1)throw Error("Claude real: ronda cerrada durante ejecución.");
   addExecutionEvent(runId,"delegate","delegation-executed","Claude real vía gateway FAMR; agente="+agentId+" modelo solicitado="+agent.modelId+(effectiveModelId!==agent.modelId?" efectivo="+effectiveModelId:"")+" credencial="+credentialPrefix);
-  addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"claude",agent:agentId,model:effectiveModelId,requestedModel:agent.modelId,observedModel:r.observedModelId,observedModels:observedIds,sessionId:r.sessionId,mode:"real",gateway:true,credentialPrefix,usage:{input:i,output:o},cacheReadTokens:gwUsage.cacheReadTokens,cacheCreationTokens:gwUsage.cacheCreationTokens,usageKnown:true,usageSource:"gateway-reservations",budgetTokens:budget,toolsUsed:r.toolsUsed}));
-  addExecutionEvent(runId,"delegate","handoff-observed",safeText,agent.id);
   const handoffRecorded=recordRuntimeHandoff(runId,agent.id,agentId,"claude",agent.modelId,effectiveModelId,String(r.sessionId),startedAt,new Date().toISOString(),safeText,handoffIdClaude);
   const resultView=boundedInlineResultView(recoverHandoffOriginal(handoffRecorded.record).content);
   return {runId,agentId,engine:"claude",modelId:agent.modelId,effectiveModelId,handoffId:handoffRecorded.handoffId,observedModelId:r.observedModelId,observedModelIds:observedIds,sessionId:r.sessionId,mode:"real",mcpServersAttached:attachContext7?["context7"]:[],usage:{input:i,output:o},cacheReadTokens:gwUsage.cacheReadTokens,cacheCreationTokens:gwUsage.cacheCreationTokens,usageKnown:true,resultText:resultView.text,...inlineResultFlags(resultView),provenance:"runtime",productionCertified:false,handoffIntegrity:{sha256:handoffRecorded.record.sha256,sourceSha256:handoffRecorded.record.sourceSha256,contentLength:handoffRecorded.record.contentLength,sourceLength:handoffRecorded.record.sourceLength,sourceStoredFully:handoffRecorded.record.sourceStoredFully,viewTruncated:handoffRecorded.record.truncated,chunks:handoffRecorded.record.sourceChunkCount,recoveryTool:"get_handoff"},note:"Ejecución real contra el gateway FAMR local con credencial efímera por invocación (presupuesto efectivo y modelos autorizados vinculados a la credencial); consumo reconciliado contra las reservas del gateway. Certificación productiva independiente pendiente.",...(realComposition.optimization?{optimization:realComposition.optimization}:{}),...(providerAvailability?{providerAvailability}:{})};
@@ -479,6 +481,12 @@ interface RecordedRuntimeHandoff {
   toAgentId: string;
   toAgentRunId: string;
   terminalRecipient: boolean;
+}
+function assertHandoffBody(text:string,handoffId:string):void{
+ // Reject identifier-only/format-only results, including repeated IDs. This
+ // is a structural gate, not a semantic proof of technical correctness.
+ const body=text.split(handoffId).join("").replace(/HANDOFF-[A-Z0-9]+-[0-9A-F]{8}/gi,"").replace(/HANDOFF-ID\s*:?/gi,"").replace(/^\s*```[\w-]*\s*$/gm,"");
+ if(!/[\p{L}\p{N}]/u.test(body))throw Error("HANDOFF_EMPTY_BODY: el especialista no entregó contenido más allá del identificador.");
 }
 function recordRuntimeHandoff(runId:string,executionId:string,agentId:string,engine:"claude"|"opencode",requestedModel:string,effectiveModelId:string,sessionId:string,startedAt:string,finishedAt:string,text:string,handoffId:string):RecordedRuntimeHandoff{
  try{
@@ -586,6 +594,10 @@ async function call(name:unknown,a:unknown){
   // posteriores de preferencias no alteran la identidad histórica. El motor
   // Claude entra en su ruta de contrato separada; la externa sigue cerrada.
   const snapshotModelId=rosterAgent.modelId;
+  // Explicit project choice precedes the global provider chain; every candidate still passes FAMR.
+  const config=snapshot.run.configurationSnapshot as {projectProfileModels?:Record<string,string>;projectProfileApplied?:Array<{agentId:string;toModelId:string}>}|null;
+  const explicitProfileModel=config?.projectProfileModels?.[agentId]===snapshotModelId||config?.projectProfileApplied?.some(a=>a.agentId===agentId&&a.toModelId===snapshotModelId);
+  const candidateOrder=explicitProfileModel?"seed-first":"group";
   let modelId=snapshotModelId;
   // P0: naturaleza de la tarea declarada por el coordinador (opcional).
   // requiresEdit/taskNature=write exigen capacidad de edición verificada
@@ -761,14 +773,14 @@ async function call(name:unknown,a:unknown){
   if(isNativeAdaptiveOptimizationEnabled()){
    try{
     const authorizedPreview:string[]=[];
-    for(const cand of listFamrCandidates(famrDbPath,agentId,"opencode",snapshotModelId)){
+    for(const cand of listFamrCandidates(famrDbPath,agentId,"opencode",snapshotModelId,candidateOrder)){
      const g=routerGuard({dbPath:famrDbPath,threadId:runId,agentId,engine:"opencode",exactModelId:cand,provenance:"delegate-availability-preview",record:false,requireTools:true});
      if(g.allowed&&!g.legacy&&g.hasPref)authorizedPreview.push(cand);
     }
     providerAvailability=evaluateDelegationProviderAvailability({dbPath:famrDbPath,requiredModel:snapshotModelId,authorizedModels:authorizedPreview.length?authorizedPreview:undefined});
     if(providerAvailability.veto){
      availabilityExcluded.add(snapshotModelId);
-     for(const cand of listFamrCandidates(famrDbPath,agentId,"opencode",snapshotModelId)){
+     for(const cand of listFamrCandidates(famrDbPath,agentId,"opencode",snapshotModelId,candidateOrder)){
       if(cand!==snapshotModelId&&evaluateDelegationProviderAvailability({dbPath:famrDbPath,requiredModel:cand,authorizedModels:[cand]}).veto)availabilityExcluded.add(cand);
      }
     }
@@ -781,7 +793,7 @@ async function call(name:unknown,a:unknown){
     }
    }catch(e){emitProviderAvailability(runId,{engine:"opencode",agentId,model:snapshotModelId,advisory:true,error:("Error: "+String(e)).slice(0,200)});}
   }
-  const candidates=listFamrCandidates(famrDbPath,agentId,"opencode",snapshotModelId).filter(c=>!availabilityExcluded.has(c));
+  const candidates=listFamrCandidates(famrDbPath,agentId,"opencode",snapshotModelId,candidateOrder).filter(c=>!availabilityExcluded.has(c));
   let guardDecisionId:number|null=null;
   let chosenIdx=-1;
   {
@@ -988,8 +1000,6 @@ async function call(name:unknown,a:unknown){
      return {runId,agentId,engine:"opencode",modelId,sessionId,budgetExceeded:true,usage,provenance:"runtime",note:"El turno se completó pero excedió el tope autorizado; el agente queda failed y el exceso queda registrado."};
     }
    }
-   updateExecutionAgent(executionId,{sessionId,status:"succeeded",startedAt,finishedAt:new Date().toISOString()});
-   addExecutionEvent(runId,"delegate","delegation-executed","Ejecución "+(engineMode==="real"?"real (productiva)":engineMode==="contract-test"?"contract-test (binario de contrato)":"controlada")+" completada (provenance runtime): engine=opencode agent="+agentId+" model="+modelId+" session="+sessionId);
    // Telemetría estructurada: evento dedicado cuyo mensaje ES JSON puro
    // (sin regex sobre texto libre para extraer métricas).
    addExecutionEvent(runId,"delegate","usage-tokens",JSON.stringify({engine:"opencode",agent:agentId,model:modelId,sessionId,mode:engineMode==="real"?"real":engineMode==="contract-test"?"contract-test":"observed-controlled",...(engineMode!=="controlled"?{budgetTokens:realBudgetTokens}:{}),usage:usage??null,usageKnown:usageKnownBoth,...(telemetry?{cacheReadTokens:telemetry.cacheReadTokens,cacheWriteTokens:telemetry.cacheWriteTokens,reasoningTokens:telemetry.reasoningTokens,usageSource:telemetry.source,messagesCounted:telemetry.messagesCounted,costUsd:telemetry.costUsd}:{}),...(usage===null||!usageKnownBoth?{unknown:true}:{}),...(tSpawn?{timings:{startupMs:tReady-tSpawn,sessionMs:tSession-tReady,inferenceMs:tIdleDone-tPrompt,validationMs:tValidated-tIdleDone,totalMs:tValidated-tSpawn}}:{}),toolTelemetry:toolTelemetry,toolCalls:toolCounts,repeatedToolCalls,...(cycleDetection?{cycleSignal:{status:cycleDetection.status,signalsCount:cycleDetection.signals.length,repeatedWithProgressCount:cycleDetection.repeatedWithProgress.length,unknownKeysCount:cycleDetection.unknownReasons.length,advisory:true}}:{})}));
@@ -998,8 +1008,11 @@ async function call(name:unknown,a:unknown){
    // handoff conserva el original íntegro (verificable con get_handoff).
    const observedSafeText=redactSecrets(finalText);
    addExecutionEvent(runId,"delegate","handoff-observed",observedSafeText,executionId);
-   const handoffRecorded=recordRuntimeHandoff(runId,executionId,agentId,"opencode",snapshotModelId,modelId,sessionId,startedAt,new Date().toISOString(),observedSafeText,handoffId);
    if(guardDecisionId!=null)routerSettle(famrDbPath,guardDecisionId,normalizedUsage);
+   assertHandoffBody(observedSafeText,handoffId);
+   addExecutionEvent(runId,"delegate","delegation-executed","Ejecución "+(engineMode==="real"?"real (productiva)":engineMode==="contract-test"?"contract-test (binario de contrato)":"controlada")+" completada (provenance runtime): engine=opencode agent="+agentId+" model="+modelId+" session="+sessionId);
+   updateExecutionAgent(executionId,{sessionId,status:"succeeded",startedAt,finishedAt:new Date().toISOString()});
+   const handoffRecorded=recordRuntimeHandoff(runId,executionId,agentId,"opencode",snapshotModelId,modelId,sessionId,startedAt,new Date().toISOString(),observedSafeText,handoffId);
    const resultView=boundedInlineResultView(recoverHandoffOriginal(handoffRecorded.record).content);
    return {runId,agentId,engine:"opencode",modelId,sessionId,handoffId:handoffRecorded.handoffId,mode:engineMode,usage,usageKnown:usageKnownBoth,budgetTokens:engineMode!=="controlled"?realBudgetTokens:undefined,provenance:"observed",resultText:resultView.text,...inlineResultFlags(resultView),handoffIntegrity:{sha256:handoffRecorded.record.sha256,sourceSha256:handoffRecorded.record.sourceSha256,contentLength:handoffRecorded.record.contentLength,sourceLength:handoffRecorded.record.sourceLength,sourceStoredFully:handoffRecorded.record.sourceStoredFully,viewTruncated:handoffRecorded.record.truncated,chunks:handoffRecorded.record.sourceChunkCount,recoveryTool:"get_handoff"},note:"Salida observada por el runtime vía HTTP del proceso "+(engineMode==="real"?"real (productivo)":"controlado")+"; identidad auténtica de sesión persistida; no es certificación humana. La vista resultText es acotada (marcador explícito) cuando el informe supera el límite inline; el original íntegro y verificable se recupera con get_handoff.",...(promptComposition.optimization?{optimization:promptComposition.optimization}:{}),...(providerAvailability?{providerAvailability}:{}),...(cycleDetection?{cycleSignal:{status:cycleDetection.status,signalsCount:cycleDetection.signals.length,repeatedWithProgressCount:cycleDetection.repeatedWithProgress.length,unknownKeysCount:cycleDetection.unknownReasons.length,advisory:true}}:{})};
   }catch(error){

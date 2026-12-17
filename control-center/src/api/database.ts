@@ -603,6 +603,8 @@ export type ExecutionAgentStatus = ExecutionStatus | "skipped";
 export type ExecutionDecisionStatus = "pending" | "responding" | "approved" | "rejected" | "answered" | "orphaned";
 
 export interface ExecutionConfigurationSnapshot {
+  /** Explicit per-project choices captured at round creation. */
+  projectProfileModels?: Record<string, string>;
   directMode?: { engine: EngineId; modelId: string };
   capturedAt: string;
   auditorScope?: string;

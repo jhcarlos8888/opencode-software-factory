@@ -261,7 +261,7 @@ async function call(name:unknown,a:unknown){
   const instructions="instructions"in args?redactSecrets(text(args.instructions,MAX_INSTRUCTIONS)):redactSecrets(snapshot.thread.objective);
   const runId=randomUUID();
   const roundNumber=snapshot.rounds.length+1;
-  const configurationSnapshot={version:1,source:overlay.applied.length?"agent_assignments+project_profile":"agent_assignments",projectProfile:overlay.profile,projectProfileApplied:overlay.applied,resolvedAt:new Date().toISOString(),assignments:resolved.map(r=>({agentId:r.agentId,engine:r.engine,modelId:r.modelId,permissionProfile:r.permissionProfile,assignmentPermissionProfile:r.assignmentPermissionProfile}))};
+  const configurationSnapshot={version:1,source:overlay.applied.length?"agent_assignments+project_profile":"agent_assignments",projectProfile:overlay.profile,projectProfileApplied:overlay.applied,projectProfileModels:Object.fromEntries(resolved.filter(r=>overlay.templateAssignments[r.agentId]===r.modelId).map(r=>[r.agentId,r.modelId])),resolvedAt:new Date().toISOString(),assignments:resolved.map(r=>({agentId:r.agentId,engine:r.engine,modelId:r.modelId,permissionProfile:r.permissionProfile,assignmentPermissionProfile:r.assignmentPermissionProfile}))};
   createExecutionRecords(
    {id:runId,threadId,roundNumber,configurationSnapshot,continuityContext:"",projectPath,instructions,status:"running",startedAt:new Date().toISOString()},
    resolved.map(r=>({id:randomUUID(),agentId:r.agentId,engine:r.engine,modelId:r.modelId,permissionProfile:r.permissionProfile,status:"queued" as const}))
