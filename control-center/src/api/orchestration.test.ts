@@ -6,6 +6,8 @@ import {
 import assert from "node:assert/strict";
 import {
   buildApprovalAuditSummary, buildExecutionSummary, collectTechnicalDeliverables, formatRoundSummaryMessage, createHandoffDescriptor, createHandoffId,
+  recoverHandoffOriginal,
+  MAX_HANDOFF_OUTPUT_CHARS, MAX_HANDOFF_STORED_CHARS,
   selectDeliverableHandoffSources,
   extractCanonicalOpenCodeAssistantText, extractClaudeFinalText, formatApprovalAuditContext,
   hasConcurrentCrossEngineRun, hasHandoffIdAtStart, prepareHandoffOutput, selectOpenCodeHandoffReport, type SummaryAgent
@@ -960,4 +962,153 @@ test("planned skips are not failures and invalid reports cannot be published as 
   const broken = buildExecutionSummary({ instructions: "Consulta", agents, results: [{ ...result, handoffOutput: { ...handoffOutput, sha256: "0".repeat(64) } }], plannedAgentIds: ["architect"] });
   assert.equal(broken.answer, undefined);
   assert.equal(broken.deliveryStatus, "partial");
+});
+
+// RC8: integridad de handoffs y recuperación del original completo.
+
+test("RC8: a report above the inline limit stores the full original in chunks and stays recoverable", () => {
+  const id = "HANDOFF-ARCHITECT-12345678";
+  const body = id + "\n" + "detalle técnico conservado íntegro. ".repeat(2000);
+  const prepared = prepareHandoffOutput(body, id);
+  assert.equal(prepared.truncated, true);
+  assert.ok(body.length > MAX_HANDOFF_OUTPUT_CHARS);
+  assert.ok(body.length <= MAX_HANDOFF_STORED_CHARS);
+  assert.ok(prepared.content.length <= MAX_HANDOFF_OUTPUT_CHARS);
+  assert.ok(prepared.content.includes("HANDOFF INCOMPLETO"));
+  assert.equal(prepared.sourceStoredFully, true);
+  assert.ok(prepared.sourceSha256);
+  assert.match(prepared.sourceSha256 ?? "", /^[a-f0-9]{64}$/);
+  const expectedChunks = Math.ceil(body.length / 12000);
+  assert.equal(prepared.sourceChunkCount, expectedChunks);
+  assert.ok((prepared.contentChunks?.length ?? 0) === expectedChunks);
+  assert.equal(prepared.contentChunks?.join(""), body);
+  const recovered = recoverHandoffOriginal(prepared);
+  assert.equal(recovered.content, body);
+  assert.equal(recovered.sha256, prepared.sourceSha256);
+  assert.equal(recovered.length, body.length);
+  assert.equal(recovered.byteLength, Buffer.byteLength(body, "utf8"));
+  assert.equal(recovered.viewTruncated, true);
+  assert.equal(recovered.storedFully, true);
+  assert.equal(recovered.chunkCount, expectedChunks);
+  // El sha256 de la vista inline sigue siendo el de `content` (compatibilidad).
+  assert.equal(recovered.contentSha256, prepared.sha256);
+  assert.equal(recovered.inlineContentLength, prepared.contentLength);
+  const descriptor = createHandoffDescriptor({
+    agentRunId: "source-run", agentId: "architect", engine: "claude", modelId: "deepseek-v4.1-flash",
+    sessionId: "session-claude", status: "succeeded", startedAt: null, finishedAt: null, handoffId: id,
+    output: prepared.content, handoffOutput: prepared
+  }, "implementer", "target-run", "opencode");
+  assert.equal(descriptor.originalIntegrityVerified, true);
+  assert.equal(descriptor.sourceStoredFully, true);
+  assert.equal(descriptor.sourceChunkCount, expectedChunks);
+  assert.equal(descriptor.sourceSha256, prepared.sourceSha256);
+});
+
+test("RC8: the critical tail of the original survives both the bounded view and recovery", () => {
+  const id = "HANDOFF-TESTER-12345678";
+  const critical = "DATO_CRITICO_FINAL_9f3a_rc8";
+  const body = id + "\n" + "relleno determinista. ".repeat(5000) + "\n" + critical;
+  const prepared = prepareHandoffOutput(body, id);
+  assert.equal(prepared.truncated, true);
+  assert.ok(prepared.content.endsWith(critical));
+  const recovered = recoverHandoffOriginal(prepared);
+  assert.equal(recovered.content, body);
+  assert.ok(recovered.content.endsWith(critical));
+});
+
+test("RC8: an original above the safe stored limit is rejected with an explicit RangeError", () => {
+  const id = "HANDOFF-BUILD-12345678";
+  const oversized = id + "\n" + "x".repeat(MAX_HANDOFF_STORED_CHARS + 1);
+  assert.throws(
+    () => prepareHandoffOutput(oversized, id),
+    (error: unknown) => {
+      assert.ok(error instanceof RangeError);
+      assert.ok(String(error).includes("MAX_HANDOFF_STORED_CHARS"));
+      assert.ok(String(error).includes(String(MAX_HANDOFF_STORED_CHARS)));
+      return true;
+    }
+  );
+});
+
+test("RC8: recoverHandoffOriginal fails closed on corrupted, missing chunks or legacy truncated records", () => {
+  const id = "HANDOFF-IMPL-12345678";
+  const body = id + "\n" + "dato estable. ".repeat(6000);
+  const prepared = prepareHandoffOutput(body, id);
+  assert.equal(prepared.truncated, true);
+  const chunks = prepared.contentChunks ?? [];
+  assert.ok(chunks.length > 1);
+
+  // Chunk alterado con la MISMA longitud: la verificación sha256 falla.
+  const sameLengthCorrupt = chunks.map((chunk, index) => index === 1 ? "0".repeat(chunk.length) : chunk);
+  assert.throws(
+    () => recoverHandoffOriginal({ ...prepared, contentChunks: sameLengthCorrupt }),
+    /sha256|sourceSha256|corruptos/i
+  );
+  // Chunk alterado con longitud distinta: la verificación de longitud falla.
+  const shortCorrupt = chunks.map((chunk, index) => index === 1 ? "corrupto" : chunk);
+  assert.throws(
+    () => recoverHandoffOriginal({ ...prepared, contentChunks: shortCorrupt }),
+    /sourceLength|sha256|corruptos/i
+  );
+  // Trozos ausentes.
+  assert.throws(() => recoverHandoffOriginal({ ...prepared, contentChunks: undefined }), /recuperable|contentChunks/i);
+  // Registro truncado declarado sin almacenamiento íntegro.
+  assert.throws(
+    () => recoverHandoffOriginal({ ...prepared, sourceStoredFully: false }),
+    /sourceStoredFully=false/
+  );
+  // Registro legacy truncado sin chunks ni sourceSha256.
+  const legacyTruncated = {
+    content: prepared.content,
+    sha256: prepared.sha256,
+    contentLength: prepared.contentLength,
+    sourceLength: prepared.sourceLength,
+    truncated: true,
+    sourceIdentityVerified: true
+  };
+  assert.throws(() => recoverHandoffOriginal(legacyTruncated), /recuperable|contentChunks|legacy/i);
+});
+
+test("RC8: a legacy truncated descriptor without chunks marks the original as not verified", () => {
+  const id = "HANDOFF-ARCHITECT-12345678";
+  const prepared = prepareHandoffOutput(id + "\n" + "dato. ".repeat(2000), id, 5000);
+  assert.equal(prepared.truncated, true);
+  // Simula un registro persistido por una versión anterior (sin campos de
+  // recuperación): la vista sigue verificable, el original no.
+  const legacy = {
+    content: prepared.content,
+    sha256: prepared.sha256,
+    contentLength: prepared.contentLength,
+    sourceLength: prepared.sourceLength,
+    truncated: true,
+    sourceIdentityVerified: true
+  };
+  const descriptor = createHandoffDescriptor({
+    agentRunId: "source-run", agentId: "architect", engine: "claude", modelId: "test",
+    sessionId: "s", status: "succeeded", startedAt: null, finishedAt: null, handoffId: id,
+    output: legacy.content, handoffOutput: legacy
+  }, "implementer", "target-run", "opencode");
+  assert.equal(descriptor.contentTruncated, true);
+  assert.equal(descriptor.originalIntegrityVerified, false);
+  assert.equal(descriptor.sourceStoredFully, false);
+  assert.throws(() => recoverHandoffOriginal(legacy));
+});
+
+test("RC8: recoverHandoffOriginal verifies a complete record and rejects a tampered one", () => {
+  const id = "HANDOFF-REVIEWER-12345678";
+  const body = id + "\nInforme completo y verificado.";
+  const prepared = prepareHandoffOutput(body, id);
+  const recovered = recoverHandoffOriginal(prepared);
+  assert.equal(recovered.content, body);
+  assert.equal(recovered.viewTruncated, false);
+  assert.equal(recovered.storedFully, true);
+  assert.equal(recovered.sha256, prepared.sourceSha256);
+  assert.throws(
+    () => recoverHandoffOriginal({ ...prepared, sha256: "0".repeat(64) }),
+    /sha256|alterado/i
+  );
+  assert.throws(
+    () => recoverHandoffOriginal({ ...prepared, sourceLength: prepared.sourceLength + 1 }),
+    /sourceLength/
+  );
 });

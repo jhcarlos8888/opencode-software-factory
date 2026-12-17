@@ -1,4 +1,4 @@
-import hashlib,json,os,pathlib,sqlite3,subprocess,sys,tempfile,time,unittest
+import hashlib,json,os,pathlib,sqlite3,subprocess,sys,tempfile,time,unittest,datetime
 ROOT=pathlib.Path(__file__).resolve().parent
 PLUGIN=ROOT/"dist/factory"
 def rpc(script,requests,cwd,env=None):
@@ -27,6 +27,35 @@ def seed_assignments(d,agents=("architect","build","implementer","reviewer","tes
     for agent in agents:
         db.execute("INSERT OR REPLACE INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES (?,'opencode','opencode-go/deepseek-v4.1-flash','read-only','manual',1,datetime('now'))",(agent,))
     db.commit(); db.close()
+
+def get_handoff_pages(cwd,env,runId,handoffId=None,agentId=None,maxChars=12000):
+    """Pagina get_handoff (una llamada rpc por página, maxChars alto) y devuelve
+    (metadatos del original, concatenación exacta de las páginas, páginas).
+    Falla con AssertionError si alguna página es incoherente o si una página
+    parcial se presenta como completa."""
+    pages=[];offset=0;original=None
+    while True:
+        args={"runId":runId,"offset":offset,"maxChars":maxChars}
+        if handoffId is not None:args["handoffId"]=handoffId
+        if agentId is not None:args["agentId"]=agentId
+        r=rpc("ledger.mjs",[tool(1,"get_handoff",args)],cwd,env)[0]
+        if r["result"].get("isError"):
+            raise AssertionError("get_handoff falló: "+r["result"]["content"][0]["text"])
+        payload=body(r)
+        if original is None:original=payload["original"]
+        page=payload["page"]
+        if page["offset"]!=offset:raise AssertionError("offset de página incoherente")
+        if len(payload["content"].encode("utf-16-le"))//2!=page["returnedLength"]:raise AssertionError("longitud de página incoherente")
+        if hashlib.sha256(payload["content"].encode()).hexdigest()!=page["sha256"]:raise AssertionError("sha256 de página incoherente")
+        if page["hasMore"]:
+            if page["nextOffset"] is None:raise AssertionError("hasMore sin nextOffset")
+            if page["completePage"]:raise AssertionError("página parcial presentada como completa")
+        else:
+            if page["nextOffset"] is not None:raise AssertionError("página final con nextOffset")
+        pages.append(payload)
+        if not page["hasMore"]:break
+        offset=page["nextOffset"]
+    return original,"".join(p["content"] for p in pages),pages
 
 class Pilot(unittest.TestCase):
     def test_inventory(self):
@@ -96,7 +125,7 @@ class Pilot(unittest.TestCase):
                 tool(4,"create_task",{"objective":"Objetivo de prueba con password=hunter2secretvalue dentro"}),
                 tool(5,"create_task",{"objective":"x","projectPath":"no/existe/dir"}),
                 tool(6,"execute",{})],ROOT,env)
-            self.assertEqual({t["name"] for t in first[1]["result"]["tools"]},{"ledger_status","create_task","get_task","list_threads","record_specialist_report","record_evidence","start_run","get_run","record_run_evidence","cancel_run","finish_run","recover_state","record_handoff","verify_integrity","get_usage","list_grants","get_model_config"})
+            self.assertEqual({t["name"] for t in first[1]["result"]["tools"]},{"ledger_status","create_task","get_task","list_threads","record_specialist_report","record_evidence","start_run","get_run","record_run_evidence","cancel_run","finish_run","recover_state","record_handoff","get_handoff","verify_integrity","get_usage","list_grants","get_model_config"})
             self.assertFalse(body(first[2])["authorizesExecution"])
             thread=body(first[3])
             self.assertIn("[REDACTED]",thread["thread"]["objective"])
@@ -234,8 +263,9 @@ class Pilot(unittest.TestCase):
                 tool(2,"prepare_delegation",{"runId":"no-existe","agentId":"architect","instructions":"x"}),
                 tool(3,"prepare_delegation",{"runId":rid,"agentId":"architect","instructions":"x","modelId":"otro-modelo"}),
                 tool(4,"prepare_delegation",{"runId":rid,"agentId":"architect","instructions":"Analiza el proyecto con password=hunter2secretvalue"}),
-                tool(5,"run_delegation",{"runId":rid,"agentId":"architect"}),
-                tool(6,"prepare_delegation",{"runId":rid,"agentId":"tester","instructions":"x"})],ROOT,env)
+                tool(5,"run_delegation",{"runId":rid,"agentId":"architect","instructions":"Analiza sin ejecutar"}),
+                tool(6,"prepare_delegation",{"runId":rid,"agentId":"tester","instructions":"x"}),
+                tool(7,"run_delegation",{"runId":rid,"agentId":"architect"})],ROOT,env)
             for i in (0,1,2): self.assertTrue(r[i]["result"]["isError"])
             prep=body(r[3])
             self.assertEqual(prep["engine"],"opencode"); self.assertEqual(prep["modelId"],"opencode-go/deepseek-v4.1-flash")
@@ -244,6 +274,7 @@ class Pilot(unittest.TestCase):
             self.assertTrue(prep["blocked"]); self.assertIn("presupuesto",prep["blocked"])
             blocked=body(r[4]); self.assertTrue(blocked["blocked"]); self.assertIn("presupuesto",blocked["reason"])
             self.assertTrue(r[5]["result"]["isError"])  # tester sin asignación opencode habilitada
+            self.assertTrue(r[6]["result"]["isError"])  # instructions es obligatorio antes de reservar
             # El bloqueo quedó registrado como evento del run (provenance runtime)
             run=rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,env)
             kinds={e["kind"] for e in body(run[0])["events"]}
@@ -583,6 +614,78 @@ class Pilot(unittest.TestCase):
             usage2=body(rpc("ledger.mjs",[tool(1,"get_usage",{"threadId":tid})],ROOT,env)[0])
             self.assertEqual(usage2["usageByMode"]["unknown"]["events"],1)
             self.assertEqual(usage2["usageByMode"]["unknown"]["budgetTokens"],100000)
+    def test_get_usage_tool_telemetry_status_mix(self):
+        # Defecto 5: eventos usage-tokens mezclados (uno con toolTelemetry
+        # complete y otro sin toolTelemetry) ⇒ status "partial" (antes la
+        # mezcla salía "complete" aunque la telemetría fuera parcial).
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,FACTORY_STATE_DIR=d)
+            tid=body(rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Telemetría mezclada get_usage"})],ROOT,env)[0])["threadId"]
+            seed_assignments(d,agents=("architect","reviewer"))
+            rid=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect","reviewer"]})],ROOT,env)[0])["runId"]
+            # Eventos sembrados con el MISMO esquema que escribe el runtime
+            # (addExecutionEvent: run_id, agent_run_id, created_at, area, kind,
+            # message) y el MISMO formato JSON del evento usage-tokens de
+            # delegate.mts; el segundo reproduce un evento de un runtime
+            # anterior a la telemetría complementaria (sin toolTelemetry).
+            complete=json.dumps({"engine":"opencode","agent":"architect","model":"opencode-go/deepseek-v4.1-flash","sessionId":"sess_mix_1","mode":"observed-controlled","usage":{"input":1000,"output":500},"usageKnown":True,"cacheReadTokens":80,"cacheWriteTokens":2,"reasoningTokens":10,"usageSource":"messages","messagesCounted":2,"costUsd":0,"toolTelemetry":{"telemetryStatus":"complete","totalCalls":1,"duplicates":0,"identities":{"build":["read"]},"calls":{"read":1},"unique_count":{"build:read":1},"repeat_count":{"build:read":0},"fingerprints":{"build:read":["0123456789abcdef"]},"progress":{"build:read":False},"missing_telemetry":{},"unknown":{"withoutIdentity":0,"withoutArgument":0,"withoutResult":0,"withoutFingerprint":0}},"toolCalls":{"read":1},"repeatedToolCalls":[]},sort_keys=True)
+            without=json.dumps({"engine":"opencode","agent":"reviewer","model":"opencode-go/deepseek-v4.1-flash","sessionId":"sess_mix_2","mode":"observed-controlled","usage":{"input":100,"output":50},"usageKnown":True,"usageSource":"messages","messagesCounted":1,"costUsd":0},sort_keys=True)
+            with _conn(os.path.join(d,"control-center","control-center.sqlite")) as conn:
+                for stamp,message in (("2026-01-01T00:00:00.000Z",complete),("2026-01-01T00:00:01.000Z",without)):
+                    conn.execute("INSERT INTO execution_events (run_id, agent_run_id, created_at, area, kind, message) VALUES (?,?,?,?,?,?)",(rid,None,stamp,"delegate","usage-tokens",message))
+            usage=body(rpc("ledger.mjs",[tool(1,"get_usage",{"threadId":tid})],ROOT,env)[0])
+            tt=usage["toolTelemetry"]
+            self.assertEqual(tt["events"],2)
+            self.assertEqual(tt["eventsWithTelemetry"],1)
+            self.assertGreaterEqual(tt["eventsWithoutTelemetry"],1)
+            self.assertEqual(tt["status"],"partial")
+    def test_get_usage_tool_telemetry_status_variants(self):
+        # Endurecimiento del agregado (contrato conservado): UN evento
+        # usage-tokens con telemetryStatus partial/empty/inválido/ausente ⇒
+        # status "partial"; todos los eventos con telemetría "complete" ⇒
+        # "complete". Los eventos se siembran con el mismo esquema del runtime
+        # (addExecutionEvent) y el mismo JSON de delegate.mts; el ledger de
+        # prueba es el dist del fixture (no se toca la BD canónica).
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,FACTORY_STATE_DIR=d)
+            dbpath=os.path.join(d,"control-center","control-center.sqlite")
+            def seed_event(runid,stamp,status):
+                tt={"totalCalls":1,"duplicates":0,"identities":{"build":["read"]},"calls":{"read":1},"unique_count":{"build:read":1},"repeat_count":{"build:read":0},"fingerprints":{"build:read":["0123456789abcdef"]},"progress":{"build:read":False},"missing_telemetry":{},"unknown":{"withoutIdentity":0,"withoutArgument":0,"withoutResult":0,"withoutFingerprint":0}}
+                if status is not None:
+                    tt["telemetryStatus"]=status  # None ⇒ campo AUSENTE (inválido)
+                message=json.dumps({"engine":"opencode","agent":"architect","model":"opencode-go/deepseek-v4.1-flash","sessionId":"sess_variants_"+stamp[-8:-5],"mode":"observed-controlled","usage":{"input":100,"output":50},"usageKnown":True,"cacheReadTokens":0,"cacheWriteTokens":0,"reasoningTokens":0,"usageSource":"messages","messagesCounted":1,"costUsd":0,"toolTelemetry":tt,"toolCalls":{"read":1},"repeatedToolCalls":[]},sort_keys=True)
+                with _conn(dbpath) as conn:
+                    conn.execute("INSERT INTO execution_events (run_id, agent_run_id, created_at, area, kind, message) VALUES (?,?,?,?,?,?)",(runid,None,stamp,"delegate","usage-tokens",message))
+            # Hilo A: un único evento partial en un hilo limpio ⇒ partial.
+            tid_a=body(rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Variante partial"})],ROOT,env)[0])["threadId"]
+            seed_assignments(d,agents=("architect","reviewer"))
+            rid_a=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid_a,"roster":["architect","reviewer"]})],ROOT,env)[0])["runId"]
+            seed_event(rid_a,"2026-01-01T00:00:00.000Z","partial")
+            self.assertEqual(body(rpc("ledger.mjs",[tool(1,"get_usage",{"threadId":tid_a})],ROOT,env)[0])["toolTelemetry"]["status"],"partial")
+            # Hilo B: un único evento empty ⇒ partial (jamás complete).
+            tid_b=body(rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Variante empty"})],ROOT,env)[0])["threadId"]
+            rid_b=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid_b,"roster":["architect","reviewer"]})],ROOT,env)[0])["runId"]
+            seed_event(rid_b,"2026-01-01T00:01:00.000Z","empty")
+            self.assertEqual(body(rpc("ledger.mjs",[tool(1,"get_usage",{"threadId":tid_b})],ROOT,env)[0])["toolTelemetry"]["status"],"partial")
+            # Hilo C: un único evento con status inválido ⇒ partial.
+            tid_c=body(rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Variante invalida"})],ROOT,env)[0])["threadId"]
+            rid_c=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid_c,"roster":["architect","reviewer"]})],ROOT,env)[0])["runId"]
+            seed_event(rid_c,"2026-01-01T00:02:00.000Z","bogus-status")
+            self.assertEqual(body(rpc("ledger.mjs",[tool(1,"get_usage",{"threadId":tid_c})],ROOT,env)[0])["toolTelemetry"]["status"],"partial")
+            # Hilo D: un único evento con toolTelemetry sin telemetryStatus (campo ausente) ⇒ partial.
+            tid_d=body(rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Variante sin status"})],ROOT,env)[0])["threadId"]
+            rid_d=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid_d,"roster":["architect","reviewer"]})],ROOT,env)[0])["runId"]
+            seed_event(rid_d,"2026-01-01T00:03:00.000Z",None)
+            self.assertEqual(body(rpc("ledger.mjs",[tool(1,"get_usage",{"threadId":tid_d})],ROOT,env)[0])["toolTelemetry"]["status"],"partial")
+            # Hilo E: TODOS los eventos con telemetría complete ⇒ complete.
+            tid_e=body(rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Variante completa"})],ROOT,env)[0])["threadId"]
+            rid_e=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid_e,"roster":["architect","reviewer"]})],ROOT,env)[0])["runId"]
+            seed_event(rid_e,"2026-01-01T00:04:00.000Z","complete")
+            seed_event(rid_e,"2026-01-01T00:04:01.000Z","complete")
+            usage=body(rpc("ledger.mjs",[tool(1,"get_usage",{"threadId":tid_e})],ROOT,env)[0])
+            tte=usage["toolTelemetry"]
+            self.assertEqual(tte["status"],"complete")
+            self.assertEqual(tte["events"],2); self.assertEqual(tte["eventsWithTelemetry"],2); self.assertEqual(tte["eventsWithoutTelemetry"],0)
     def test_orchestrated_flow(self):
         # F4 funcional: el roster del planificador determinista alimenta una ronda
         # REAL del ledger con delegaciones ejecutadas y cierre verificable.
@@ -1860,6 +1963,224 @@ class Pilot(unittest.TestCase):
             r=fc("recover",str(state)); self.assertEqual(r.returncode,0,r.stdout+r.stderr)
             r=fc("gateway","stop",str(state)); self.assertEqual(r.returncode,0,r.stdout+r.stderr)
             self.assertFalse((state/"gateway.pid").exists())
+    # --- Doctor LM Studio: 4 ejes independientes (Misión IV §4) --------------
+    # Todos usan estados TEMPORALES aislados y URL de servidor configurable
+    # (FACTORY_DOCTOR_LMSTUDIO_URL); jamás la BD canónica.
+    def _doctor_lmstudio_setup(self, d):
+        state=pathlib.Path(d,"state")
+        script=str(ROOT.parent/"scripts/factory-claude.sh")
+        e=dict(os.environ)
+        for k in ("FACTORY_NATIVE_STATE_DIR","FACTORY_STATE_DIR","FACTORY_GATEWAY_STATE_DIR","FACTORY_DOCTOR_LMSTUDIO_URL","FACTORY_COORDINATOR_LMSTUDIO_URL"):
+            e.pop(k,None)
+        r=subprocess.run(["bash",script,"init",str(state)],capture_output=True,text=True,timeout=60,env=e,cwd=str(ROOT))
+        self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+        def doctor(url):
+            return subprocess.run(["bash",script,"doctor",str(state)],capture_output=True,text=True,timeout=60,env=dict(e,FACTORY_DOCTOR_LMSTUDIO_URL=url),cwd=str(ROOT))
+        # Un primer doctor (a puerto cerrado) materializa las tablas router_*:
+        # `init` NO las crea; las crea el router_status del propio doctor.
+        r0=doctor(self._doctor_closed_port())
+        self.assertEqual(r0.returncode,0,r0.stdout+r0.stderr)
+        return state,doctor
+    def _doctor_seed_lmstudio(self, db, enabled=1, models=()):
+        # Semilla del registro FAMR SOLO en la BD temporal del test.
+        now="2026-01-01T00:00:00"
+        with _conn(db) as c:
+            c.execute("INSERT OR REPLACE INTO router_providers (provider_id,harness,display_name,kind,privacy,connection_ref,enabled,notes,updated_at) VALUES ('lmstudio','claude','LM Studio','local','local','local:lmstudio-127-0-0-1-1234',?,NULL,?)",(enabled,now))
+            for (mid,status,elig,cooldown) in models:
+                c.execute("INSERT OR REPLACE INTO router_models (provider_id,model_id,exact_id,capabilities_json,eligibility_json,cost_class,status,cooldown_until,updated_at) VALUES ('lmstudio',?,?,?,?,?,?,?,?)",(mid,f"lmstudio/{mid}",json.dumps({"tools":True,"streaming":True}),json.dumps(elig) if elig is not None else None,"free",status,cooldown,now))
+    @staticmethod
+    def _doctor_http_stub():
+        import threading
+        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        class H(BaseHTTPRequestHandler):
+            def log_message(self,*a): pass
+            def do_GET(self):
+                b=json.dumps({"object":"list","data":[]}).encode()
+                self.send_response(200); self.send_header("content-type","application/json"); self.send_header("content-length",str(len(b))); self.end_headers(); self.wfile.write(b)
+        srv=ThreadingHTTPServer(("127.0.0.1",0),H)
+        threading.Thread(target=srv.serve_forever,daemon=True).start()
+        return srv
+    @staticmethod
+    def _doctor_closed_port():
+        import socket
+        s=socket.socket(); s.bind(("127.0.0.1",0)); port=s.getsockname()[1]; s.close()
+        return f"http://127.0.0.1:{port}/v1/models"
+    def test_doctor_lmstudio_full_operational_axes(self):
+        # a) servidor activo (stub HTTP) + b) proveedor habilitado + c) modelo
+        # activo + d) toolsVerified=true ⇒ los 4 ejes operativos, rc 0.
+        srv=self._doctor_http_stub()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                state,doctor=self._doctor_lmstudio_setup(d)
+                self._doctor_seed_lmstudio(state/"control-center/control-center.sqlite",enabled=1,models=[("qwen3-coder","active",{"toolsVerified":True,"priceVerifiedAt":"2026-01-01"},None)])
+                r=doctor(f"http://127.0.0.1:{srv.server_address[1]}/v1/models")
+                self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+                self.assertIn("SERVIDOR: ACTIVO",r.stdout)
+                self.assertIn("PROVEEDOR: HABILITADO",r.stdout)
+                self.assertIn("MODELOS: ELEGIBLE",r.stdout)
+                self.assertIn("HERRAMIENTAS: VERIFICADAS",r.stdout)
+                self.assertNotIn("ERROR de consulta",r.stdout)
+        finally:
+            srv.shutdown(); srv.server_close()
+    def test_doctor_lmstudio_provider_disabled_server_active(self):
+        # Servidor activo ≠ proveedor habilitado: ejes separados.
+        srv=self._doctor_http_stub()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                state,doctor=self._doctor_lmstudio_setup(d)
+                self._doctor_seed_lmstudio(state/"control-center/control-center.sqlite",enabled=0,models=[("qwen3-coder","active",{"toolsVerified":True},None)])
+                r=doctor(f"http://127.0.0.1:{srv.server_address[1]}/v1/models")
+                self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+                self.assertIn("SERVIDOR: ACTIVO",r.stdout)
+                self.assertIn("PROVEEDOR: DESHABILITADO",r.stdout)
+                self.assertNotIn("PROVEEDOR: HABILITADO",r.stdout)
+        finally:
+            srv.shutdown(); srv.server_close()
+    def test_doctor_lmstudio_server_inactive_provider_enabled(self):
+        # Puerto cerrado (sin servidor) con proveedor habilitado y verificado:
+        # el doctor distingue servidor inactivo de registro habilitado.
+        with tempfile.TemporaryDirectory() as d:
+            state,doctor=self._doctor_lmstudio_setup(d)
+            self._doctor_seed_lmstudio(state/"control-center/control-center.sqlite",enabled=1,models=[("qwen3-coder","active",{"toolsVerified":True},None)])
+            r=doctor(self._doctor_closed_port())
+            self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+            self.assertIn("SERVIDOR: INACTIVO",r.stdout)
+            self.assertIn("PROVEEDOR: HABILITADO",r.stdout)
+            self.assertIn("MODELOS: ELEGIBLE",r.stdout)
+            self.assertIn("HERRAMIENTAS: VERIFICADAS",r.stdout)
+    def test_doctor_lmstudio_tools_not_verified_and_absent(self):
+        # Modelo activo pero toolsVerified=false ⇒ herramientas NO verificadas
+        # (modelo no elegible para herramientas) aunque el proveedor esté habilitado.
+        srv=self._doctor_http_stub()
+        try:
+            url=f"http://127.0.0.1:{srv.server_address[1]}/v1/models"
+            with tempfile.TemporaryDirectory() as d:
+                state,doctor=self._doctor_lmstudio_setup(d)
+                db=state/"control-center/control-center.sqlite"
+                self._doctor_seed_lmstudio(db,enabled=1,models=[("qwen3-coder","active",{"toolsVerified":False},None)])
+                r=doctor(url)
+                self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+                self.assertIn("PROVEEDOR: HABILITADO",r.stdout)
+                self.assertIn("MODELOS: ELEGIBLE",r.stdout)
+                self.assertIn("HERRAMIENTAS: NO VERIFICADAS",r.stdout)
+                self.assertNotIn("HERRAMIENTAS: VERIFICADAS",r.stdout)
+                # Variante: clave toolsVerified ausente del eligibility_json.
+                self._doctor_seed_lmstudio(db,enabled=1,models=[("qwen3-coder","active",{"priceVerifiedAt":"2026-01-01"},None)])
+                r=doctor(url)
+                self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+                self.assertIn("HERRAMIENTAS: toolsVerified AUSENTE",r.stdout)
+        finally:
+            srv.shutdown(); srv.server_close()
+    def test_doctor_lmstudio_invalid_eligibility_json(self):
+        # eligibility_json corrupto: estado explícito de JSON inválido, sin crash.
+        srv=self._doctor_http_stub()
+        try:
+            url=f"http://127.0.0.1:{srv.server_address[1]}/v1/models"
+            with tempfile.TemporaryDirectory() as d:
+                state,doctor=self._doctor_lmstudio_setup(d)
+                db=state/"control-center/control-center.sqlite"
+                with _conn(db) as c:
+                    c.execute("INSERT OR REPLACE INTO router_providers (provider_id,harness,display_name,kind,privacy,connection_ref,enabled,notes,updated_at) VALUES ('lmstudio','claude','LM Studio','local','local','local:lmstudio-127-0-0-1-1234',1,NULL,'2026-01-01T00:00:00')")
+                    c.execute("INSERT OR REPLACE INTO router_models (provider_id,model_id,exact_id,capabilities_json,eligibility_json,cost_class,status,cooldown_until,updated_at) VALUES ('lmstudio','qwen3-coder','lmstudio/qwen3-coder','{}','{no es json','free','active',NULL,'2026-01-01T00:00:00')")
+                r=doctor(url)
+                self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+                self.assertIn("MODELOS: ELEGIBLE",r.stdout)
+                self.assertIn("HERRAMIENTAS: JSON INVÁLIDO",r.stdout)
+                self.assertNotIn("HERRAMIENTAS: VERIFICADAS",r.stdout)
+        finally:
+            srv.shutdown(); srv.server_close()
+    def test_doctor_lmstudio_registry_query_error_fails_closed(self):
+        # Esquema corrupto (columna enabled renombrada en router_providers):
+        # el doctor DEBE terminar rc != 0 con ERROR de consulta al registro
+        # FAMR y JAMÁS degradar el fallo a "deshabilitado" ni a rc 0.
+        with tempfile.TemporaryDirectory() as d:
+            state,doctor=self._doctor_lmstudio_setup(d)
+            db=state/"control-center/control-center.sqlite"
+            r0=doctor(self._doctor_closed_port())
+            self.assertEqual(r0.returncode,0,r0.stdout+r0.stderr)  # estado recién inicializado: rc 0, no es error
+            with _conn(db) as c:
+                c.execute("ALTER TABLE router_providers RENAME COLUMN enabled TO enabled_corrupto")  # esquema corrupto (CREATE IF NOT EXISTS no lo repara)
+            r=doctor(self._doctor_closed_port())
+            self.assertNotEqual(r.returncode,0,r.stdout+r.stderr)
+            self.assertIn("ERROR de consulta al registro FAMR",r.stdout)
+            self.assertNotIn("PROVEEDOR: DESHABILITADO",r.stdout)
+            self.assertNotIn("PROVEEDOR: NO REGISTRADO",r.stdout)
+            self.assertNotIn("PROVEEDOR: HABILITADO",r.stdout)
+    def test_doctor_lmstudio_cooldown_axis(self):
+        # Eje c) cooldown: vigente (futuro) vs vencido (pasado), respecto a ahora UTC.
+        srv=self._doctor_http_stub()
+        try:
+            url=f"http://127.0.0.1:{srv.server_address[1]}/v1/models"
+            with tempfile.TemporaryDirectory() as d:
+                state,doctor=self._doctor_lmstudio_setup(d)
+                db=state/"control-center/control-center.sqlite"
+                import datetime as _dt
+                future=(_dt.datetime.now(_dt.timezone.utc)+_dt.timedelta(hours=1)).isoformat()
+                past=(_dt.datetime.now(_dt.timezone.utc)-_dt.timedelta(hours=1)).isoformat()
+                self._doctor_seed_lmstudio(db,enabled=1,models=[("qwen3-coder","cooldown",{"toolsVerified":True},future)])
+                r=doctor(url)
+                self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+                self.assertIn("MODELOS: NO ELEGIBLE (cooldown vigente",r.stdout)
+                self.assertNotIn("MODELOS: ELEGIBLE",r.stdout)
+                self._doctor_seed_lmstudio(db,enabled=1,models=[("qwen3-coder","cooldown",{"toolsVerified":True},past)])
+                r=doctor(url)
+                self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+                self.assertIn("cooldown vencido",r.stdout)
+                self.assertNotIn("MODELOS: ELEGIBLE",r.stdout)
+        finally:
+            srv.shutdown(); srv.server_close()
+    def test_doctor_lmstudio_active_with_current_cooldown_not_eligible(self):
+        # El cooldown se evalúa INDEPENDIENTEMENTE de status: cooldown_until
+        # vigente ⇒ NO elegible aunque status='active' (y viceversa, un
+        # status='cooldown' vencido nunca es activo).
+        with tempfile.TemporaryDirectory() as d:
+            state,doctor=self._doctor_lmstudio_setup(d)
+            db=state/"control-center/control-center.sqlite"
+            import datetime as _dt
+            future=(_dt.datetime.now(_dt.timezone.utc)+_dt.timedelta(hours=1)).isoformat()
+            self._doctor_seed_lmstudio(db,enabled=1,models=[("qwen3-coder","active",{"toolsVerified":True},future)])
+            r=doctor(self._doctor_closed_port())
+            self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+            self.assertIn("cooldown vigente",r.stdout)
+            self.assertNotIn("MODELOS: ELEGIBLE",r.stdout)
+    def test_doctor_lmstudio_cooldown_expired_not_reported_active(self):
+        # status='cooldown' con cooldown_until vencido: se reporta como estado
+        # 'cooldown (cooldown vencido)' en bucket no elegible; JAMÁS como
+        # activo ni como 'inactive'.
+        with tempfile.TemporaryDirectory() as d:
+            state,doctor=self._doctor_lmstudio_setup(d)
+            db=state/"control-center/control-center.sqlite"
+            import datetime as _dt
+            past=(_dt.datetime.now(_dt.timezone.utc)-_dt.timedelta(hours=1)).isoformat()
+            self._doctor_seed_lmstudio(db,enabled=1,models=[("qwen3-coder","cooldown",{"toolsVerified":True},past)])
+            r=doctor(self._doctor_closed_port())
+            self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+            self.assertIn("cooldown vencido",r.stdout)
+            self.assertNotIn("MODELOS: ELEGIBLE",r.stdout)
+            self.assertNotIn("activo(s)",r.stdout)
+            self.assertIn("qwen3-coder: cooldown (cooldown vencido)",r.stdout)
+    def test_doctor_lmstudio_naive_cooldown_until_interpreted_as_utc(self):
+        # cooldown_until ISO válido SIN offset (p. ej. '2026-12-16T12:00:00',
+        # naive): _ts() lo interpreta como UTC para poder compararlo con now
+        # (aware). Sin esa normalización la comparación lanza TypeError, cae en
+        # el except global y aborta el doctor con rc 3 en vez de aplicar el
+        # fail-closed previsto (cooldown vigente ⇒ NO elegible, rc 0).
+        srv=self._doctor_http_stub()
+        try:
+            url=f"http://127.0.0.1:{srv.server_address[1]}/v1/models"
+            with tempfile.TemporaryDirectory() as d:
+                state,doctor=self._doctor_lmstudio_setup(d)
+                db=state/"control-center/control-center.sqlite"
+                import datetime as _dt
+                future_naive=(_dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None)+_dt.timedelta(hours=1)).isoformat(timespec="seconds")
+                self._doctor_seed_lmstudio(db,enabled=1,models=[("qwen3-coder","active",{"toolsVerified":True},future_naive)])
+                r=doctor(url)
+                self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+                self.assertNotIn("ERROR de consulta",r.stdout)
+                self.assertIn("cooldown vigente",r.stdout)
+                self.assertNotIn("MODELOS: ELEGIBLE",r.stdout)
+        finally:
+            srv.shutdown(); srv.server_close()
     def test_missionIII_gateway_launcher_strict_secrets(self):
         # Misión III §2: el launcher PARSEA secretos como datos (sin source/eval):
         # lista cerrada, charset estricto, sin duplicados, solo inyecta proveedores
@@ -2020,7 +2341,7 @@ class Pilot(unittest.TestCase):
                 res=body(r)
                 self.assertEqual(res["mode"],"real"); self.assertTrue(res["usageKnown"])
                 self.assertTrue(res["resultText"].startswith(res["handoffId"]))
-                snap=body(rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,real_env)[0])
+                snap=body(rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],project,real_env)[0])
                 kinds=[e["kind"] for e in snap["events"]]
                 self.assertIn("adapter-checkpoint-recovered",kinds); self.assertIn("handoff-recorded",kinds)
                 gw.terminate()
@@ -4438,12 +4759,14 @@ console.log(JSON.stringify(out));
                 with _conn(db) as c:
                     c.execute("INSERT INTO router_models (provider_id,model_id,exact_id,cost_class,status,eligibility_json,capabilities_json,quota_kind,updated_at) VALUES ('openrouter','contingency-claude','openrouter/contingency-claude','free','enabled',?,?,NULL,?)",(json.dumps({"priceVerifiedAt":now,"toolsVerified":True}),json.dumps({"tools":True,"streaming":True}),now))
                     c.execute("UPDATE router_models SET quota_kind='exhausted' WHERE model_id='synthetic-claude'")  # semilla NO admitida
+                    if "quota_json" not in [r[1] for r in c.execute("PRAGMA table_info(router_models)")]:c.execute("ALTER TABLE router_models ADD COLUMN quota_json TEXT")
                 gw_env={**os.environ,"FACTORY_GATEWAY_PORT":"0","FACTORY_GATEWAY_TOKEN":"synthetic-global","FACTORY_GATEWAY_STATE_DIR":str(state),"FACTORY_GATEWAY_REQUIRE_REGISTRY":"1","FACTORY_GATEWAY_PROVIDERS":"openrouter","FACTORY_GATEWAY_UPSTREAM_OPENROUTER":f"http://127.0.0.1:{up.server_address[1]}/v1","FACTORY_GATEWAY_PROTOCOL_OPENROUTER":"anthropic","FACTORY_GATEWAY_MODELS":"openrouter/synthetic-claude,openrouter/contingency-claude","FACTORY_GATEWAY_TIMEOUT_MS":"30000"}
                 gw_env.pop("FACTORY_NATIVE_CLAUDE_QUERY_MODULE",None)
                 gw=subprocess.Popen(["node",str(PLUGIN/"runtime/gateway.mjs")],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=gw_env,cwd=str(ROOT))
                 info=json.loads(gw.stdout.readline())
                 real_env=dict(os.environ,FACTORY_STATE_DIR=str(state),FACTORY_NATIVE_CLAUDE_REAL="1",FACTORY_NATIVE_CLAUDE_GATEWAY_URL=f"http://127.0.0.1:{info['port']}",FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS="1000000",FACTORY_NATIVE_CLAUDE_TIMEOUT_MS="120000",FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL="1")
                 real_env.pop("FACTORY_NATIVE_CLAUDE_QUERY_MODULE",None);real_env.pop("FACTORY_NATIVE_CLAUDE_CONTRACT",None)
+                real_env["FACTORY_NATIVE_ADAPTIVE_OPTIMIZATION"]="1"
                 def deleg(ag):
                     return call("delegate.mjs","run_delegation",{"runId":rid,"agentId":ag,"instructions":"Reply exactly: OK"},real_env)
                 def deleg_long(ag):
@@ -4718,6 +5041,676 @@ else process.exit(2);
             r=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":"Read README and summarize"})],project,env)[0]
             txt=json.dumps(r)
             self.assertIn("tools-not-verified",txt)
+
+    def _prompt_log_lines(self,path):
+        if not os.path.exists(path):
+            return []
+        with open(path,"r",encoding="utf-8") as f:
+            return [json.loads(x) for x in f.read().splitlines() if x.strip()]
+
+    def test_native_optimization_planner_modes(self):
+        # C1: flag OFF ⇒ plan_task sin clave optimization (salida idéntica);
+        # flag ON ⇒ optimization.advisory con presupuestos consultivos alineados.
+        requests=[tool(1,"plan_task",{"instructions":"Explícame este método"}),
+                  tool(2,"plan_task",{"instructions":"Corrige un botón","fullTeam":True}),
+                  tool(3,"plan_task",{"instructions":"Corrige un botón del formulario y verifica con las pruebas"})]
+        env_off=dict(os.environ); env_off.pop("FACTORY_NATIVE_ADAPTIVE_OPTIMIZATION",None)
+        off=rpc("planner.mjs",[msg(1,"initialize"),msg(2,"tools/list")]+requests,ROOT,env_off)
+        self.assertEqual(len(body(off[2])["roster"]["agents"]),1)   # quick: 1 agente
+        self.assertEqual(len(body(off[3])["roster"]["agents"]),7)   # deep: 7 agentes
+        for r in off[2:5]:
+            result=body(r)
+            self.assertNotIn("optimization",result)
+            self.assertFalse(result["authorizesExecution"])
+        env_on=dict(env_off,FACTORY_NATIVE_ADAPTIVE_OPTIMIZATION="1")
+        on=rpc("planner.mjs",[msg(1,"initialize")]+requests,ROOT,env_on)
+        for r in on[1:4]:
+            result=body(r)
+            opt=result["optimization"]
+            roster=result["roster"]
+            self.assertTrue(opt["advisory"])
+            budgets=opt["adaptiveBudgets"]
+            self.assertEqual([b["agentId"] for b in budgets],roster["agents"])
+            for b in budgets:
+                self.assertEqual(b["tier"],roster["tier"])
+                sh=b["selectiveHandoff"]
+                self.assertTrue(3600<=sh["totalBudget"]<=6000)
+                self.assertTrue(1600<=sh["verificationBudget"]<=2400)
+                self.assertTrue(800<=sh["sectionBudget"]<=1200)
+                self.assertTrue(1600<=sh["fallbackBudget"]<=2600)
+                self.assertEqual(b["maxReportChars"],48000)
+                if b["agentId"] in ("tester","reviewer","cloud-arbiter"):
+                    self.assertEqual((sh["totalBudget"],sh["verificationBudget"],sh["sectionBudget"],sh["fallbackBudget"]),(6000,2400,1200,2600))
+            self.assertFalse(result["authorizesExecution"])
+        # Las modalidades no se alteran con el flag: quick=1, deep=7.
+        self.assertEqual(len(body(on[1])["roster"]["agents"]),1)
+        self.assertEqual(len(body(on[2])["roster"]["agents"]),7)
+
+    def test_native_optimization_delegate_mock_and_prompt(self):
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        suffix="\n\nEntrega obligatoria: comienza tu respuesta EXACTAMENTE con este HANDOFF-ID (emitido por el runtime antes de tu ejecución; no inventes otro):\n"
+        # --- Flag OFF: prompt byte-idéntico al baseline; sin campos/eventos nuevos ---
+        with tempfile.TemporaryDirectory() as d:
+            plog=os.path.join(d,"prompts.log")
+            env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_OPENCODE_ENABLED="1",FACTORY_NATIVE_OPENCODE_MOCK=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="30000",FACTORY_MOCK_PROMPT_LOG=plog)
+            env.pop("FACTORY_NATIVE_ADAPTIVE_OPTIMIZATION",None)
+            tid=body(rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Optimización nativa (flag off)"})],ROOT,env)[0])["threadId"]
+            seed_assignments(d)
+            rid=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect"]})],ROOT,env)[0])["runId"]
+            instructions="Analiza el alcance del proyecto y resume los hallazgos principales."
+            r=body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":instructions})],ROOT,env)[0])
+            baseline=instructions+suffix+r["handoffId"]
+            lines=self._prompt_log_lines(plog)
+            self.assertEqual(len(lines),1)
+            self.assertEqual(lines[0]["prompt"],baseline)
+            for k in ("optimization","providerAvailability","cycleSignal"):
+                self.assertNotIn(k,r)
+            run=body(rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,env)[0])
+            self.assertNotIn("optimization",run)
+            kinds={e["kind"] for e in run["events"]}
+            for k in ("delegation-optimized","provider-availability","tool-cycle-signal"):
+                self.assertNotIn(k,kinds)
+        # --- Flag ON con selección demostrable de skills ---
+        with tempfile.TemporaryDirectory() as d:
+            plog=os.path.join(d,"prompts.log")
+            env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_OPENCODE_ENABLED="1",FACTORY_NATIVE_OPENCODE_MOCK=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="30000",FACTORY_MOCK_PROMPT_LOG=plog,FACTORY_NATIVE_ADAPTIVE_OPTIMIZATION="1")
+            tid=body(rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Optimización nativa (flag on)"})],ROOT,env)[0])["threadId"]
+            seed_assignments(d)
+            rid=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["tester","architect"]})],ROOT,env)[0])["runId"]
+            instructions="Depura el fallo reproducible del proyecto y repara la batería de tests con evidencia real."
+            r=body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"tester","instructions":instructions})],ROOT,env)[0])
+            baseline=instructions+suffix+r["handoffId"]
+            lines=self._prompt_log_lines(plog)
+            self.assertEqual(len(lines),1)
+            prompt=lines[0]["prompt"]
+            self.assertTrue(prompt.startswith(instructions))
+            self.assertIn("\n\nCONTEXTO SELECTIVO DE SKILLS (EVIDENCIA ÍNTEGRA CON PROCEDENCIA):\n",prompt)
+            self.assertTrue(prompt.endswith(suffix+r["handoffId"]))
+            opt=r["optimization"]
+            self.assertTrue(opt["enabled"]); self.assertEqual(opt["mode"],"selected"); self.assertFalse(opt["fallback"])
+            self.assertTrue(opt["selectedIds"])
+            self.assertEqual(opt["baselineChars"],len(baseline))
+            self.assertEqual(opt["finalChars"],len(prompt))
+            self.assertEqual(opt["deltaChars"],len(prompt)-len(baseline))
+            raw=json.dumps(opt,ensure_ascii=False)
+            self.assertNotIn(instructions,raw)
+            self.assertNotIn("CONTENIDO ÍNTEGRO:",raw)
+            run=body(rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,env)[0])
+            kinds={e["kind"] for e in run["events"]}
+            self.assertIn("delegation-optimized",kinds)
+            ev=[e for e in run["events"] if e["kind"]=="delegation-optimized"][0]
+            self.assertEqual(ev["provenance"],"runtime")
+            rec=json.loads(ev["message"])
+            self.assertTrue(rec["optimization"]["enabled"])
+            self.assertNotIn(instructions,ev["message"])
+            # Segunda delegación en el MISMO workspace: el ledger no se rompe y el handoff se registra.
+            r2=body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":instructions})],ROOT,env)[0])
+            self.assertFalse(r2.get("blocked"),json.dumps(r2)[:300])
+            run2=body(rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,env)[0])
+            kinds2={e["kind"] for e in run2["events"]}
+            self.assertIn("handoff-recorded",kinds2)
+            self.assertEqual(len([a for a in run2["agents"] if a["status"]=="succeeded"]),2)
+        # --- Fallback por margen: prompt idéntico al baseline ---
+        with tempfile.TemporaryDirectory() as d:
+            plog=os.path.join(d,"prompts.log")
+            env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_OPENCODE_ENABLED="1",FACTORY_NATIVE_OPENCODE_MOCK=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="30000",FACTORY_MOCK_PROMPT_LOG=plog,FACTORY_NATIVE_ADAPTIVE_OPTIMIZATION="1",FACTORY_NATIVE_ADAPTIVE_PROMPT_MAX_CHARS="10")
+            tid=body(rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Optimización nativa (margen)"})],ROOT,env)[0])["threadId"]
+            seed_assignments(d)
+            rid=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["tester"]})],ROOT,env)[0])["runId"]
+            instructions="Depura el fallo reproducible del proyecto y repara la batería de tests con evidencia real."
+            r=body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"tester","instructions":instructions})],ROOT,env)[0])
+            baseline=instructions+suffix+r["handoffId"]
+            lines=self._prompt_log_lines(plog)
+            self.assertEqual(len(lines),1)
+            self.assertEqual(lines[0]["prompt"],baseline)
+            self.assertNotIn("CONTEXTO SELECTIVO",lines[0]["prompt"])
+            opt=r["optimization"]
+            self.assertTrue(opt["enabled"]); self.assertTrue(opt["fallback"])
+            self.assertEqual(opt["finalChars"],opt["baselineChars"])
+            self.assertEqual(opt["deltaChars"],0)
+            run=body(rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,env)[0])
+            ev=[e for e in run["events"] if e["kind"]=="delegation-optimized"]
+            self.assertEqual(len(ev),1)
+            self.assertTrue(json.loads(ev[0]["message"])["optimization"]["fallback"])
+
+    def test_native_optimization_ledger_run_and_usage(self):
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        with tempfile.TemporaryDirectory() as d:
+            env_off=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_OPENCODE_ENABLED="1",FACTORY_NATIVE_OPENCODE_MOCK=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="30000")
+            env_off.pop("FACTORY_NATIVE_ADAPTIVE_OPTIMIZATION",None)
+            env_on=dict(env_off,FACTORY_NATIVE_ADAPTIVE_OPTIMIZATION="1")
+            tid=body(rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Ledger con optimización nativa"})],ROOT,env_off)[0])["threadId"]
+            seed_assignments(d)
+            rid=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect","tester"]})],ROOT,env_off)[0])["runId"]
+            instructions="Analiza el alcance del proyecto y resume los hallazgos principales."
+            r=body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":instructions})],ROOT,env_off)[0])
+            self.assertFalse(r.get("blocked"),json.dumps(r)[:300])
+            run_off=body(rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,env_off)[0])
+            self.assertNotIn("optimization",run_off)
+            kinds_off={e["kind"] for e in run_off["events"]}
+            for k in ("delegation-optimized","provider-availability","tool-cycle-signal"):
+                self.assertNotIn(k,kinds_off)
+            run_on=body(rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,env_on)[0])
+            opt=run_on["optimization"]
+            waves=opt["waveConcurrency"]
+            self.assertTrue(waves)
+            seen_agents=[]
+            for w in waves:
+                self.assertIn("waveId",w)
+                self.assertTrue(w["stages"])
+                for stage in w["stages"]:
+                    for group in stage["groups"]:
+                        self.assertTrue(group["agentIds"])
+                        seen_agents.extend(group["agentIds"])
+            self.assertEqual(len(seen_agents),len(set(seen_agents)))
+            self.assertEqual(sorted(seen_agents),sorted([a["agentId"] for a in run_on["agents"]]))
+            views=opt["handoffViews"]
+            self.assertTrue(views)
+            entry=[v for v in views if v.get("agentId")=="architect"][0]
+            self.assertEqual(entry["agentRunId"],[a for a in run_on["agents"] if a["agentId"]=="architect"][0]["id"])
+            # Identidad del HANDOFF contra el descriptor REAL persistido (campo `id`
+            # de createHandoffDescriptor) y presencia del id en la vista.
+            arch_off=[a for a in run_off["agents"] if a["agentId"]=="architect"][0]
+            descriptor_id=arch_off["handoffOut"][0]["id"]
+            self.assertEqual(entry["handoffId"],descriptor_id)
+            view=entry["view"]
+            self.assertIsInstance(view,str)
+            self.assertIn(entry["handoffId"],view)
+            self.assertIn("SHA-256",view)
+            # El original permanece íntegro en el ledger (evento handoff-observed existente).
+            handoff=[e for e in run_off["events"] if e["kind"]=="handoff-observed"][0]
+            self.assertIn("Informe del especialista simulado",handoff["message"])
+            # get_usage: flag OFF sin cycleSignals; flag ON solo añade el campo.
+            usage_off=body(rpc("ledger.mjs",[tool(1,"get_usage",{"threadId":tid})],ROOT,env_off)[0])
+            self.assertNotIn("cycleSignals",usage_off)
+            usage_on=body(rpc("ledger.mjs",[tool(1,"get_usage",{"threadId":tid})],ROOT,env_on)[0])
+            cs=usage_on["cycleSignals"]
+            self.assertTrue(cs["advisory"])
+            for k in ("status","signals","repeatedWithProgress","unknownReasons","eventsEvaluated"):
+                self.assertIn(k,cs)
+            for k in ("delegationsExecuted","structuredUsageEvents","observedUsage","toolTelemetry","reservations"):
+                self.assertEqual(usage_on[k],usage_off[k])
+
+    def test_native_optimization_provider_availability_unknown_and_veto(self):
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        with tempfile.TemporaryDirectory() as d:
+            plog=os.path.join(d,"prompts.log")
+            env_on=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_OPENCODE_ENABLED="1",FACTORY_NATIVE_OPENCODE_MOCK=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="30000",FACTORY_MOCK_PROMPT_LOG=plog,FACTORY_NATIVE_ADAPTIVE_OPTIMIZATION="1")
+            env_off=dict(env_on); env_off.pop("FACTORY_NATIVE_ADAPTIVE_OPTIMIZATION")
+            tid=body(rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Disponibilidad FAMR (opt-in)"})],ROOT,env_on)[0])["threadId"]
+            seed_assignments(d)
+            dbp=os.path.join(d,"control-center","control-center.sqlite")
+            # Registro FAMR real: proveedor habilitado y conectado; cuota desconocida.
+            self._seed_registry(dbp,[("opencode-go","deepseek-v4.1-flash","free","enabled",{"toolsVerified":True,"priceVerifiedAt":"2026-12-01"})])
+            # routerGuard(requireTools:true) exige la capacidad tools:true; la
+            # semilla de _seed_registry deja capabilities_json '{}' (por eso el
+            # guard fallaba con capabilities-mismatch antes de ejecutar). Se
+            # fija explícitamente, mismo patrón que test_delegate_contingency_preprompt
+            # ('{"tools":true}' + eligibility toolsVerified/priceVerifiedAt);
+            # quota_kind permanece NULL para el caso unknown.
+            with _conn(dbp) as c:
+                c.execute("UPDATE router_models SET capabilities_json='{\"tools\":true}' WHERE provider_id='opencode-go' AND model_id='deepseek-v4.1-flash'")
+                # El colector readOnly de provider-availability lee router_models.quota_json,
+                # columna REAL de FAMR (router.mts) ausente en el esquema de fixture de
+                # _seed_registry: sin ella el colector devolvía observations:[] y el veto
+                # nunca se evidenciaba. Se añade idempotentemente solo en el fixture;
+                # quota_kind permanece NULL para el caso unknown.
+                cols=[r[1] for r in c.execute("PRAGMA table_info(router_models)").fetchall()]
+                if "quota_json" not in cols:
+                    c.execute("ALTER TABLE router_models ADD COLUMN quota_json TEXT")
+            # --- UNKNOWN NO VETA (flag ON) ---
+            rid=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["tester"]})],ROOT,env_on)[0])["runId"]
+            instructions="Analiza el alcance del proyecto y resume los hallazgos principales."
+            r=body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"tester","instructions":instructions})],ROOT,env_on)[0])
+            self.assertFalse(r.get("blocked"),json.dumps(r)[:400])
+            pa=r.get("providerAvailability")
+            self.assertIsNotNone(pa)
+            self.assertFalse(pa["veto"])
+            self.assertEqual(pa["requiredProviderId"],"opencode-go")
+            self.assertEqual(pa["requiredStatus"],"unknown")
+            self.assertIn("unknown",pa["reason"])
+            run=body(rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,env_on)[0])
+            ev=[e for e in run["events"] if e["kind"]=="provider-availability"]
+            self.assertEqual(len(ev),1)
+            rec=json.loads(ev[0]["message"])
+            self.assertFalse(rec["veto"]); self.assertTrue(rec["advisory"])
+            self.assertNotIn("cuota conocida",ev[0]["message"])
+            # --- VETO FAMR NEGATIVO (flag ON): cooldown futuro del proveedor requerido ---
+            # Cooldown futuro DINÁMICO (365 días) del proveedor requerido.
+            future=(datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(days=365)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            with _conn(dbp) as c:
+                c.execute("INSERT OR REPLACE INTO router_provider_cooldowns (provider_id,scope_key,cooldown_until,reason,updated_at) VALUES ('opencode-go','account:test',?,'cooldown-de-prueba',datetime('now'))",(future,))
+            rid2=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["tester"]})],ROOT,env_on)[0])["runId"]
+            before=self._prompt_log_lines(plog)
+            r2=body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid2,"agentId":"tester","instructions":instructions})],ROOT,env_on)[0])
+            self.assertTrue(r2["blocked"])
+            pa2=r2["providerAvailability"]
+            self.assertTrue(pa2["veto"])
+            self.assertEqual(pa2["requiredProviderId"],"opencode-go")
+            self.assertEqual(pa2["requiredStatus"],"cooldown")
+            after=self._prompt_log_lines(plog)
+            self.assertEqual(len(after),len(before))  # sin prompt: no se envió nada
+            run2=body(rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid2})],ROOT,env_on)[0])
+            ev2=[e for e in run2["events"] if e["kind"]=="provider-availability"]
+            self.assertEqual(len(ev2),1)
+            self.assertTrue(json.loads(ev2[0]["message"])["veto"])
+            kinds2={e["kind"] for e in run2["events"]}
+            self.assertNotIn("delegation-executed",kinds2)
+            self.assertNotIn("delegation-famr-contingency",kinds2)  # sin conmutación automática
+            with _conn(dbp) as c:
+                orphan=c.execute("SELECT COUNT(*) FROM router_budget_reservations WHERE thread_id=? AND state='reserved'",(rid2,)).fetchone()[0]
+            self.assertEqual(orphan,0)
+            # --- Flag OFF en el mismo escenario de veto: sin eventos/campos nuevos ---
+            rid3=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["tester"]})],ROOT,env_off)[0])["runId"]
+            r3=body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid3,"agentId":"tester","instructions":instructions})],ROOT,env_off)[0])
+            self.assertTrue(r3["blocked"])
+            self.assertNotIn("providerAvailability",r3)
+            run3=body(rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid3})],ROOT,env_off)[0])
+            self.assertNotIn("optimization",run3)
+            kinds3={e["kind"] for e in run3["events"]}
+            for k in ("provider-availability","delegation-optimized","tool-cycle-signal"):
+                self.assertNotIn(k,kinds3)
+
+            # A different provider already admitted by FAMR must remain usable.
+            now=datetime.datetime.now(datetime.timezone.utc).isoformat()
+            self._seed_registry(dbp,[("fixture-free","alt","free","enabled",{"toolsVerified":True,"priceVerifiedAt":now})])
+            with _conn(dbp) as c:
+                c.execute("UPDATE router_models SET capabilities_json=? WHERE provider_id='fixture-free'",(json.dumps({"tools":True}),))
+                c.execute("INSERT OR REPLACE INTO router_agent_prefs VALUES (?,?,?)",("tester",json.dumps({"preferredEngine":"opencode","providerPolicy":"free-only","allowProviderChange":True,"preferredModels":["opencode-go/deepseek-v4.1-flash","fixture-free/alt"],"budget":{"maxTokensPerRun":1000000}}),now))
+            rid4=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["tester"]})],ROOT,env_on)[0])["runId"]
+            r4=body(rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid4,"agentId":"tester","instructions":instructions})],ROOT,env_on)[0])
+            self.assertFalse(r4.get("blocked"),r4)
+            self.assertEqual(r4["modelId"],"fixture-free/alt")
+            self.assertTrue(r4["providerAvailability"]["veto"])
+            events=body(rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid4})],ROOT,env_on)[0])["events"]
+            self.assertFalse(json.loads(next(e["message"] for e in events if e["kind"]=="provider-availability"))["vetoApplied"])
+
+    def test_rc8_opencode_long_report_recoverable_handoff(self):
+        # RC8 (a): informe OpenCode >12000 con dato crítico final y secreto.
+        # La vista inline conserva el informe entero (≤48000), el secreto queda
+        # redactado, el handoff guarda el original íntegro verificable y
+        # get_handoff lo reconstruye paginado con sha256/longitud exactos.
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_OPENCODE_ENABLED="1",FACTORY_NATIVE_OPENCODE_MOCK=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="30000")
+            tid=body(rpc("ledger.mjs",[tool(1,"create_task",{"objective":"RC8 informe largo recuperable"})],ROOT,env)[0])["threadId"]
+            seed_assignments(d,agents=("architect",))
+            rid=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect"]})],ROOT,env)[0])["runId"]
+            ok=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":"INFORME_LARGO_1 analiza el alcance"})],ROOT,env)[0]
+            self.assertFalse(ok["result"].get("isError"),ok["result"]["content"][0]["text"])
+            result=body(ok)
+            self.assertEqual(result["engine"],"opencode")
+            self.assertTrue(result["resultText"].startswith(result["handoffId"]))
+            self.assertTrue(result["resultText"].endswith("DATO_CRITICO_FINAL_9f3a_1"))
+            self.assertNotIn("mock-secret-value",result["resultText"])
+            self.assertIn("[REDACTED]",result["resultText"])
+            hi=result["handoffIntegrity"]
+            self.assertGreater(hi["sourceLength"],12000)
+            self.assertEqual(hi["sourceLength"],len(result["resultText"]))
+            self.assertTrue(hi["sourceStoredFully"])
+            self.assertFalse(hi["viewTruncated"])
+            self.assertEqual(hi["chunks"],(hi["sourceLength"]+11999)//12000)
+            self.assertGreaterEqual(hi["chunks"],2)
+            for k in ("sha256","sourceSha256"):
+                self.assertEqual(len(hi[k]),64)
+                self.assertRegex(hi[k],r"^[a-f0-9]{64}$")
+            self.assertEqual(hi["recoveryTool"],"get_handoff")
+            # get_run: descriptor verificado + evento handoff-observed acotado explícito
+            snap=body(rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,env)[0])
+            arch=[a for a in snap["agents"] if a["agentId"]=="architect"][0]
+            desc=arch["handoffOut"][0]
+            self.assertTrue(desc["originalIntegrityVerified"])
+            self.assertTrue(desc["sourceStoredFully"])
+            self.assertEqual(desc["sourceSha256"],hi["sourceSha256"])
+            self.assertEqual(desc["sourceLength"],hi["sourceLength"])
+            self.assertTrue(arch["handoffOutput"]["sourceStoredFully"])
+            self.assertEqual(arch["handoffOutput"]["sourceSha256"],hi["sourceSha256"])
+            observed=[e for e in snap["events"] if e["kind"]=="handoff-observed"][0]
+            self.assertEqual(observed["provenance"],"observed")
+            self.assertTrue(observed["messageTruncated"])
+            self.assertGreater(observed["messageLength"],4000)
+            self.assertLessEqual(observed["messageLength"],12000)  # la BD ya guardó la vista acotada de 12000
+            self.assertEqual(len(observed["messageSha256"]),64)
+            self.assertLessEqual(len(observed["message"]),4000)
+            self.assertIn("NO es el texto íntegro",observed["message"])
+            self.assertIn("get_handoff",observed["message"])
+            self.assertNotIn("mock-secret-value",observed["message"])
+            # get_handoff paginado reconstruye el original exacto
+            original,joined,pages=get_handoff_pages(ROOT,env,rid,handoffId=result["handoffId"],agentId="architect")
+            self.assertGreater(len(pages),1)
+            self.assertTrue(original["complete"]); self.assertTrue(original["storedFully"])
+            self.assertFalse(original["inlineViewTruncated"])
+            self.assertEqual(original["length"],hi["sourceLength"])
+            self.assertEqual(original["sha256"],hi["sourceSha256"])
+            self.assertEqual(len(joined),original["length"])
+            self.assertEqual(hashlib.sha256(joined.encode()).hexdigest(),original["sha256"])
+            self.assertTrue(joined.startswith(result["handoffId"]))
+            self.assertIn("DATO_CRITICO_FINAL_9f3a_1",joined)
+            self.assertNotIn("mock-secret-value",joined)
+            self.assertTrue(joined.endswith("DATO_CRITICO_FINAL_9f3a_1"))
+            # Cierre succeeded legítimo: todos los agentes succeeded con handoff
+            # verificado y original recuperable; sin certificación.
+            fin=rpc("ledger.mjs",[tool(1,"finish_run",{"runId":rid,"status":"succeeded","objectiveStatus":"achieved","testsStatus":"passed"})],ROOT,env)[0]
+            self.assertFalse(fin["result"].get("isError"),fin["result"]["content"][0]["text"])
+            final=body(fin)
+            self.assertEqual(final["status"],"succeeded")
+            self.assertEqual(final["certification"],"not-granted")
+            self.assertEqual(final["objectiveStatus"],"achieved")
+            self.assertEqual(final["testsStatus"],"passed")
+
+    def test_rc8_opencode_oversized_report_bounded_view_flag_off_and_on(self):
+        # RC8 (b): informe >48000 en dos estados aislados, sin y con
+        # FACTORY_NATIVE_ADAPTIVE_OPTIMIZATION. En ambos: resultText acotado con
+        # marcador explícito, handoff íntegro recuperable y paginación exacta;
+        # el campo aditivo `optimization` solo aparece con el flag ON.
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        for label,extra in (("off",{}),("on",{"FACTORY_NATIVE_ADAPTIVE_OPTIMIZATION":"1"})):
+            with tempfile.TemporaryDirectory() as d:
+                env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_OPENCODE_ENABLED="1",FACTORY_NATIVE_OPENCODE_MOCK=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="30000",**extra)
+                if label=="off": env.pop("FACTORY_NATIVE_ADAPTIVE_OPTIMIZATION",None)
+                tid=body(rpc("ledger.mjs",[tool(1,"create_task",{"objective":"RC8 informe sobredimensionado "+label})],ROOT,env)[0])["threadId"]
+                seed_assignments(d,agents=("architect",))
+                rid=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect"]})],ROOT,env)[0])["runId"]
+                ok=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"architect","instructions":"INFORME_LARGO_2 analiza el alcance completo"})],ROOT,env)[0]
+                self.assertFalse(ok["result"].get("isError"),ok["result"]["content"][0]["text"])
+                result=body(ok)
+                self.assertTrue(result["resultTextTruncated"])
+                self.assertGreater(result["resultTextLength"],48000)
+                self.assertEqual(result["resultTextLength"],result["handoffIntegrity"]["sourceLength"])
+                self.assertLessEqual(len(result["resultText"]),48000)
+                self.assertIn("NO es el informe completo",result["resultText"])
+                self.assertIn("get_handoff",result["resultText"])
+                self.assertTrue(result["resultText"].endswith("DATO_CRITICO_FINAL_9f3a_2"))
+                self.assertNotIn("mock-secret-value",result["resultText"])
+                hi=result["handoffIntegrity"]
+                self.assertTrue(hi["viewTruncated"]); self.assertTrue(hi["sourceStoredFully"])
+                self.assertGreater(hi["sourceLength"],48000)
+                self.assertEqual(hi["chunks"],(hi["sourceLength"]+11999)//12000)
+                for k in ("sha256","sourceSha256"):
+                    self.assertRegex(hi[k],r"^[a-f0-9]{64}$")
+                snap=body(rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],ROOT,env)[0])
+                arch=[a for a in snap["agents"] if a["agentId"]=="architect"][0]
+                self.assertTrue(arch["handoffOut"][0]["originalIntegrityVerified"])
+                observed=[e for e in snap["events"] if e["kind"]=="handoff-observed"][0]
+                self.assertTrue(observed["messageTruncated"])
+                self.assertGreater(observed["messageLength"],4000)
+                self.assertLessEqual(observed["messageLength"],12000)
+                self.assertIn("NO es el texto íntegro",observed["message"])
+                self.assertIn("get_handoff",observed["message"])
+                original,joined,pages=get_handoff_pages(ROOT,env,rid,handoffId=result["handoffId"],agentId="architect")
+                self.assertTrue(original["complete"]); self.assertTrue(original["storedFully"])
+                self.assertTrue(original["inlineViewTruncated"])
+                self.assertGreater(original["length"],48000)
+                self.assertEqual(len(joined),original["length"])
+                self.assertEqual(hashlib.sha256(joined.encode()).hexdigest(),original["sha256"])
+                self.assertEqual(original["sha256"],hi["sourceSha256"])
+                self.assertTrue(joined.startswith(result["handoffId"]))
+                self.assertTrue(joined.endswith("DATO_CRITICO_FINAL_9f3a_2"))
+                self.assertIn("DATO_CRITICO_FINAL_9f3a_2",joined)
+                self.assertNotIn("mock-secret-value",joined)
+                # Campo aditivo `optimization` solo con el flag ON (resto intacto)
+                if label=="on":
+                    self.assertIn("optimization",result)
+                    self.assertIn("optimization",snap)
+                else:
+                    self.assertNotIn("optimization",result)
+                    self.assertNotIn("optimization",snap)
+
+    def test_rc8_claude_contract_long_report_integrity(self):
+        # RC8 (c): ejecutor Claude de contrato con informe >12000 que incluye
+        # todas las categorías de evidencia y termina con dato crítico+secreto.
+        # El módulo de contrato no hereda variables del padre; modo contract-test.
+        with tempfile.TemporaryDirectory() as d:
+            state,project,db,rid,call=self._seed_claude_run(d,exact="openrouter/synthetic-claude",agents=("architect",))
+            module=pathlib.Path(d,"contract.mjs")
+            module.write_text("export async function queryClaudeNative(req){\n"
+                "  if(process.env.SYNTHETIC_PARENT_ONLY)throw Error('inherited environment');\n"
+                "  let t='REQUISITOS_ORIGINALES: PRESERVAR-REQ-1\\n';\n"
+                "  t+='CRITERIOS_ACEPTACION: pruebas-en-verde\\n';\n"
+                "  t+='DECISIONES_ARQ: escritor-unico\\n';\n"
+                "  t+='CONTRATOS_TECNICOS: api-estable-v1\\n';\n"
+                "  t+='DEPENDENCIAS: ninguna-nueva\\n';\n"
+                "  t+='RESTRICCIONES_SEGURIDAD: sin-secretos\\n';\n"
+                "  t+='CAMBIOS_REALIZADOS: 3-archivos\\n';\n"
+                "  t+='HALLAZGOS: 1-menor\\n';\n"
+                "  t+='RIESGOS: bajo\\n';\n"
+                "  t+='RESULTADOS_PRUEBAS: passed\\n';\n"
+                "  t+='ERRORES_PENDIENTES: ninguno\\n';\n"
+                "  t+='EVIDENCIA_ORIGINAL_REF: EV-RC8-9\\n';\n"
+                "  t+='RELLENO '.repeat(1600);\n"
+                "  t+='\\nDATO_CRITICO_FINAL_9f3a_CLAUDE\\npassword=mock-secret-value\\n';\n"
+                "  return {text:t,sessionId:'fixture-session',observedModelId:req.modelId,usage:{inputTokens:10,outputTokens:5},toolsUsed:['Read']};\n"
+                "}\n")
+            contract_env=dict(os.environ,FACTORY_STATE_DIR=str(state),FACTORY_NATIVE_CLAUDE_CONTRACT="1",FACTORY_NATIVE_CLAUDE_QUERY_MODULE=str(module),FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS="1000",SYNTHETIC_PARENT_ONLY="not-inherited")
+            ok=body(call("delegate.mjs","run_delegation",{"runId":rid,"agentId":"architect","instructions":"Analiza con evidencia completa"},contract_env))
+            self.assertEqual(ok["mode"],"contract-test")  # jamás reetiquetado como real
+            self.assertFalse(ok["productionCertified"])
+            self.assertNotIn("mock-secret-value",ok["resultText"])
+            self.assertIn("[REDACTED]",ok["resultText"])
+            self.assertIn("DATO_CRITICO_FINAL_9f3a_CLAUDE",ok["resultText"])
+            for marker in ("REQUISITOS_ORIGINALES","CRITERIOS_ACEPTACION","DECISIONES_ARQ","CONTRATOS_TECNICOS","DEPENDENCIAS","RESTRICCIONES_SEGURIDAD","CAMBIOS_REALIZADOS","HALLAZGOS","RIESGOS","RESULTADOS_PRUEBAS","ERRORES_PENDIENTES","EVIDENCIA_ORIGINAL_REF"):
+                self.assertIn(marker,ok["resultText"],marker)
+            hi=ok["handoffIntegrity"]
+            self.assertGreater(hi["sourceLength"],12000)
+            self.assertTrue(hi["sourceStoredFully"])
+            self.assertFalse(hi["viewTruncated"])
+            self.assertGreaterEqual(hi["chunks"],2)
+            self.assertRegex(hi["sourceSha256"],r"^[a-f0-9]{64}$")
+            self.assertEqual(hi["recoveryTool"],"get_handoff")
+            snap=body(call("ledger.mjs","get_run",{"runId":rid}))
+            arch=[a for a in snap["agents"] if a["agentId"]=="architect"][0]
+            self.assertEqual(arch["status"],"succeeded")
+            desc=arch["handoffOut"][0]
+            self.assertTrue(desc["originalIntegrityVerified"])
+            self.assertEqual(desc["sourceSha256"],hi["sourceSha256"])
+            self.assertEqual(desc["sourceLength"],hi["sourceLength"])
+            original,joined,pages=get_handoff_pages(project,contract_env,rid,handoffId=ok["handoffId"],agentId="architect")
+            self.assertGreater(len(pages),1)
+            self.assertTrue(original["complete"]); self.assertTrue(original["storedFully"])
+            self.assertEqual(original["length"],hi["sourceLength"])
+            self.assertEqual(original["sha256"],hi["sourceSha256"])
+            self.assertEqual(len(joined),original["length"])
+            self.assertEqual(hashlib.sha256(joined.encode()).hexdigest(),original["sha256"])
+            for marker in ("REQUISITOS_ORIGINALES","CRITERIOS_ACEPTACION","DECISIONES_ARQ","CONTRATOS_TECNICOS","DEPENDENCIAS","RESTRICCIONES_SEGURIDAD","CAMBIOS_REALIZADOS","HALLAZGOS","RIESGOS","RESULTADOS_PRUEBAS","ERRORES_PENDIENTES","EVIDENCIA_ORIGINAL_REF","DATO_CRITICO_FINAL_9f3a_CLAUDE"):
+                self.assertIn(marker,joined,marker)
+            lines=joined.rstrip().splitlines()
+            self.assertEqual(lines[-2],"DATO_CRITICO_FINAL_9f3a_CLAUDE")
+            self.assertTrue(lines[-1].endswith("[REDACTED]"))
+            self.assertNotIn("mock-secret-value",joined)
+
+    def test_rc8_cross_engine_handoff_chain_preserves_evidence(self):
+        # RC8 (d): cadena entre motores con requisitos, criterios, decisiones,
+        # contratos, dependencias, restricciones, cambios, hallazgos, riesgos,
+        # resultados de pruebas, pendientes y referencias de evidencia; ambos
+        # handoffs verificados, enlazados a los motores reales y recuperables
+        # íntegros por get_handoff.
+        import datetime
+        with tempfile.TemporaryDirectory() as d:
+            state=pathlib.Path(d,"state");state.mkdir()
+            project=pathlib.Path(d,"project");project.mkdir()
+            (project/"README.md").write_text("synthetic project\n")
+            base_env=dict(os.environ,FACTORY_STATE_DIR=str(state))
+            def call(script,name,args,extra=None):
+                return body(rpc(script,[tool(1,name,args)],project,extra if extra is not None else base_env)[0])
+            tid=call("ledger.mjs","create_task",{"objective":"Cadena RC8 entre motores"})["threadId"]
+            db=state/"control-center/control-center.sqlite"
+            now=datetime.datetime.now(datetime.timezone.utc).isoformat()
+            claude_exact="openrouter/fixture-claude"
+            with _conn(db) as c:
+                for ag in ("architect","reviewer"):
+                    c.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES (?,'claude',?,'read-only','manual',1,?)",(ag,claude_exact,now))
+                c.execute("INSERT INTO agent_assignments (agent_id,engine,model_id,permission_profile,permission_mode,enabled,updated_at) VALUES ('implementer','opencode','opencode-go/deepseek-v4.1-flash','read-only','manual',1,?)",(now,))
+            # Registro FAMR de AMBOS motores: sin el modelo exacto del implementer
+            # (opencode-go/deepseek-v4.1-flash) routerGuard bloquea fail-closed
+            # ("modelo exacto no registrado") y la delegación OpenCode jamás
+            # llega a ejecutarse.
+            self._seed_registry(str(db),[("openrouter","fixture-claude","free","enabled",{"priceVerifiedAt":now,"toolsVerified":True}),("opencode-go","deepseek-v4.1-flash","free","enabled",{"priceVerifiedAt":now,"toolsVerified":True})])
+            with _conn(db) as c:
+                c.execute("UPDATE router_providers SET harness='claude' WHERE provider_id='openrouter'")
+                c.execute("UPDATE router_models SET capabilities_json='{\"tools\":true}' WHERE provider_id='openrouter'")
+                # La semilla de _seed_registry deja capabilities_json '{}': con
+                # requireTools:true el guard exige tools:true explícito (mismo
+                # patrón que la fila de openrouter). El proveedor opencode-go
+                # conserva harness 'any' y kind 'free' de la semilla, y el
+                # implementer no necesita prefs (sin preferredEngine, el guard
+                # usa el motor solicitado; la política por defecto admite free).
+                c.execute("UPDATE router_models SET capabilities_json='{\"tools\":true}' WHERE provider_id='opencode-go'")
+                for ag in ("architect","reviewer"):
+                    c.execute("INSERT INTO router_agent_prefs VALUES (?,?,?)",(ag,json.dumps({"preferredEngine":"claude","providerPolicy":"free-only","budget":{"maxTokensPerRun":1000000}}),now))
+            rid=call("ledger.mjs","start_run",{"threadId":tid,"roster":["architect","implementer","reviewer"]})["runId"]
+            # Contract executors must actually receive the previous observed
+            # report; a declared replacement is not evidence of communication.
+            markers=("REQUISITOS_ORIGINALES","CRITERIOS_ACEPTACION","DECISIONES_ARQ","CONTRATOS_TECNICOS","DEPENDENCIAS","RESTRICCIONES_SEGURIDAD","CAMBIOS","HALLAZGOS","RIESGOS","PRUEBAS","ERRORES_PENDIENTES","EVIDENCIA_ORIGINAL_REF")
+            module=pathlib.Path(d,"contract.mjs")
+            report="\n".join(m+": valor-verificado" for m in markers)+"\n"+"detalle "*6500+"\nDATO_CRITICO_ARQUITECTO_9f3a"
+            module.write_text("export async function queryClaudeNative(req){ const p=req.prompt; const review=p.includes('REVISION_CADENA'); if(review&&(!p.includes('DATO_CRITICO_FINAL_9f3a_1')||!p.includes('DATO_CRITICO_ARQUITECTO_9f3a')))throw Error('falta evidencia previa'); const hid=(p.match(/HANDOFF-[A-Z0-9]+-[0-9A-F]{8}/g)||[]).at(-1); return {text:hid+'\\n'+(review?'Revisión con evidencia recibida':"+json.dumps(report)+"),sessionId:review?'fx-review':'fx-arch',observedModelId:req.modelId,usage:{inputTokens:10,outputTokens:5},toolsUsed:['Read']}; }\n")
+            contract_env=dict(base_env,FACTORY_NATIVE_CLAUDE_CONTRACT="1",FACTORY_NATIVE_CLAUDE_QUERY_MODULE=str(module),FACTORY_NATIVE_CLAUDE_BUDGET_TOKENS="1000",SYNTHETIC_PARENT_ONLY="not-inherited")
+            okc=call("delegate.mjs","run_delegation",{"runId":rid,"agentId":"architect","instructions":"Analiza"},contract_env)
+            self.assertEqual(okc["mode"],"contract-test")
+            original_a,joined_a,_=get_handoff_pages(project,base_env,rid,handoffId=okc["handoffId"])
+            self.assertGreater(len(joined_a),48000)
+            self.assertTrue(joined_a.endswith("DATO_CRITICO_ARQUITECTO_9f3a"))
+            for marker in markers:self.assertIn(marker,joined_a)
+            self.assertEqual(original_a["sha256"],okc["handoffIntegrity"]["sourceSha256"])
+            # The old overwrite route must now reject even a seemingly valid ID.
+            overwrite=rpc("ledger.mjs",[tool(1,"record_handoff",{"runId":rid,"agentId":"architect","toAgent":"implementer","content":okc["handoffId"]+"\nINFORME FALSO"})],project,base_env)[0]
+            self.assertTrue(overwrite["result"]["isError"])
+            self.assertEqual(get_handoff_pages(project,base_env,rid,handoffId=okc["handoffId"])[1],joined_a)
+            mock=str(ROOT/"test"/"opencode-mock.mjs")
+            plog=str(pathlib.Path(d,"prompt-log.jsonl"))
+            oc_env=dict(base_env,FACTORY_NATIVE_OPENCODE_ENABLED="1",FACTORY_NATIVE_OPENCODE_MOCK=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="30000",FACTORY_MOCK_PROMPT_LOG=plog)
+            invalid_ref=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid,"agentId":"implementer","instructions":"No ejecutar","handoffRefs":["HANDOFF-ARCHITECT-00000000"]})],project,oc_env)[0]
+            self.assertTrue(invalid_ref["result"]["isError"])
+            self.assertFalse(pathlib.Path(plog).exists())
+            oko=call("delegate.mjs","run_delegation",{"runId":rid,"agentId":"implementer","instructions":"INFORME_LARGO_1 Implementa con este informe previo","handoffRefs":[okc["handoffId"]]},oc_env)
+            self.assertEqual(oko["engine"],"opencode")
+            prompts=[json.loads(line)["prompt"] for line in pathlib.Path(plog).read_text().splitlines()]
+            self.assertIn(joined_a,prompts[-1])
+            original_b,joined_b,_=get_handoff_pages(project,base_env,rid,handoffId=oko["handoffId"])
+            self.assertTrue(joined_b.endswith("DATO_CRITICO_FINAL_9f3a_1"))
+            self.assertNotIn("mock-secret-value",joined_b)
+            self.assertEqual(original_b["sha256"],oko["handoffIntegrity"]["sourceSha256"])
+            # Pass the recovered critical evidence and references to the reviewer
+            # without silently concatenating beyond the declared 20k input limit.
+            review=call("delegate.mjs","run_delegation",{"runId":rid,"agentId":"reviewer","instructions":"REVISION_CADENA verifica los dos informes completos","handoffRefs":[okc["handoffId"],oko["handoffId"]]},contract_env)
+            self.assertEqual(review["engine"],"claude")
+            self.assertIn("Revisión con evidencia recibida",review["resultText"])
+            snap=call("ledger.mjs","get_run",{"runId":rid})
+            byid={a["agentId"]:a for a in snap["agents"]}
+            self.assertEqual(byid["architect"]["handoffOut"][0]["toAgentRunId"],byid["implementer"]["id"])
+            self.assertEqual(byid["implementer"]["handoffOut"][0]["toAgentRunId"],byid["reviewer"]["id"])
+            for agent in byid.values():
+                self.assertEqual(agent["handoffOut"][0]["sourceProvenance"],"runtime-observed")
+                self.assertTrue(agent["handoffOut"][0]["originalIntegrityVerified"])
+            closed=call("ledger.mjs","finish_run",{"runId":rid,"status":"succeeded","objectiveStatus":"achieved","testsStatus":"passed"})
+            self.assertEqual(closed["status"],"succeeded")
+
+
+    def test_rc8_get_handoff_project_isolation_and_invalid_args(self):
+        # RC8 (e): aislamiento de proyecto (fail-closed), argumentos inválidos y
+        # rechazos de record_handoff.
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as projA, tempfile.TemporaryDirectory() as projB:
+            env=dict(os.environ,FACTORY_STATE_DIR=d)
+            projAr=str(pathlib.Path(projA).resolve()); projBr=str(pathlib.Path(projB).resolve())
+            tid=body(rpc("ledger.mjs",[tool(1,"create_task",{"objective":"Aislamiento get_handoff"})],projAr,env)[0])["threadId"]
+            seed_assignments(d,agents=("architect","reviewer"))
+            rid=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid,"roster":["architect","reviewer"]})],projAr,env)[0])["runId"]
+            # El contenido comienza con el HANDOFF-ID exacto (determinista) para
+            # que el envelope sea neutro y la recuperación devuelva el contenido.
+            handoffId="HANDOFF-ARCHITECT-"+rid[:8].upper()
+            content=handoffId+"\n\nINFORME AISLADO RC8\n🦖 café: DATO_CRITICO_FINAL_9f3a_ISOL"
+            h=body(rpc("ledger.mjs",[tool(1,"record_handoff",{"runId":rid,"agentId":"architect","toAgent":"reviewer","content":content})],projAr,env)[0])
+            self.assertEqual(h["handoffId"],handoffId)
+            # Desde el propio proyecto: recuperación correcta
+            original,joined,pages=get_handoff_pages(projAr,env,rid,handoffId=h["handoffId"],maxChars=7)
+            self.assertTrue(all(page["contentProvenance"]=="declared" for page in pages))
+            self.assertEqual(joined,content)
+            self.assertEqual(original["sha256"],h["sourceSha256"])
+            # Desde OTRO proyecto (mismo estado): error explícito, sin contenido
+            bad=rpc("ledger.mjs",[tool(1,"get_handoff",{"runId":rid,"handoffId":h["handoffId"]})],projBr,env)[0]
+            self.assertTrue(bad["result"]["isError"])
+            err=bad["result"]["content"][0]["text"]
+            self.assertIn("proyecto",err)
+            self.assertNotIn("DATO_CRITICO_FINAL_9f3a_ISOL",err)
+            cross=rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid})],projBr,env)[0]
+            self.assertTrue(cross["result"]["isError"])
+            # Argumentos inválidos: todos isError
+            invalid=[
+                {"runId":rid},  # sin handoffId ni agentId
+                {"runId":rid,"handoffId":h["handoffId"],"offset":-1},
+                {"runId":rid,"handoffId":h["handoffId"],"maxChars":20000},
+                {"runId":"no-existe","handoffId":"HANDOFF-ARCHITECT-00000000"},
+                {"runId":rid,"handoffId":"HANDOFF-ARCHITECT-00000000","agentId":"architect"},
+            ]
+            for args in invalid:
+                r=rpc("ledger.mjs",[tool(1,"get_handoff",args)],projAr,env)[0]
+                self.assertTrue(r["result"]["isError"],"debería fallar: "+json.dumps(args))
+            # record_handoff sigue rechazando agentes/destinos fuera del roster
+            for args in ({"runId":rid,"agentId":"falso-agente","toAgent":"reviewer","content":"x"},
+                         {"runId":rid,"agentId":"architect","toAgent":"tester","content":"x"}):
+                r=rpc("ledger.mjs",[tool(1,"record_handoff",args)],projAr,env)[0]
+                self.assertTrue(r["result"]["isError"])
+
+    def test_rc8_finish_run_requires_recoverable_handoff_evidence(self):
+        # RC8 (f): succeeded exige evidencia de handoff recuperable/verificada
+        # por agente. Sin descriptor+registro → rechazado y la ronda sigue
+        # abierta; failed sí cierra. Registro truncado con chunks corruptos o
+        # eliminados también hace fallar get_handoff (nunca parcial como completo).
+        mock=str(ROOT/"test"/"opencode-mock.mjs")
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,FACTORY_STATE_DIR=d,FACTORY_NATIVE_OPENCODE_ENABLED="1",FACTORY_NATIVE_OPENCODE_MOCK=mock,FACTORY_NATIVE_OPENCODE_TIMEOUT_MS="30000")
+            dbp=os.path.join(d,"control-center","control-center.sqlite")
+            # --- Caso 1: agente forzado a succeeded SIN handoff ---
+            tid1=body(rpc("ledger.mjs",[tool(1,"create_task",{"objective":"RC8 finish sin evidencia"})],ROOT,env)[0])["threadId"]
+            seed_assignments(d,agents=("architect",))
+            rid1=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid1,"roster":["architect"]})],ROOT,env)[0])["runId"]
+            with _conn(dbp) as c:
+                c.execute("UPDATE execution_agents SET status='succeeded',finished_at=datetime('now') WHERE run_id=?",(rid1,))
+            rej=rpc("ledger.mjs",[tool(1,"finish_run",{"runId":rid1,"status":"succeeded","objectiveStatus":"achieved","testsStatus":"passed"})],ROOT,env)[0]
+            self.assertTrue(rej["result"]["isError"])
+            self.assertIn("handoff",rej["result"]["content"][0]["text"])
+            self.assertIn("architect",rej["result"]["content"][0]["text"])
+            snap=body(rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid1})],ROOT,env)[0])
+            self.assertEqual(snap["run"]["status"],"running")
+            self.assertNotIn("run-finished",{e["kind"] for e in snap["events"]})
+            closed=body(rpc("ledger.mjs",[tool(1,"finish_run",{"runId":rid1,"status":"failed"})],ROOT,env)[0])
+            self.assertEqual(closed["status"],"failed")
+            # --- Caso 2/3: registro truncado REAL con chunks corruptos/eliminados ---
+            tid2=body(rpc("ledger.mjs",[tool(1,"create_task",{"objective":"RC8 registro truncado alterado"})],ROOT,env)[0])["threadId"]
+            rid2=body(rpc("ledger.mjs",[tool(1,"start_run",{"threadId":tid2,"roster":["architect"]})],ROOT,env)[0])["runId"]
+            ok=rpc("delegate.mjs",[tool(1,"run_delegation",{"runId":rid2,"agentId":"architect","instructions":"INFORME_LARGO_2 analiza el alcance completo"})],ROOT,env)[0]
+            self.assertFalse(ok["result"].get("isError"),ok["result"]["content"][0]["text"])
+            with _conn(dbp) as c:
+                row=c.execute("SELECT handoff_output_json FROM execution_agents WHERE run_id=?",(rid2,)).fetchone()
+            record=json.loads(row[0])
+            self.assertTrue(record["truncated"])
+            self.assertTrue(record["contentChunks"])
+            healthySha=record["sourceSha256"]
+            # Caso 2: un chunk corrupto ⇒ get_handoff falla y succeeded se rechaza
+            corrupt=json.loads(json.dumps(record)); corrupt["contentChunks"][1]="corrupto"
+            with _conn(dbp) as c:
+                c.execute("UPDATE execution_agents SET handoff_output_json=? WHERE run_id=?",(json.dumps(corrupt),rid2))
+            gh=rpc("ledger.mjs",[tool(1,"get_handoff",{"runId":rid2,"agentId":"architect"})],ROOT,env)[0]
+            self.assertTrue(gh["result"]["isError"])
+            self.assertRegex(gh["result"]["content"][0]["text"],r"sha256|recuperable|sourceLength")
+            rej2=rpc("ledger.mjs",[tool(1,"finish_run",{"runId":rid2,"status":"succeeded","objectiveStatus":"achieved","testsStatus":"passed"})],ROOT,env)[0]
+            self.assertTrue(rej2["result"]["isError"])
+            self.assertIn("architect",rej2["result"]["content"][0]["text"])
+            snap2=body(rpc("ledger.mjs",[tool(1,"get_run",{"runId":rid2})],ROOT,env)[0])
+            self.assertEqual(snap2["run"]["status"],"running")
+            self.assertNotIn("run-finished",{e["kind"] for e in snap2["events"]})
+            # Caso 3: chunks eliminados de un registro truncado (legacy/incompleto)
+            missing=json.loads(json.dumps(record)); missing["contentChunks"]=None
+            with _conn(dbp) as c:
+                c.execute("UPDATE execution_agents SET handoff_output_json=? WHERE run_id=?",(json.dumps(missing),rid2))
+            gh3=rpc("ledger.mjs",[tool(1,"get_handoff",{"runId":rid2,"agentId":"architect"})],ROOT,env)[0]
+            self.assertTrue(gh3["result"]["isError"])
+            self.assertNotIn(healthySha,gh3["result"]["content"][0]["text"])
+            rej3=rpc("ledger.mjs",[tool(1,"finish_run",{"runId":rid2,"status":"succeeded"})],ROOT,env)[0]
+            self.assertTrue(rej3["result"]["isError"])
+            # failed sí cierra una ronda sin evidencia recuperable
+            closed2=body(rpc("ledger.mjs",[tool(1,"finish_run",{"runId":rid2,"status":"failed"})],ROOT,env)[0])
+            self.assertEqual(closed2["status"],"failed")
 
 
 DRIVER='import {collectSdkMessages, createSdkCollector} from ADAPTER_PATH;\nconst FINAL=\'{"candidates":[]}\';\nconst asst=(t)=>({type:"assistant",session_id:"s",message:{model:"m1",content:t?[{type:"text",text:t}]:[]}});\nconst ok=(extra={})=>({type:"result",subtype:"success",is_error:false,session_id:"s",result:FINAL,stop_reason:"end_turn",usage:{input_tokens:10,output_tokens:5},...extra});\nasync function* g(evts){for(const e of evts)yield e;}\nlet pass=0,fail=0;\nconst chk=(name,cond)=>{cond?pass++:fail++;console.log((cond?"PASS":"FAIL"),name);};\n// éxito con narración previa\nlet c=await collectSdkMessages(g([asst("narro"),asst(FINAL),ok()]));\nchk("éxito: text==result final",c.text===FINAL);\nchk("éxito: transcript conserva narración",c.transcriptText==="narro"+FINAL);\nchk("éxito: identidad observada",c.observedModelId==="m1"&&c.observedModelIds.includes("m1"));\n// sin terminal -> error\ntry{await collectSdkMessages(g([asst(FINAL)]));chk("sin terminal: throws",false);}catch(e){chk("sin terminal: throws sdk_terminal_missing",String(e.message).includes("sdk_terminal_missing"));}\n// truncado max_tokens (terminal con stop_reason)\ntry{await collectSdkMessages(g([asst(FINAL),ok({stop_reason:"max_tokens"})]));chk("truncado: throws",false);}catch(e){chk("truncado: throws sdk_truncated",String(e.message).includes("sdk_truncated"));}\n// error tipado\ntry{await collectSdkMessages(g([asst(FINAL),{type:"result",subtype:"error_during_execution",is_error:true,result:"boom"}]));chk("error: throws",false);}catch(e){chk("error: sdk_result_not_success",String(e.message).includes("sdk_result_not_success"));}\n// result no-string pese a success\ntry{await collectSdkMessages(g([asst(FINAL),{type:"result",subtype:"success",is_error:false,session_id:"s",result:123,usage:{}}]));chk("result no-string: throws",false);}catch(e){chk("result no-string: sdk_result_missing",String(e.message).includes("sdk_result_missing"));}\n// is_error true con subtype success\ntry{await collectSdkMessages(g([asst(FINAL),ok({is_error:true})]));chk("is_error: throws",false);}catch(e){chk("is_error: sdk_result_not_success",String(e.message).includes("sdk_result_not_success"));}\n// colector incremental: push parcial no entrega hasta finish\nconst col=createSdkCollector(); col.push(asst("x"));\ntry{col.finish();chk("finish prematuro: throws",false);}catch(e){chk("finish prematuro: throws",true);}\n// Misión VII §6: structured_output del terminal se expone tal cual, sin sustituir a text\nlet c2=await collectSdkMessages(g([asst("narro"),ok({structured_output:{candidates:[]}})]));\nchk("structured_output expuesto sin sustituir text", c2.text===FINAL && JSON.stringify(c2.structuredOutput)===\'{\"candidates\":[]}\');\nconsole.log(`TOTAL pass=${pass} fail=${fail}`);\nprocess.exit(fail?1:0);\n'

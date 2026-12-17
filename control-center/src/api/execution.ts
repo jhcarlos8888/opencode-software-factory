@@ -48,8 +48,10 @@ import {
 } from "./orchestration.js";
 import {
   resolveAdaptiveHarness, adaptiveRosterFromPlan, deriveWavePlan, parseSpecialistRequests,
-  type AdaptiveHarnessProfile
+  type AdaptiveHarnessProfile, type AdaptiveTier
 } from "./adaptive-harness.js";
+import { planAdaptiveBudget, planWaveConcurrency } from "./adaptive-optimization.js";
+import { buildSelectiveSkillContextReport } from "./selective-context.js";
 import {
   addExecutionEvent, addWorkMessage, createExecutionDecision, createExecutionRecords, getClaudeProviderPreference,
   getExecutionApprovalEvents, getExecutionShellToolEvents, getExecutionDecision, getExecutionRunStatus, getExecutionSnapshot, getLatestExecutionId, getWorkThreadSnapshot, listAssignments, listFavoriteModels,
@@ -1169,7 +1171,8 @@ export function makeAgentPrompt(
   handoffId: string,
   taskChangesExpected: boolean,
   instructionFileContext = "",
-  adaptive: AdaptiveHarnessProfile | null = null
+  adaptive: AdaptiveHarnessProfile | null = null,
+  selectiveSkillContext = ""
 ): string {
   const nl = String.fromCharCode(10);
   if (getExecutionSnapshot(agent.runId)?.run.configurationSnapshot?.directMode) {
@@ -1216,8 +1219,26 @@ export function makeAgentPrompt(
   // su mandato es comparar los informes completos. Los originales permanecen
   // íntegros en el ledger SQLite y nunca se presentan los extractos como tales.
   const selectiveHandoffs = adaptive?.selectiveHandoffs === true && agent.agentId !== "cloud-arbiter";
+  // Fase 10 (opt-in, adaptiveOptimization): presupuestos de la vista selectiva
+  // planificados por rol/nivel con planAdaptiveBudget, SIEMPRE dentro de las
+  // cápsulas y suelos base existentes (nunca superan los límites). El nivel se
+  // lee del snapshot de la ejecución (1-4; cualquier otro valor ⇒ nivel 4,
+  // cápsulas exactas). Sin la marca, renderSelectiveHandoffBlock se invoca con
+  // sus valores por defecto exactos: los prompts adaptativos y tradicionales
+  // previos permanecen byte-idénticos.
+  const adaptiveBudgetPlan = selectiveHandoffs && adaptive?.adaptiveOptimization === true
+    ? (() => {
+        const snapshotTier = getExecutionSnapshot(agent.runId)?.run.configurationSnapshot?.adaptiveTier;
+        const tier: AdaptiveTier = snapshotTier === 1 || snapshotTier === 2 || snapshotTier === 3 || snapshotTier === 4
+          ? snapshotTier
+          : 4;
+        return planAdaptiveBudget({ agentId: agent.agentId, tier, changesExpected: taskChangesExpected });
+      })()
+    : null;
   const previous = selectiveHandoffs
-    ? previousResults.map((item) => renderSelectiveHandoffBlock(item))
+    ? previousResults.map((item) => adaptiveBudgetPlan
+        ? renderSelectiveHandoffBlock(item, adaptiveBudgetPlan.selectiveHandoff)
+        : renderSelectiveHandoffBlock(item))
         .join(nl + nl + "--- SIGUIENTE HANDOFF (EXTRACTO) ---" + nl + nl)
     : previousResults.map((item) => {
     const metadata = item.handoffOutput;
@@ -1325,6 +1346,16 @@ export function makeAgentPrompt(
         "HANDOFFS PREVIOS EN VISTA SELECTIVA: los extractos que recibes son deterministas y etiquetados; su SHA-256 distinto del original y las longitudes originales viajan en cada bloque. El informe íntegro está en el ledger de la ejecución; no declares haber leído el original completo ni cites secciones ausentes del extracto."
       ]),
       ""
+    ] : []),
+    // Contexto selectivo de skills (harness adaptativo): sección PURAMENTE
+    // ADITIVA. Solo se emite cuando la selección determinista es segura; con
+    // "" el prompt queda byte a byte idéntico al baseline. No elimina ni
+    // recorta roleInstructions, el protocolo universal, skillContent ni los
+    // handoffs.
+    ...(selectiveSkillContext ? [
+      "CONTEXTO SELECTIVO DE SKILLS (EVIDENCIA ÍNTEGRA CON PROCEDENCIA):",
+      "Referencia complementaria de procedencia del catálogo local de skills; no sustituye tus instrucciones ni el contenido de los handoffs.",
+      selectiveSkillContext
     ] : []),
     previous
       ? (selectiveHandoffs
@@ -1913,6 +1944,19 @@ async function executeRun(
                 : [])
             ].join(String.fromCharCode(10))
           : structuralContext;
+        // Contexto selectivo de skills (solo con harness adaptativo activo y
+        // el mecanismo habilitado). Fallback o error ⇒ "" ⇒ prompt idéntico.
+        let selectiveSkillContext = "";
+        if (workflow.adaptive?.selectiveContext === true) {
+          const selectiveReport = await buildSelectiveSkillContextReport(factoryRoot, agent.agentId, instructions);
+          selectiveSkillContext = selectiveReport.context;
+          addLog(state.runId, "SELECTIVE-CONTEXT", selectiveReport.selection.fallback ? "warning" : "success",
+            selectiveReport.selection.fallback
+              ? "CONTEXTO SELECTIVO: modo=full fallback=true motivo=" + selectiveReport.selection.reason
+              : "CONTEXTO SELECTIVO: modo=selected skills=" +
+                selectiveReport.selection.selected.map((skill) => skill.id + "[sha256:" + skill.sha256 + "]").join(","),
+            agent.id);
+        }
         const prompt = makeAgentPrompt(
           agent, instructions, roleInstructions,
           agentStructuralContext + (unavailableInbound.length
@@ -1921,7 +1965,7 @@ async function executeRun(
               ". Consulta el ledger de la ronda para conocer sus errores; no afirmes haber recibido sus informes."
             : ""),
           deliverableInbound, handoffId, taskPlan.changesExpected, workflow.instructionFileContext,
-          workflow.adaptive
+          workflow.adaptive, selectiveSkillContext
         );
         const output = agent.engine === "opencode"
           ? await runOpenCodeAgent(state, agent, projectPath, factoryRoot, prompt)
@@ -2017,7 +2061,35 @@ async function executeRun(
       const waveAgents = eligible.filter((agent) => agentIds.includes(agent.agentId));
       if (!waveAgents.length || state.cancelled) return;
       const waveStartedAt = new Date().toISOString();
-      const groups: Array<{ engine: EngineId; agents: AgentInput[] }> = [
+      // Fase 10 (opt-in): con adaptiveOptimization, los grupos de la ola se
+      // derivan del planificador de concurrencia determinista (claude antes
+      // que opencode, orden estable por motor, sin dependencias implícitas
+      // entre miembros canónicos de la ola) y se registra un resumen compacto
+      // de serialización/paralelismo. Sin la marca, el código original de
+      // grupos permanece intacto (comportamiento por defecto byte-idéntico).
+      // El planificador recibe entradas controladas: un fallo propaga (no hay
+      // fallback silencioso a otros agrupamientos).
+      const plannedGroups = workflow.adaptive?.adaptiveOptimization === true
+        ? (() => {
+            const concurrencyPlan = planWaveConcurrency(waveId, waveAgents.map((agent) => ({
+              agentId: agent.agentId,
+              engine: agent.engine
+            })));
+            const firstStage = concurrencyPlan.stages[0];
+            const groups = (firstStage?.groups ?? []).map((group) => ({
+              engine: group.engine as EngineId,
+              agents: group.agentIds.map((agentId) => waveAgents.find((agent) => agent.agentId === agentId)!)
+            })).filter((group) => group.agents.length > 0);
+            addLog(state.runId, "ORCHESTRATOR", "info",
+              "OLA " + waveId + " (concurrencia planificada): " + groups.length +
+              " grupo(s) de motor · " + concurrencyPlan.serializedSameEnginePairs.length +
+              " par(es) serializado(s) dentro del mismo motor · " +
+              concurrencyPlan.independentPairs.length + " par(es) independiente(s) entre motores · " +
+              (firstStage?.parallel ? "paralelo entre motores" : "serial en un solo motor") + ".");
+            return groups;
+          })()
+        : null;
+      const groups: Array<{ engine: EngineId; agents: AgentInput[] }> = plannedGroups ?? [
         { engine: "claude" as EngineId, agents: waveAgents.filter((agent) => agent.engine === "claude") },
         { engine: "opencode" as EngineId, agents: waveAgents.filter((agent) => agent.engine === "opencode") }
       ].filter((group) => group.agents.length > 0);

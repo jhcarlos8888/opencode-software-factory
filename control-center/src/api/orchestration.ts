@@ -15,9 +15,17 @@ export interface HandoffOutputRecord {
   truncated: boolean;
   sourceIdentityVerified: boolean;
   idAuthor?: HandoffIdAuthor;
+  /** SHA-256 del original COMPLETO (envelope con ID si aplica); distinto del sha256 de la vista inline cuando hay truncamiento. */
+  sourceSha256?: string;
+  /** Troceado EXACTO del original completo (bloques de 12000) cuando la vista inline está truncada. */
+  contentChunks?: string[];
+  /** El original completo quedó persistido y es recuperable/verificable. */
+  sourceStoredFully?: boolean;
+  /** Número de trozos del original (1 cuando cabe entero en la vista). */
+  sourceChunkCount?: number;
 }
 
-export type HandoffOutputMetadata = Omit<HandoffOutputRecord, "content">;
+export type HandoffOutputMetadata = Omit<HandoffOutputRecord, "content" | "contentChunks">;
 
 export interface HandoffDescriptor {
   id: string;
@@ -40,6 +48,16 @@ export interface HandoffDescriptor {
   sourceIdentityVerified?: boolean;
   idAuthor?: HandoffIdAuthor;
   contentIntegrityVerified?: boolean;
+  /** SHA-256 del original completo (coherente con el registro del handoff). */
+  sourceSha256?: string;
+  /** El original completo del emisor quedó persistido y es recuperable. */
+  sourceStoredFully?: boolean;
+  /** Número de trozos en los que se persistió el original completo. */
+  sourceChunkCount?: number;
+  /** El original completo fue reconstruido y verificado contra sourceSha256/longitudes. */
+  originalIntegrityVerified?: boolean;
+  /** Provenance of the persisted report, independent of its hash. */
+  sourceProvenance?: "runtime-observed" | "declared";
   deliveredAt: string;
 }
 
@@ -438,59 +456,41 @@ export function extractOpenCodeTokenUsage(payload: unknown, session?: unknown): 
 
 /** Conteo de herramientas realmente invocadas por un turno OpenCode, desde
  * las partes/content de los mensajes devueltos por serve. Formas vivas:
- * v1 {parts:[{type:"tool",tool:string}]} y v2 (rutas /api/session/:id/message)
- * SessionMessageAssistant {content:[{type:"tool",name:string}]} según los
- * tipos del SDK instalado (@opencode-ai/sdk v2, tipos ToolPart /
- * SessionMessageAssistantTool). Solo nombres y conteos; sin contenido.
- * Huella normalizada: hash SHA-256 de los primeros 32 chars del argumento,
- * decalado a los primeros 8 chars hex (16^8 = 4 mil millones de combinaciones).
- * Payload sin evidencia válida ⇒ {} (jamás inventar llamadas). */
+ * v1 {parts:[{type:"tool",tool:string}]} y v2 {content:[{type:"tool",name:string}]}
+ * (evidenciadas en las fixtures del propio repo; los tipos de @opencode-ai/sdk
+ * NO están instalados en este workspace, así que no se declaran).
+ * Contrato: Record<string, number> de NOMBRE de herramienta → conteo. Acepta
+ * un array de mensajes o {data:[...]}; ignora partes inválidas. Solo nombres y
+ * conteos; sin contenido, agente ni huellas (eso es telemetría complementaria,
+ * ver trackCodeToolUsage). Payload sin evidencia válida ⇒ {} (jamás inventar). */
 export function countOpenCodeToolCalls(payload: unknown): Record<string, number> {
-  const counts: Record<string, number> = {};
-  const add = (name: unknown) => { if (typeof name === "string" && name.trim()) counts[name] = (counts[name] ?? 0) + 1; };
-  const fingerprintArg = (arg: unknown): string => {
-    if (typeof arg === "string" && arg.length > 0) {
-      const prefix = arg.substring(0, Math.min(32, arg.length));
-      return createHash("sha256").update(prefix).digest("hex").substring(0, 8);
-    }
-    return "none";
-  };
+  // Agregado en Map (prototipo inalterable): una herramienta llamada
+  // "constructor"/"toString" queda como dato propio, sin herencia ni NaN.
+  const counts = new Map<string, number>();
+  const add = (name: unknown) => { if (typeof name === "string" && name.trim()) counts.set(name, (counts.get(name) ?? 0) + 1); };
   let list: unknown[] = [];
   if (Array.isArray(payload)) list = payload;
   else if (payload && typeof payload === "object" && Array.isArray((payload as { data?: unknown }).data)) list = (payload as { data: unknown[] }).data;
   for (const m of list) {
     if (!m || typeof m !== "object") continue;
-    const msg = m as { parts?: unknown; content?: unknown; info?: { agent?: string } };
-    // Forma v1: parts[].tool + argumento opcional
+    const msg = m as { parts?: unknown; content?: unknown };
+    // Forma v1: parts[].tool
     if (Array.isArray(msg.parts)) for (const part of msg.parts) {
       if (!part || typeof part !== "object") continue;
-      const pt = part as { type?: unknown; tool?: unknown; argument?: unknown };
-      if (pt.type === "tool" && typeof pt.tool === "string") {
-        const agent = msg.info?.agent ?? "unknown";
-        add(pt.tool);
-        // Fingerprint normalizado del argumento para distinguir llamadas idénticas
-        // de búsquedas con argumentos variables
-        const fp = fingerprintArg(pt.argument);
-        const fpKey = agent + ":" + pt.tool + ":" + fp;
-        // Almacenar fingerprint count separada (tipo number, compatible con contrato)
-        counts[fpKey] = (counts[fpKey] ?? 0) + 1;
-      }
+      const pt = part as { type?: unknown; tool?: unknown };
+      if (pt.type === "tool") add(pt.tool);
     }
-    // Forma v2: content[].name + argumento opcional
+    // Forma v2: content[].name
     if (Array.isArray(msg.content)) for (const item of msg.content) {
       if (!item || typeof item !== "object") continue;
-      const it = item as { type?: unknown; name?: unknown; argument?: unknown };
-      if (it.type === "tool" && typeof it.name === "string") {
-        const agent = msg.info?.agent ?? "unknown";
-        add(it.name);
-        // Fingerprint normalizado del argumento
-        const fp = fingerprintArg(it.argument);
-        const fpKey = agent + ":" + it.name + ":" + fp;
-        counts[fpKey] = (counts[fpKey] ?? 0) + 1;
-      }
+      const it = item as { type?: unknown; name?: unknown };
+      if (it.type === "tool") add(it.name);
     }
   }
-  return counts;
+  // Conversión final a objeto plano: cada clave se define como propiedad
+  // PROPIA (Object.fromEntries usa CreateDataProperty, jamás el setter de
+  // Object.prototype), así "__proto__" serializa como clave y no altera nada.
+  return Object.fromEntries(counts);
 }
 
 /** Claude SDK's result event is the canonical final text for a completed turn.
@@ -505,8 +505,28 @@ export function extractClaudeFinalText(message: unknown): string | null {
 }
 
 export const MAX_HANDOFF_OUTPUT_CHARS = 48000;
+/** Límite de seguridad EXPLÍCITO para almacenar el original completo de un
+ * handoff (troceado exacto en `contentChunks`). Superarlo es un fallo
+ * declarado (RangeError), jamás una pérdida silenciosa de contenido. */
+export const MAX_HANDOFF_STORED_CHARS = 2_000_000;
 const HANDOFF_TRUNCATION_MARKER =
   "\n\n...[FRAGMENTO INTERMEDIO OMITIDO: HANDOFF INCOMPLETO]...\n\n";
+const HANDOFF_CHUNK_CHARS = 12000;
+
+function sha256Hex(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+/** Trocea un texto EXACTO en bloques de tamaño fijo; la concatenación
+ * reconstruye el original byte a byte. */
+function chunkExact(source: string, chunkChars = HANDOFF_CHUNK_CHARS): string[] {
+  if (!source.length) return [""];
+  const chunks: string[] = [];
+  for (let offset = 0; offset < source.length; offset += chunkChars) {
+    chunks.push(source.slice(offset, offset + chunkChars));
+  }
+  return chunks;
+}
 
 export function prepareHandoffOutput(
   output: string,
@@ -516,13 +536,25 @@ export function prepareHandoffOutput(
   if (!Number.isInteger(maxLength) || maxLength < handoffId.length + HANDOFF_TRUNCATION_MARKER.length + 32) {
     throw new RangeError("El límite del handoff es demasiado pequeño para conservar su identidad y el marcador de integridad.");
   }
-  const normalized = output.trimStart();
+  const normalized = output; // preserve observed whitespace, including indentation
   const sourceIdentityVerified = hasHandoffIdAtStart(normalized, handoffId);
   const envelope = sourceIdentityVerified
     ? normalized
     : handoffId + "\n\n[Identificador añadido por el orquestador: la respuesta original no comenzó con el ID esperado.]\n\n" + normalized;
+  if (envelope.length > MAX_HANDOFF_STORED_CHARS) {
+    throw new RangeError(
+      "El original del handoff " + handoffId + " mide " + envelope.length +
+      " caracteres y supera el límite de almacenamiento íntegro MAX_HANDOFF_STORED_CHARS=" +
+      MAX_HANDOFF_STORED_CHARS + ": NO se declara completo ni se guarda parcialmente sin aviso."
+    );
+  }
   let content = envelope;
   let truncated = false;
+  // El original completo SIEMPRE queda almacenado en trozos exactos (la vista
+  // inline es solo una vista): mientras quepa en MAX_HANDOFF_STORED_CHARS es
+  // recuperable y verificable, truncado o no.
+  const contentChunks = chunkExact(envelope);
+  const sourceChunkCount = contentChunks.length;
   if (envelope.length > maxLength) {
     truncated = true;
     const available = maxLength - HANDOFF_TRUNCATION_MARKER.length;
@@ -532,16 +564,162 @@ export function prepareHandoffOutput(
       HANDOFF_TRUNCATION_MARKER +
       (suffixLength > 0 ? envelope.slice(-suffixLength) : "");
   }
+  const sourceSha256 = sha256Hex(envelope);
   return {
     content,
-    sha256: createHash("sha256").update(content, "utf8").digest("hex"),
+    sha256: sha256Hex(content),
     contentLength: content.length,
     sourceLength: envelope.length,
     contentByteLength: Buffer.byteLength(content, "utf8"),
     sourceByteLength: Buffer.byteLength(envelope, "utf8"),
     truncated,
     sourceIdentityVerified,
-    idAuthor: sourceIdentityVerified ? "agent" : "orchestrator"
+    idAuthor: sourceIdentityVerified ? "agent" : "orchestrator",
+    sourceSha256,
+    contentChunks,
+    sourceStoredFully: true,
+    sourceChunkCount
+  };
+}
+
+export interface RecoveredHandoffOriginal {
+  content: string;
+  /** SHA-256 del original completo reconstruido. */
+  sha256: string;
+  length: number;
+  byteLength: number;
+  /** SHA-256 de la vista inline persistida (`record.content`). */
+  contentSha256: string;
+  inlineContentLength: number;
+  viewTruncated: boolean;
+  storedFully: boolean;
+  chunkCount: number;
+}
+
+const HEX64 = /^[a-f0-9]{64}$/;
+
+/** Reconstruye y VERIFICA el original completo de un handoff a partir del
+ * registro persistido. Nunca devuelve un contenido parcial presentado como
+ * completo: cualquier incoherencia (hash, longitud, trozos ausentes o
+ * corruptos, registro truncado sin trozos) lanza un Error explícito. */
+export function recoverHandoffOriginal(
+  record: HandoffOutputRecord | null | undefined
+): RecoveredHandoffOriginal {
+  if (!record || typeof record !== "object") {
+    throw new Error("recoverHandoffOriginal: registro de handoff ausente o inválido.");
+  }
+  const inline = record.content;
+  const inlineSha256 = record.sha256;
+  if (typeof inline !== "string" || !inline.length) {
+    throw new Error("recoverHandoffOriginal: el registro no tiene vista inline (content) verificable.");
+  }
+  if (typeof inlineSha256 !== "string" || !HEX64.test(inlineSha256)) {
+    throw new Error("recoverHandoffOriginal: sha256 de la vista inline ausente o malformado.");
+  }
+  if (typeof record.contentLength !== "number" || record.contentLength !== inline.length) {
+    throw new Error(
+      "recoverHandoffOriginal: contentLength (" + String(record.contentLength) +
+      ") no coincide con la vista inline real (" + inline.length + " caracteres)."
+    );
+  }
+  if (sha256Hex(inline) !== inlineSha256) {
+    throw new Error("recoverHandoffOriginal: la vista inline no coincide con su sha256; registro alterado.");
+  }
+  const contentSha256 = inlineSha256;
+  const inlineContentLength = inline.length;
+  if (record.truncated !== true) {
+    // Sin truncamiento, la vista inline ES el original completo.
+    if (record.sourceStoredFully === false) {
+      throw new Error("recoverHandoffOriginal: registro no truncado declarado sin almacenamiento íntegro; incoherencia.");
+    }
+    if (record.sourceLength !== undefined && record.sourceLength !== inline.length) {
+      throw new Error(
+        "recoverHandoffOriginal: sourceLength (" + String(record.sourceLength) +
+        ") no coincide con la vista completa (" + inline.length + " caracteres)."
+      );
+    }
+    if (record.sourceSha256 !== undefined && record.sourceSha256 !== sha256Hex(inline)) {
+      throw new Error("recoverHandoffOriginal: sourceSha256 no coincide con la vista completa; registro incoherente.");
+    }
+    if (record.contentByteLength !== undefined && record.contentByteLength !== Buffer.byteLength(inline, "utf8")) {
+      throw new Error("recoverHandoffOriginal: contentByteLength no coincide con la vista completa.");
+    }
+    if (record.sourceByteLength !== undefined && record.sourceByteLength !== Buffer.byteLength(inline, "utf8")) {
+      throw new Error("recoverHandoffOriginal: sourceByteLength no coincide con la vista completa.");
+    }
+    // Si el registro también guarda trozos exactos del original, se verifican.
+    if (Array.isArray(record.contentChunks) && record.contentChunks.length) {
+      if (record.contentChunks.some((chunk) => typeof chunk !== "string")) {
+        throw new Error("recoverHandoffOriginal: trozos inválidos en un registro no truncado; registro alterado.");
+      }
+      if (record.sourceChunkCount !== undefined && record.sourceChunkCount !== record.contentChunks.length) {
+        throw new Error("recoverHandoffOriginal: sourceChunkCount no coincide con los trozos.");
+      }
+      if ((record.contentChunks as string[]).join("") !== inline) {
+        throw new Error("recoverHandoffOriginal: los trozos no reconstruyen la vista completa; registro alterado.");
+      }
+    }
+    return {
+      content: inline,
+      sha256: record.sourceSha256 ?? inlineSha256,
+      length: inline.length,
+      byteLength: Buffer.byteLength(inline, "utf8"),
+      contentSha256,
+      inlineContentLength,
+      viewTruncated: false,
+      storedFully: true,
+      chunkCount: record.sourceChunkCount ?? 1
+    };
+  }
+  // Truncado: el original completo vive SOLO en los trozos exactos.
+  if (record.sourceStoredFully === false) {
+    throw new Error(
+      "recoverHandoffOriginal: el registro truncado declara sourceStoredFully=false; el original no está almacenado íntegro y no se puede recuperar de forma verificable."
+    );
+  }
+  if (!Array.isArray(record.contentChunks) || !record.contentChunks.length ||
+      record.contentChunks.some((chunk) => typeof chunk !== "string")) {
+    throw new Error(
+      "recoverHandoffOriginal: registro truncado sin contentChunks completos; el original no es recuperable (registro legacy o incompleto)."
+    );
+  }
+  const chunks = record.contentChunks as string[];
+  if (record.sourceChunkCount !== undefined && record.sourceChunkCount !== chunks.length) {
+    throw new Error(
+      "recoverHandoffOriginal: sourceChunkCount (" + String(record.sourceChunkCount) +
+      ") no coincide con el número de trozos (" + chunks.length + ")."
+    );
+  }
+  if (typeof record.sourceSha256 !== "string" || !HEX64.test(record.sourceSha256)) {
+    throw new Error("recoverHandoffOriginal: registro truncado sin sourceSha256 (64 hex); original no verificable.");
+  }
+  const joined = chunks.join("");
+  if (record.sourceLength !== undefined && joined.length !== record.sourceLength) {
+    throw new Error(
+      "recoverHandoffOriginal: la reconstrucción mide " + joined.length +
+      " caracteres pero sourceLength declara " + String(record.sourceLength) + "."
+    );
+  }
+  if (record.sourceByteLength !== undefined && record.sourceByteLength !== Buffer.byteLength(joined, "utf8")) {
+    throw new Error("recoverHandoffOriginal: sourceByteLength no coincide con el original reconstruido.");
+  }
+  const joinedSha256 = sha256Hex(joined);
+  if (joinedSha256 !== record.sourceSha256) {
+    throw new Error(
+      "recoverHandoffOriginal: sha256 del original reconstruido (" + joinedSha256 +
+      ") no coincide con sourceSha256 (" + record.sourceSha256 + "); trozos corruptos o incompletos."
+    );
+  }
+  return {
+    content: joined,
+    sha256: joinedSha256,
+    length: joined.length,
+    byteLength: Buffer.byteLength(joined, "utf8"),
+    contentSha256,
+    inlineContentLength,
+    viewTruncated: true,
+    storedFully: true,
+    chunkCount: chunks.length
   };
 }
 
@@ -694,6 +872,35 @@ export function createHandoffDescriptor(
     (payload.idAuthor === "agent" || payload.idAuthor === "orchestrator");
   const contentIntegrityVerified = hashMatches && characterLengthMatches &&
     sourceCharacterLengthMatches && metadataComplete;
+  // Integridad del ORIGINAL completo (no de la vista): se verifica reconstruyendo
+  // el original desde el registro (content si no está truncado; contentChunks si
+  // lo está) contrastando sourceLength/sourceSha256. Registros legacy sin
+  // sourceSha256: solo se acredita si la vista completa coincide con el original
+  // declarado; un truncado legacy sin trozos NO es recuperable y se marca false.
+  let sourceStoredFully = false;
+  let sourceChunkCountOut = 1;
+  let originalIntegrityVerified = false;
+  if (typeof payload.sourceSha256 === "string" && /^[a-f0-9]{64}$/.test(payload.sourceSha256)) {
+    try {
+      const recovered = recoverHandoffOriginal(payload);
+      sourceStoredFully = recovered.storedFully;
+      sourceChunkCountOut = recovered.chunkCount;
+      originalIntegrityVerified = true;
+    } catch {
+      originalIntegrityVerified = false;
+      sourceStoredFully = false;
+      sourceChunkCountOut = payload.sourceChunkCount ?? 1;
+    }
+  } else if (!payload.truncated) {
+    sourceStoredFully = contentIntegrityVerified && payload.sourceLength === payload.contentLength;
+    sourceChunkCountOut = 1;
+    originalIntegrityVerified = sourceStoredFully;
+  } else {
+    // Legacy truncado sin trozos: el original no es recuperable/verificable.
+    sourceStoredFully = false;
+    sourceChunkCountOut = payload.sourceChunkCount ?? 1;
+    originalIntegrityVerified = false;
+  }
   return {
     id: result.handoffId,
     fromAgent: result.agentId,
@@ -715,6 +922,10 @@ export function createHandoffDescriptor(
     sourceIdentityVerified: payload.sourceIdentityVerified,
     idAuthor: payload.idAuthor,
     contentIntegrityVerified,
+    sourceSha256: payload.sourceSha256,
+    sourceStoredFully,
+    sourceChunkCount: sourceChunkCountOut,
+    originalIntegrityVerified,
     deliveredAt: new Date().toISOString()
   };
 }
@@ -1208,74 +1419,246 @@ export function buildExecutionSummary(input: {
 
 
 
-/** Telemetría complementaria de llamadas a herramientas OpenCode.
- * Añade seguimiento de identidad, huellas de argumentos, únicas y repeticiones.
- * No modifica countOpenCodeToolCalls (contrato existente).
- */
-export function trackCodeToolUsage(payload: unknown): Record<string, unknown> {
-  const identities: Record<string, string[]> = {};
-  const unique_count: Record<string, number> = {};
-  const repeat_count: Record<string, number> = {};
-  const progress: Record<string, boolean> = {};
-  const missing_telemetry: Record<string, boolean> = {};
+/** Telemetría complementaria de llamadas a herramientas OpenCode (función
+ * SEPARADA de countOpenCodeToolCalls, cuyo contrato de nombres→conteos queda
+ * intacto). Sobre los mensajes del turno:
+ * - Identidad de llamada: `id`/`callID`/`callId`/`toolCallId`/`toolCallID`.
+ *   Eventos o mensajes repetidos con la misma identidad NO cuentan doble
+ *   (se registran en `duplicates`); llamadas sin identidad se deduplican por
+ *   huella determinista del mensaje+posición y se marcan como telemetría
+ *   incompleta (identity se declara, jamás se inventa).
+ * - Huella de argumento SOLO con evidencia explícita (state.input, argument,
+ *   args o input). El argumento completo se normaliza de forma determinista
+ *   (JSON canónico con claves ordenadas) y se hashea ENTERO con SHA-256
+ *   (prefijo hex de 16 chars). Sin argumento no hay huella. El argumento
+ *   crudo NUNCA se almacena: solo la huella.
+ * - Distinción: llamadas totales (`calls`/`totalCalls`), únicas por huella
+ *   (`unique_count`), repeticiones exactas de misma herramienta+huella en
+ *   llamadas distintas (`repeat_count`), progreso (`progress`: ≥2 huellas
+ *   distintas a lo largo del orden de mensajes) y `missing_telemetry` cuando
+ *   falta argumento, identidad o resultado/estado (state.status/state.type o
+ *   result). Datos ausentes ⇒ estado desconocido; jamás se inventan.
+ * Formas aceptadas (evidenciadas en el repo; los tipos de @opencode-ai/sdk no
+ * están instalados en este workspace): v1 {parts:[{type:"tool",tool}]} y
+ * v2 {content:[{type:"tool",name,...}]}, a nivel raíz array o {data:[...]}.
+ * Todo el resultado es JSON-serializable y acotado (sin argumentos crudos). */
+export interface OpenCodeToolTelemetry {
+  telemetryStatus: "empty" | "complete" | "partial";
+  totalCalls: number;
+  duplicates: number;
+  identities: Record<string, string[]>;
+  calls: Record<string, number>;
+  unique_count: Record<string, number>;
+  repeat_count: Record<string, number>;
+  fingerprints: Record<string, string[]>;
+  progress: Record<string, boolean>;
+  missing_telemetry: Record<string, boolean>;
+  unknown: { withoutIdentity: number; withoutArgument: number; withoutResult: number; withoutFingerprint: number };
+}
 
-  const add_identity = (agent: string, tool: string) => {
-    if (!identities[agent]) identities[agent] = [];
-    if (!identities[agent].includes(tool)) identities[agent].push(tool);
-  };
-  const add_unique = (agent: string, count: number) => {
-    unique_count[agent] = count;
-  };
-  const add_repeat = (agent: string, tool: string) => {
-    const key = agent + ':' + tool;
-    repeat_count[key] = (repeat_count[key] ?? 0) + 1;
-  };
-  const add_progress = (agent: string, tool: string, changed: boolean) => {
-    const key = agent + ':' + tool;
-    progress[key] = changed;
-  };
-  const add_missing = (agent: string, tool: string) => {
-    const key = agent + ':' + tool;
-    missing_telemetry[key] = true;
-  };
+interface OpenCodeToolCallRecord {
+  shape: "v1" | "v2";
+  tool: string;
+  agent: string | null;
+  identity: string | null;
+  hasArgument: boolean;
+  fingerprint: string | null;
+  hasResult: boolean;
+  messageKey: string;
+  partIndex: number;
+}
 
+/** JSON canónico determinista (claves ordenadas, profundidad acotada) o null
+ * si el valor no es serializable de forma estable. Un ciclo, una profundidad
+ * mayor que MAX_DEPTH o un valor no serializable de forma estable (undefined,
+ * función, símbolo) invalidan TODA la serialización: se devuelve null y nunca
+ * una cadena truncada (una cadena parcial fabricaría una huella estable de
+ * argumentos que nunca se vieron completos). */
+function canonicalJsonStable(value: unknown): string | null {
+  const MAX_DEPTH = 32;
+  // Centinela interno de fallo: se propaga hacia arriba y jamás aparece en
+  // el resultado (toda la función devuelve null si algún nodo falla).
+  const FAIL = Symbol("canonicalJsonStable.fail");
+  const seen = new WeakSet<object>();
+  const walk = (v: unknown, depth: number): unknown => {
+    if (v === null || typeof v === "string" || typeof v === "boolean") return v;
+    if (typeof v === "number") return Number.isFinite(v) ? v : String(v);
+    if (typeof v === "bigint") return v.toString();
+    if (typeof v === "undefined" || typeof v === "function" || typeof v === "symbol") return FAIL;
+    if (typeof v !== "object" || depth > MAX_DEPTH) return FAIL;
+    if (seen.has(v)) return FAIL;
+    seen.add(v);
+    try {
+      if (Array.isArray(v)) {
+        const out: unknown[] = [];
+        for (const x of v) {
+          const child = walk(x, depth + 1);
+          if (child === FAIL) return FAIL;
+          out.push(child);
+        }
+        return out;
+      }
+      if (v instanceof Date) return v.toISOString();
+      const source = v as Record<string, unknown>;
+      const out: Record<string, unknown> = {};
+      for (const key of Object.keys(source).sort()) {
+        const child = walk(source[key], depth + 1);
+        if (child === FAIL) return FAIL;
+        if (child !== undefined) out[key] = child;
+      }
+      return out;
+    } finally {
+      seen.delete(v);
+    }
+  };
+  try {
+    const canonical = walk(value, 0);
+    if (canonical === FAIL) return null;
+    return JSON.stringify(canonical);
+  } catch { return null; }
+}
+
+function sha256PrefixHex(text: string, chars: number): string {
+  return createHash("sha256").update(text, "utf8").digest("hex").slice(0, chars);
+}
+
+/** Extrae registros de llamada a herramienta (sin exponer argumentos crudos)
+ * de las formas v1/v2 evidenciadas. Uso interno de trackCodeToolUsage. */
+function collectOpenCodeToolCallRecords(payload: unknown): OpenCodeToolCallRecord[] {
   let list: unknown[] = [];
   if (Array.isArray(payload)) list = payload;
-  else if (payload && typeof payload === "object" && Array.isArray((payload as { data?: unknown }).data))
-    list = (payload as { data: unknown[] }).data;
-
-  const seen: Record<string, string> = {};
-
+  else if (payload && typeof payload === "object" && Array.isArray((payload as { data?: unknown }).data)) list = (payload as { data: unknown[] }).data;
+  const records: OpenCodeToolCallRecord[] = [];
   for (const m of list) {
     if (!m || typeof m !== "object") continue;
-    const msg = m as { parts?: unknown; content?: unknown; info?: { agent?: string } };
+    const msg = m as { parts?: unknown; content?: unknown; id?: unknown; agent?: unknown; info?: { id?: unknown; agent?: unknown } };
+    const messageCanonical = canonicalJsonStable(msg) ?? "";
+    const rawMsgId = typeof msg.info?.id === "string" && msg.info.id.trim() ? msg.info.id.trim()
+      : typeof msg.id === "string" && msg.id.trim() ? msg.id.trim() : null;
+    const messageKey = rawMsgId ?? sha256PrefixHex(messageCanonical, 16);
+    const rawAgent = typeof msg.info?.agent === "string" && msg.info.agent.trim() ? msg.info.agent.trim()
+      : typeof msg.agent === "string" && msg.agent.trim() ? msg.agent.trim() : null;
+    const scan = (items: unknown, shape: "v1" | "v2") => {
+      if (!Array.isArray(items)) return;
+      items.forEach((part, partIndex) => {
+        if (!part || typeof part !== "object") return;
+        const p = part as Record<string, unknown>;
+        if (p.type !== "tool") return;
+        const rawName = shape === "v1" ? p.tool : p.name;
+        if (typeof rawName !== "string" || !rawName.trim()) return;
+        const state = p.state && typeof p.state === "object" ? p.state as Record<string, unknown> : null;
+        // Evidencia de argumento: SOLO campos explícitos; undefined ⇒ sin dato.
+        let argument: unknown;
+        let hasArgument = false;
+        for (const candidate of [state?.input, p.argument, p.args, p.input]) {
+          if (candidate !== undefined) { argument = candidate; hasArgument = true; break; }
+        }
+        const canonical = hasArgument ? canonicalJsonStable(argument) : null;
+        const rawIdentity = p.id ?? p.callID ?? p.callId ?? p.toolCallId ?? p.toolCallID;
+        const identity = typeof rawIdentity === "string" && rawIdentity.trim() ? rawIdentity.trim() : null;
+        const rawResult = state?.status ?? state?.type ?? p.result;
+        const hasResult = typeof rawResult === "string" && rawResult.trim() !== "";
+        records.push({
+          shape,
+          tool: rawName.trim(),
+          agent: rawAgent,
+          identity,
+          hasArgument,
+          fingerprint: canonical !== null ? sha256PrefixHex(canonical, 16) : null,
+          hasResult,
+          messageKey,
+          partIndex
+        });
+      });
+    };
+    scan(msg.parts, "v1");
+    scan(msg.content, "v2");
+  }
+  return records;
+}
 
-    // Forma v1: parts[].tool
-    if (Array.isArray(msg.parts)) for (const part of msg.parts) {
-      if (!part || typeof part !== "object") continue;
-      const pt = part as { type?: unknown; tool?: unknown };
-      if (pt.type === "tool" && typeof pt.tool === "string") {
-        const agent = msg.info?.agent ?? "unknown";
-        add_identity(agent, pt.tool);
-      }
-    }
+export function trackCodeToolUsage(payload: unknown): OpenCodeToolTelemetry {
+  const records = collectOpenCodeToolCallRecords(payload);
+  // Agregadores internos en Map: un agente/herramienta llamado "__proto__",
+  // "constructor" o "toString" queda como clave de datos sin tocar el
+  // prototipo ni heredar funciones (ni NaN en los conteos).
+  const identities = new Map<string, string[]>();
+  const calls = new Map<string, number>();
+  const unique_count = new Map<string, number>();
+  const repeat_count = new Map<string, number>();
+  const fingerprints = new Map<string, string[]>();
+  const progress = new Map<string, boolean>();
+  const missing_telemetry = new Map<string, boolean>();
+  let duplicates = 0;
+  let withoutIdentity = 0;
+  let withoutArgument = 0;
+  let withoutResult = 0;
+  let withoutFingerprint = 0;
+  const seen = new Set<string>();
+  const occurrences = new Map<string, Map<string, number>>();
+  const fpOrder = new Map<string, string[]>();
 
-    // Forma v2: content[].name
-    if (Array.isArray(msg.content)) for (const item of msg.content) {
-      if (!item || typeof item !== "object") continue;
-      const it = item as { type?: unknown; name?: unknown };
-      if (it.type === "tool" && typeof it.name === "string") {
-        const agent = msg.info?.agent ?? "unknown";
-        add_identity(agent, it.name);
-      }
+  for (const record of records) {
+    // Dedupe por identidad declarada; sin identidad, huella determinista de
+    // mensaje+posición (el mismo evento repetido no cuenta doble).
+    const dedupeKey = record.identity
+      ? "id:" + record.identity
+      : "msg:" + record.messageKey + "#" + record.partIndex + ":" + record.shape + ":" + record.tool;
+    if (seen.has(dedupeKey)) { duplicates += 1; continue; }
+    seen.add(dedupeKey);
+    const agent = record.agent ?? "unknown";
+    if (!identities.has(agent)) identities.set(agent, []);
+    const agentTools = identities.get(agent)!;
+    if (!agentTools.includes(record.tool)) agentTools.push(record.tool);
+    calls.set(record.tool, (calls.get(record.tool) ?? 0) + 1);
+    const key = agent + ":" + record.tool;
+    let missing = false;
+    if (!record.identity) { withoutIdentity += 1; missing = true; }
+    if (!record.hasArgument) { withoutArgument += 1; missing = true; }
+    if (!record.hasResult) { withoutResult += 1; missing = true; }
+    // Argumento presente pero no serializable de forma estable ⇒ huella
+    // imposible: se declara desconocido, jamás se fabrica una huella.
+    if (record.hasArgument && !record.fingerprint) { withoutFingerprint += 1; missing = true; }
+    if (missing) missing_telemetry.set(key, true);
+    if (record.fingerprint) {
+      const byFp = occurrences.get(key) ?? new Map<string, number>();
+      byFp.set(record.fingerprint, (byFp.get(record.fingerprint) ?? 0) + 1);
+      occurrences.set(key, byFp);
+      const fps = fpOrder.get(key) ?? [];
+      if (!fps.includes(record.fingerprint)) fps.push(record.fingerprint);
+      fpOrder.set(key, fps);
     }
   }
-
+  for (const [key, byFp] of occurrences) {
+    let repeats = 0;
+    for (const n of byFp.values()) repeats += Math.max(0, n - 1);
+    repeat_count.set(key, repeats);
+    const fps = fpOrder.get(key) ?? [];
+    unique_count.set(key, fps.length);
+    fingerprints.set(key, fps);
+    // Progreso: aparición de huellas NUEVAS a lo largo del orden de mensajes.
+    progress.set(key, fps.length > 1);
+  }
+  const status: OpenCodeToolTelemetry["telemetryStatus"] = records.length === 0
+    ? "empty"
+    : (withoutIdentity + withoutArgument + withoutResult + withoutFingerprint) === 0
+      ? "complete"
+      : "partial";
+  // Conversión final a objeto plano: cada clave se define como propiedad
+  // PROPIA (Object.fromEntries usa CreateDataProperty, jamás el setter de
+  // Object.prototype), así "__proto__" serializa como clave en JSON y los
+  // conteos no se contaminan con la herencia del prototipo.
   return {
-    identities: identities,
-    unique_count: unique_count,
-    repeat_count: repeat_count,
-    progress: progress,
-    missing_telemetry: missing_telemetry,
+    telemetryStatus: status,
+    totalCalls: records.length - duplicates,
+    duplicates,
+    identities: Object.fromEntries(identities),
+    calls: Object.fromEntries(calls),
+    unique_count: Object.fromEntries(unique_count),
+    repeat_count: Object.fromEntries(repeat_count),
+    fingerprints: Object.fromEntries(fingerprints),
+    progress: Object.fromEntries(progress),
+    missing_telemetry: Object.fromEntries(missing_telemetry),
+    unknown: { withoutIdentity, withoutArgument, withoutResult, withoutFingerprint }
   };
 }

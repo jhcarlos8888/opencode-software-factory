@@ -358,3 +358,93 @@ test("metrics-only historical response is recovered atomically from retained rep
   assert.deepEqual(snapshot.rounds[0]!.run.summary!.approvals, prior.approvals);
   assert.equal(database.recoverMetricsOnlySummaries(), 0);
 });
+
+// RC8: integridad de handoffs persistidos y vistas explícitas de eventos.
+
+test("RC8: handoff output persists the full record with chunks and metadata without content or chunks", async () => {
+  const { prepareHandoffOutput, createHandoffId } = await import("./orchestration.js");
+  const runId = "handoff-chunks-run";
+  const threadId = "handoff-chunks-thread";
+  const agentRunId = "handoff-chunks-agent";
+  database.createWorkThread({ id: threadId, projectPath: isolatedStateDir, objective: "Probar troceado de handoff." });
+  database.createExecutionRecords({
+    id: runId, threadId, roundNumber: 1, configurationSnapshot: null, continuityContext: "",
+    projectPath: isolatedStateDir, instructions: "Probar troceado de handoff.",
+    status: "running", startedAt: new Date().toISOString()
+  }, [{
+    id: agentRunId, agentId: "tester", engine: "opencode", modelId: "test-model",
+    permissionProfile: "read-only", status: "running"
+  }]);
+  const handoffId = createHandoffId("tester", runId);
+  const critical = "DATO_CRITICO_FINAL_9f3a_db";
+  const output = prepareHandoffOutput(handoffId + "\n" + "detalle. ".repeat(8000) + "\n" + critical, handoffId);
+  assert.equal(output.truncated, true);
+  database.updateExecutionAgent(agentRunId, { status: "succeeded", handoffOutput: output });
+
+  // El registro completo (con chunks) se recupera desde handoff_output_json.
+  const recovered = database.getExecutionAgentHandoffOutput(runId, agentRunId);
+  assert.ok(recovered);
+  assert.equal(recovered!.content, output.content);
+  assert.equal(recovered!.truncated, true);
+  assert.deepEqual(recovered!.contentChunks, output.contentChunks);
+  assert.equal(recovered!.sourceSha256, output.sourceSha256);
+  assert.equal(recovered!.contentChunks?.join("").endsWith(critical), true);
+
+  // Los metadatos NUNCA llevan content ni contentChunks.
+  const disk = new DatabaseSync(join(isolatedStateDir, "control-center", "control-center.sqlite"));
+  try {
+    const row = disk.prepare(
+      "SELECT handoff_output_json AS full, handoff_output_meta_json AS meta FROM execution_agents WHERE id = ?"
+    ).get(agentRunId) as { full: string; meta: string };
+    const metadata = JSON.parse(row.meta) as Record<string, unknown>;
+    assert.equal("content" in metadata, false);
+    assert.equal("contentChunks" in metadata, false);
+    assert.equal(metadata.sourceSha256, output.sourceSha256);
+    assert.equal(metadata.sourceStoredFully, true);
+    const full = JSON.parse(row.full) as Record<string, unknown>;
+    assert.equal(full.content, output.content);
+    assert.deepEqual(full.contentChunks, output.contentChunks);
+  } finally {
+    disk.close();
+  }
+});
+
+test("RC8: oversized execution events persist an explicit bounded view that keeps the critical tail", () => {
+  const runId = "event-bounds-run";
+  const threadId = "event-bounds-thread";
+  const agentRunId = "event-bounds-agent";
+  database.createWorkThread({ id: threadId, projectPath: isolatedStateDir, objective: "Probar límite de eventos." });
+  database.createExecutionRecords({
+    id: runId, threadId, roundNumber: 1, configurationSnapshot: null, continuityContext: "",
+    projectPath: isolatedStateDir, instructions: "Probar límite de eventos.",
+    status: "running", startedAt: new Date().toISOString()
+  }, [{
+    id: agentRunId, agentId: "architect", engine: "claude", modelId: "test-model",
+    permissionProfile: "read-only", status: "running"
+  }]);
+  const critical = "DATO_CRITICO_FINAL_9f3a_event";
+  const longMessage = "INICIO_DEL_INFORME ".repeat(900) + critical;
+  assert.ok(longMessage.length > 12000);
+  database.addExecutionEvent(runId, "DELEGATE", "handoff-observed", longMessage, agentRunId);
+  const snapshot = database.getExecutionSnapshot(runId)!;
+  const stored = snapshot.events.find((event) => event.kind === "handoff-observed");
+  assert.ok(stored);
+  assert.ok(stored!.message.length <= 12000);
+  assert.match(stored!.message, /EVENTO RECORTADO POR EL LEDGER/);
+  assert.match(stored!.message, /longitud original \d+ caracteres/);
+  assert.match(stored!.message, /get_handoff/);
+  assert.ok(stored!.message.endsWith(critical));
+  // Usage is structured accounting: even long JSON remains valid, exact and
+  // available to the ledger; the display limit must not erase consumption.
+  const usage = JSON.stringify({engine:"opencode",usage:{input:1234,output:567},usageKnown:true,
+    toolTelemetry:{fingerprints:Array.from({length:700},(_,i)=>String(i).padStart(32,"0"))}});
+  assert.ok(usage.length>12000);
+  database.addExecutionEvent(runId,"DELEGATE","usage-tokens",usage,agentRunId);
+  const usageEvent=database.getExecutionSnapshot(runId)!.events.find(e=>e.kind==="usage-tokens");
+  assert.equal(usageEvent?.message,usage);
+  assert.deepEqual(JSON.parse(usageEvent!.message).usage,{input:1234,output:567});
+  // Un mensaje dentro del límite queda intacto.
+  database.addExecutionEvent(runId, "TEST", "info", "MENSAJE_CORTO_INTACTO", agentRunId);
+  const shortSnapshot = database.getExecutionSnapshot(runId)!;
+  assert.ok(shortSnapshot.events.some((event) => event.message === "MENSAJE_CORTO_INTACTO"));
+});

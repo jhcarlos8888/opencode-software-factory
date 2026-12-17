@@ -277,18 +277,61 @@ Empieza siempre por `/factory:doctor` y `/factory:status` dentro de Claude Code.
 Comandos reales de esta versión (resultados registrados en el [doc 24](docs/claude-native-factory/24-mision-x.md), el [doc 25](docs/claude-native-factory/25-cierre-tecnico-rc6.md) y el [doc 26](docs/claude-native-factory/26-mision-final-operativa.md)):
 
 ```bash
-python3 -m pytest native/test_pilot.py -q                                   # 78/78
-python3 -W error::ResourceWarning -m unittest native.test_pilot              # 78/78 OK
+python3 -W error::ResourceWarning -m unittest native.test_pilot              # 113/114 + fixture corregido y revalidado 1/1 (doc 44)
+python3 scripts/extract-metrics.test.py                                      # 29/29 OK
 python3 scripts/provision-provider-secrets.test.py                           # 8/8 OK
 bash scripts/verify-factory.sh                                               # estricto, PASS (×2)
-(cd control-center && npm run verify)                                        # orquestación 687 ✔ + tipos + estricto
-claude plugin validate --strict                                              # artefacto y marketplace, PASS
+(cd control-center && npm run verify)                                        # orquestación 749 ✔ + 22 scripts ✔, 0 fallos, + tipos + auditoría
+claude plugin validate native/dist/factory --strict                         # PASS
+control-center/node_modules/.bin/tsx native/scripts/native-optimization-benchmark.mts --json  # exit 0, 5 casos, invariantes 0 (caracteres de prompt, no tokens)
+python3 scripts/extract-metrics.py                                           # extractor métricas RC8 con duraciones reales
 ```
 
-El artefacto se reconstruye sin reutilizar restos de versiones anteriores:
+Optimización nativa opt-in (`FACTORY_NATIVE_ADAPTIVE_OPTIMIZATION=1`; solo el
+literal `"1"` activa; por defecto desactivada y byte-idéntica en los campos y
+eventos de optimización; la instrumentación `toolTelemetry` de `get_usage` es
+P0 preexistente y no depende del flag): contexto
+selectivo de skills sobre el catálogo multi-raíz (16 skills) con dedupe
+exacto y límite de bloque, presupuestos adaptativos consultivos, concurrencia
+por olas y disponibilidad de proveedor con colector readOnly de FAMR (el veto
+procede SOLO de `cooldown`/`exhausted` explícitos del candidato requerido;
+si FAMR admite una alternativa no vetada se conserva su ruta habitual, sin
+segundo router. `unknown` no veta; ciclos solo advisory). No se midió inferencia real: los benchmarks
+son de caracteres sobre fixtures sintéticos y en modo `selected` el prompt
+crece (no es un ahorro).
+
+**Integridad de handoffs (siempre activa, independiente del flag):** el
+ledger conserva informes observados íntegros y redactados, verifica sus
+hashes/longitudes y bloquea la sustitución por declaraciones del
+coordinador. `get_handoff` recupera páginas verificadas del mismo proyecto;
+`run_delegation.handoffRefs` transfiere hasta seis informes observados de
+la misma ronda a otro especialista, comprobados antes de reservar. El
+contexto compuesto tiene un límite explícito de 90.000 caracteres UTF-16
+(antes del sufijo del runtime); superar el límite produce un error, nunca
+un recorte silencioso. El registro puede almacenar hasta 2.000.000
+caracteres; los ejecutores pueden tener límites de transporte inferiores.
+Los originales históricos ya truncados no se reconstruyen por inferencia.
+Mantener la optimización experimental desactivada en uso diario hasta medir
+su beneficio real. Ver doc 44 para las pruebas de ambos motores.
+
+Mejoras de instrumentación y telemetría (commits P0-P2):
+
+- `countOpenCodeToolCalls` conserva su contrato `Record<string, number>` de NOMBRE de herramienta → conteo: sin fingerprints ni claves numeradas. Los agregadores internos usan `Map` y la conversión final define cada clave como propiedad propia (`Object.fromEntries` usa CreateDataProperty, no el setter de `Object.prototype`): una herramienta llamada `__proto__`, `constructor` o `toString` cuenta como dato, sin contaminar la herencia ni producir `NaN`.
+- `trackCodeToolUsage` es la telemetría complementaria SEPARADA (`OpenCodeToolTelemetry`): `telemetryStatus` (`empty`/`complete`/`partial`), `totalCalls`, `duplicates`, `identities` (agentes → herramientas), `calls`, `unique_count`, `repeat_count`, `fingerprints`, `progress` (huellas nuevas a lo largo del orden de mensajes), `missing_telemetry` y `unknown` (`withoutIdentity`/`withoutArgument`/`withoutResult`/`withoutFingerprint`). La huella es el prefijo hex de 16 caracteres del SHA-256 del JSON canónico del argumento COMPLETO (claves ordenadas, profundidad acotada): el argumento crudo NUNCA se guarda, y no hay huella si el argumento no es serializable de forma estable (`undefined`, función, símbolo), hay un ciclo o supera la profundidad 32 — se declara desconocido, jamás se fabrica una huella parcial.
+- `native/runtime/delegate.mts` adjunta esa telemetría de forma ADITIVA (campo `toolTelemetry`) junto a `toolCalls`; `native/runtime/ledger.mts` la agrega por evento en `get_usage` con estado consolidado: sin eventos con telemetría ⇒ `unknown`; cualquier evento sin `toolTelemetry`, o con `telemetryStatus` `partial`/`empty`/inválido/ausente ⇒ `partial`; `complete` SOLO si todos los eventos usage-tokens traen `toolTelemetry` con `telemetryStatus` `complete`. El índice plano de llamadas (`calls`) se acumula con prototipo nulo para tolerar claves especiales sin contaminación y conserva solo valores numéricos positivos.
+- El extractor `scripts/extract-metrics.py` lee estructuras auténticas (`run.rows`/`agents.rows`/`events.rows`/`reservations.rows`) y produce reportes JSON normalizados: duraciones reales desde `started_at`/`finished_at` (`durationSeconds: null` si alguna marca no es parseable o las dos no son comparables — una naive y otra aware), toolCalls por agente y tipo con la telemetría auténtica en la sección explícita `toolCalls.telemetry`, tokens Claude+OpenCode, y reconciliación de reservas SIN doble conteo (`settled` describe el mismo consumo que los eventos usage-tokens: se agrega por separado, jamás se suma). NO se fabrican huellas de grep u otra herramienta: si la evidencia no contiene telemetría auténtica de argumentos, reporta `grepFingerprints: "unavailable"`.
+
+El artefacto nativo se reconstruye sin reutilizar restos de versiones anteriores y con respaldo del artefacto previo. `native/build.py` se NIEGA a sobrescribir un artefacto existente (aborta con «Existing artifact preserved; remove reviewed generated native/dist/factory manually or build in fresh worktree»), así que el procedimiento oficial es uno de estos dos:
 
 ```bash
-rm -rf native/dist && python3 native/build.py
+# a) Reconstrucción con respaldo automático del artefacto previo:
+#    factory-claude.sh mueve el artefacto actual a
+#    $FACTORY_BACKUPS_DIR/pre-update-<fecha>/factory-dist, ejecuta
+#    native/build.py y valida el resultado con claude plugin validate --strict.
+FACTORY_BACKUPS_DIR="$HOME/.local/state/factory-integration-backups" bash scripts/factory-claude.sh update
+
+# b) Alternativa equivalente: build en un worktree limpio (sin artefacto
+#    previo en native/dist), con las pruebas del piloto contra el dist nuevo.
 ```
 
 ## Limitaciones honestas
@@ -314,6 +357,6 @@ Estas acciones se ejecutaron posteriormente en la cuenta de aceptación RC8. En 
 
 ## Documentación técnica y modalidades anteriores
 
-- `docs/claude-native-factory/` — registro por misiones: planificación, FAMR, auditoría, Misión X (§1–§5), cierre técnico RC6 (doc 25), Misión final operativa (doc 26), cierre de instalación RC8 (doc 27), instalación/primer uso (doc 28), configuración económica y OpenRouter por motor (docs 29–30), cierre de contingencias (doc 31) aceptación operativa definitiva RC8 (doc 32), aceptación funcional de equipo completo (doc 33), cierre de trazabilidad RC8 (doc 34), uso real Quick/Adaptive (doc 35), habilitación efectiva de desarrollo (doc 36), cierre del flujo diario con Deep final 7/7 (doc 37) y transición al uso profesional con Java, seguridad y métricas (doc 38).
+- `docs/claude-native-factory/` — registro por misiones: planificación, FAMR, auditoría, Misión X (§1–§5), cierre técnico RC6 (doc 25), Misión final operativa (doc 26), cierre de instalación RC8 (doc 27), instalación/primer uso (doc 28), configuración económica y OpenRouter por motor (docs 29–30), cierre de contingencias (doc 31) aceptación operativa definitiva RC8 (doc 32), aceptación funcional de equipo completo (doc 33), cierre de trazabilidad RC8 (doc 34), uso real Quick/Adaptive (doc 35), habilitación efectiva de desarrollo (doc 36), cierre del flujo diario con Deep final 7/7 (doc 37), transición al uso profesional con Java, seguridad y métricas (doc 38), línea base reproducible RC8 (doc 39), telemetría de huellas y detección de ciclos improductivos (doc 40), contexto selectivo de skills (doc 41), presupuestos adaptativos (doc 42), concurrencia y disponibilidad de proveedor (doc 43), validación comparativa (doc 44) y pendientes operativos (doc 45).
 - `README-legacy.md` — instalación clásica de OpenCode y Control Center web, conservados como modalidad separada y alternativa de continuidad. La edición nativa es el plugin de Claude Code descrito aquí; no introduces ni necesitas otro orquestador ni otra interfaz web.
 - `native/README.md` y `native/plugin/README.md` — resumen técnico del runtime y del plugin.

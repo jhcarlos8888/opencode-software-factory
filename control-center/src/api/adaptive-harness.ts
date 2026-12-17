@@ -18,6 +18,19 @@ export interface AdaptiveHarnessProfile {
   selectiveHandoffs: boolean;
   /** Fase 4: roster por niveles 1-4 en lugar del equipo fijo de 5-6 agentes. */
   adaptiveRoster: boolean;
+  /**
+   * Contexto selectivo de skills: bloque aditivo con evidencia íntegra y
+   * procedencia derivada del catálogo `.opencode/skills`. Opcional para no
+   * romper perfiles previos; se activa junto al resto del harness.
+   */
+  selectiveContext?: boolean;
+  /**
+   * Fase 10 (opt-in): presupuestos de la vista selectiva planificados por
+   * rol/nivel y concurrencia por olas derivada del planificador determinista.
+   * Opcional para no romper perfiles previos; sin la marca, los prompts y los
+   * grupos de olas conservan el comportamiento certificado anterior.
+   */
+  adaptiveOptimization?: boolean;
 }
 
 export const ADAPTIVE_HARNESS_ENV_VAR = "FACTORY_ADAPTIVE_HARNESS";
@@ -42,7 +55,9 @@ export function resolveAdaptiveHarness(
     enabled,
     promptDedup: enabled,
     selectiveHandoffs: enabled,
-    adaptiveRoster: enabled
+    adaptiveRoster: enabled,
+    selectiveContext: enabled,
+    adaptiveOptimization: enabled
   };
 }
 

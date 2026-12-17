@@ -656,6 +656,10 @@ export interface ExecutionConfigurationSnapshot {
     promptDedup: boolean;
     selectiveHandoffs: boolean;
     adaptiveRoster: boolean;
+    /** Campo aditivo; ausente en registros históricos. */
+    selectiveContext?: boolean;
+    /** Campo aditivo (Fase 10, opt-in); ausente en registros históricos. */
+    adaptiveOptimization?: boolean;
   };
   /** Nivel 1-4 del roster adaptativo, solo cuando adaptiveRoster se aplicó. */
   adaptiveTier?: number;
@@ -881,7 +885,9 @@ export function updateExecutionAgent(
     values.push(output ? JSON.stringify(output) : null);
     fields.push("handoff_output_meta_json = ?");
     if (output) {
-      const { content: _content, ...metadata } = output;
+      // Los metadatos NUNCA llevan el contenido ni los trozos del original:
+      // el registro completo vive solo en handoff_output_json.
+      const { content: _content, contentChunks: _contentChunks, ...metadata } = output;
       values.push(JSON.stringify(metadata));
     } else {
       values.push(null);
@@ -891,6 +897,29 @@ export function updateExecutionAgent(
   values.push(id);
   db.prepare(`UPDATE execution_agents SET ${fields.join(", ")} WHERE id = ?`).run(...(values as Array<string | number | null>));
 }
+export const MAX_EXECUTION_EVENT_CHARS = 12000;
+const EXECUTION_EVENT_TRUNCATION_MARKER =
+  "\n\n[EVENTO RECORTADO POR EL LEDGER: longitud original {ORIGINAL_LENGTH} caracteres; límite " +
+  MAX_EXECUTION_EVENT_CHARS + " caracteres. La vista NO es el texto íntegro: el informe completo del" +
+  " agente queda persistido en el handoff de la ejecución y se recupera con get_handoff (paginado y" +
+  " verificable por sha256/longitud) a partir del ledger.]\n\n";
+
+/** Vista explícita y acotada de un evento: si el texto entra, se guarda
+ * intacto; si no, se conserva un prefijo y el FINAL crítico alrededor de un
+ * marcador que declara la longitud original y cómo recuperar el informe
+ * íntegro. Jamás un recorte silencioso. */
+export function boundedExecutionEventMessage(message: string, kind?: string): string {
+  if (message.length <= MAX_EXECUTION_EVENT_CHARS) return message;
+  const marker = (kind === "handoff-observed" ? EXECUTION_EVENT_TRUNCATION_MARKER : "\n\n[EVENTO RECORTADO POR EL LEDGER: longitud original {ORIGINAL_LENGTH} caracteres; vista parcial, no evidencia íntegra.]\n\n")
+    .replace("{ORIGINAL_LENGTH}", String(message.length));
+  const available = MAX_EXECUTION_EVENT_CHARS - marker.length;
+  const prefixLength = Math.max(0, Math.ceil(available * 0.55));
+  const suffixLength = Math.max(0, available - prefixLength);
+  return message.slice(0, prefixLength) +
+    marker +
+    (suffixLength > 0 ? message.slice(-suffixLength) : "");
+}
+
 export function addExecutionEvent(
   runId: string,
   area: string,
@@ -898,10 +927,19 @@ export function addExecutionEvent(
   message: string,
   agentRunId: string | null = null
 ): void {
+  // Structured usage is an accounting record, not a display string. Cutting
+  // JSON at the display limit silently drops consumption on JSON.parse.
+  const structured = kind === "usage-tokens" || kind === "provider-availability" ||
+    kind === "delegation-optimized" || kind === "tool-cycle-signal" ||
+    (kind === "handoff-recorded" && message.startsWith("{"));
+  if (structured && message.length > 2_000_000) {
+    throw new RangeError("Evento estructurado supera el límite de almacenamiento; no se registra un JSON parcial.");
+  }
+  const stored = structured ? message : boundedExecutionEventMessage(message, kind);
   db.prepare(`
     INSERT INTO execution_events (run_id, agent_run_id, created_at, area, kind, message)
     VALUES (?, ?, ?, ?, ?, ?)
-  `).run(runId, agentRunId, new Date().toISOString(), area, kind, message.slice(0, 12000));
+  `).run(runId, agentRunId, new Date().toISOString(), area, kind, stored);
 }
 export function createExecutionDecision(decision: Omit<ExecutionDecisionRecord, "status" | "response" | "createdAt" | "resolvedAt">): void {
   db.prepare(`

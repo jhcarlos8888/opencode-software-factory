@@ -411,60 +411,159 @@ PY
       info "-- playwright: SIN Chromium compatible (instala con \`npx playwright install chromium\` o fija FACTORY_PLAYWRIGHT_EXECUTABLE; la fábrica jamás descarga)"
     fi
   fi
-  # Misión IV §4: contingencia LM Studio (local, preparada; servidor = app del operador)
-  # Diagnóstico mejorado: distinguir disponibilidad del servidor del registro habilitado
-  LM_STUDIO_URL="http://127.0.0.1:1234/v1/models"
-  LM_STUDIO_AVAILABLE="no"
-  if curl -fsS --max-time 2 "$LM_STUDIO_URL" >/dev/null 2>&1; then
-    LM_STUDIO_AVAILABLE="yes"
+  # Misión IV §4: contingencia LM Studio (local, preparada; servidor = app del operador).
+  # Diagnóstico en 4 EJES INDEPENDIENTES (nunca mezclados):
+  #   a) SERVIDOR:    probe HTTP a /v1/models (URL configurable para tests vía
+  #                   FACTORY_DOCTOR_LMSTUDIO_URL; o derivada de
+  #                   FACTORY_COORDINATOR_LMSTUDIO_URL; default 127.0.0.1:1234).
+  #   b) PROVEEDOR:   fila router_providers provider_id='lmstudio' del registro FAMR.
+  #   c) MODELOS:     filas router_models provider_id='lmstudio'
+  #                   (cooldown_until se evalúa INDEPENDIENTEMENTE de status:
+  #                   cooldown_until vigente o no interpretable ⇒ NO elegible
+  #                   aunque status sea 'active'; cooldown vencido ⇒ bucket
+  #                   propio 'cooldown (cooldown vencido)', nunca activo).
+  #   d) HERRAMIENTAS: eligibility_json.toolsVerified===true por modelo.
+  # Los errores de consulta al registro FAMR NUNCA se degradan a "deshabilitado":
+  # se reportan con línea explícita de ERROR y el doctor termina con rc != 0.
+  local DOCTOR_LMSTUDIO_RC=0
+  local LM_STUDIO_URL="${FACTORY_DOCTOR_LMSTUDIO_URL:-}"
+  if [[ -z "$LM_STUDIO_URL" && -n "${FACTORY_COORDINATOR_LMSTUDIO_URL:-}" ]]; then
+    LM_STUDIO_URL="${FACTORY_COORDINATOR_LMSTUDIO_URL%/}/v1/models"
   fi
-  # Consultar registro: proveedor habilitado y modelo elegible
-  LM_STUDIO_ENABLED="no"
-  LM_STUDIO_ELIGIBLE="no"
-  if [[ -f "$(db_path "$state")" ]]; then
-    LM_STUDIO_ENABLED="$(python3 - "$state" <<'PY2'
-import sqlite3,sys,pathlib
-state=pathlib.Path(sys.argv[1]); db=state/"control-center/control-center.sqlite"
-c=sqlite3.connect(f"file:{db}?mode=ro",uri=True)
-# Verificar agent_assignments.enable para proveedores lmstudio
-try:
-    r = c.execute("SELECT COUNT(*) FROM agent_assignments WHERE agent_id='cloud-arbiter' AND permission_profile='read-only'").fetchone()
-    print("1" if r and r[0] > 0 else "0")
-except: print("0")
-PY2
-)"; fi
-  # Verificar model_profiles elegibilidad
-  if [[ -f "$(db_path "$state")" && "$LM_STUDIO_ENABLED" == "1" ]]; then
-    LM_STUDIO_ELIGIBLE="$(python3 - "$state" <<'PY3'
-import sqlite3,sys,pathlib
-state=pathlib.Path(sys.argv[1]); db=state/"control-center/control-center.sqlite"
-c=sqlite3.connect(f"file:{db}?mode=ro",uri=True)
-try:
-    # Verificar router_models con provider lmstudio y toolsVerified
-    r = c.execute("SELECT COUNT(*) FROM router_models WHERE provider='lmstudio' AND toolsVerified=1").fetchone()
-    print("1" if r and r[0] > 0 else "0")
-except: print("0")
-PY3
-)"; fi
-  if [[ "$LM_STUDIO_AVAILABLE" == "yes" ]]; then
-    if [[ "$LM_STUDIO_ENABLED" == "1" && "$LM_STUDIO_ELIGIBLE" == "1" ]]; then
-      info "-- lmstudio: servidor local ACTIVO en 127.0.0.1:1234 Y proveedor habilitado+verificado en registro"
-    elif [[ "$LM_STUDIO_ENABLED" == "1" && "$LM_STUDIO_ELIGIBLE" != "1" ]]; then
-      info "-- lmstudio: servidor local ACTIVO en 127.0.0.1:1234 PERO proveedor habilitado SIN toolsVerificado (requiere habilitación humana)"
-    elif [[ "$LM_STUDIO_ENABLED" != "1" && "$LM_STUDIO_ELIGIBLE" == "1" ]]; then
-      info "-- lmstudio: servidor local ACTIVO en 127.0.0.1:1234 PERO proveedor NO habilitado en agente_assignments (aunque profile parezca elegible)"
-    else
-      info "-- lmstudio: servidor local ACTIVO en 127.0.0.1:1234 PERO proveedor no registrado ni habilitado"
-    fi
+  LM_STUDIO_URL="${LM_STUDIO_URL:-http://127.0.0.1:1234/v1/models}"
+  local LM_STUDIO_SERVER="inactivo"
+  if curl -fsS --max-time 2 "$LM_STUDIO_URL" >/dev/null 2>&1; then
+    LM_STUDIO_SERVER="activo"
+  fi
+  if [[ "$LM_STUDIO_SERVER" == "activo" ]]; then
+    info "-- lmstudio: SERVIDOR: ACTIVO ($LM_STUDIO_URL)"
   else
-    if [[ "$LM_STUDIO_ENABLED" == "1" || "$LM_STUDIO_ELIGIBLE" == "1" ]]; then
-      info "-- lmstudio: servidor apagado (contingencia preparada). El registro indica habilitación parcial: active LM Studio → carga modelo GGUF → pestaña Local Server → Start Server (1234); luego verifique con este doctor."
-    else
-      info "-- lmstudio: servidor apagado (contingencia preparada y deshabilitada). Activación exacta: abre LM Studio → carga el modelo GGUF → pestaña Local Server → Start Server (1234); verifique con este doctor y solo entonces habilite el proveedor por CLI humana."
+    info "-- lmstudio: SERVIDOR: INACTIVO ($LM_STUDIO_URL). Contingencia preparada: abre LM Studio → carga el modelo GGUF → pestaña Local Server → Start Server (1234); luego verifique con este doctor."
+  fi
+  if [[ -f "$(db_path "$state")" ]]; then
+    local LM_STUDIO_REG_RC=0 LM_STUDIO_REG_OUT=""
+    LM_STUDIO_REG_OUT="$(python3 - "$state" <<'PYLMDOCTOR'
+import sqlite3,sys,json,pathlib,datetime
+state=pathlib.Path(sys.argv[1]); db=state/"control-center/control-center.sqlite"
+try:
+    c=sqlite3.connect(f"file:{db}?mode=ro",uri=True)
+    tabs={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "router_providers" not in tabs and "router_models" not in tabs:
+        # Registro FAMR nunca inicializado: proveedor no registrado, NO es error.
+        print("-- lmstudio: PROVEEDOR: NO REGISTRADO (registro FAMR sin inicializar: no hay tablas router_*; habilítalo solo por canal humano, tras verificar servidor y herramientas)")
+        print("-- lmstudio: MODELOS: NINGUNO (registro FAMR sin inicializar)")
+        print("-- lmstudio: HERRAMIENTAS: sin modelos que evaluar (registro FAMR sin inicializar)")
+        sys.exit(0)
+    provs=c.execute("SELECT enabled,harness,kind,privacy,connection_ref FROM router_providers WHERE provider_id='lmstudio'").fetchall()
+    if not provs:
+        print("-- lmstudio: PROVEEDOR: NO REGISTRADO en router_providers (habilitación solo por canal humano, tras verificar servidor y herramientas)")
+    else:
+        en,ha,ki,pr,cr=provs[0]
+        cref=cr if cr else "VACÍO (connection_ref nulo)"
+        if en==1:
+            print(f"-- lmstudio: PROVEEDOR: HABILITADO (router_providers enabled=1; harness={ha}; kind={ki}; privacy={pr}; connection_ref={cref})")
+        else:
+            print(f"-- lmstudio: PROVEEDOR: DESHABILITADO (router_providers enabled=0; harness={ha}; kind={ki}; privacy={pr}; connection_ref={cref})")
+    models=c.execute("SELECT model_id,status,cooldown_until,eligibility_json FROM router_models WHERE provider_id='lmstudio'").fetchall()
+    now=datetime.datetime.now(datetime.timezone.utc)
+    def _ts(x):
+        if not x: return None
+        try:
+            dt=datetime.datetime.fromisoformat(str(x).replace("Z","+00:00"))
+            # Fecha naive (sin offset) ⇒ interpretar como UTC para poder
+            # compararla con now (aware); con offset se respeta tal cual.
+            # Sin esta normalización, la comparación naive/aware lanza
+            # TypeError y el except global abortaría el doctor (rc 3) en vez
+            # de aplicar el fail-closed previsto.
+            if dt.tzinfo is None: dt=dt.replace(tzinfo=datetime.timezone.utc)
+            return dt
+        except ValueError: return None
+    if not models:
+        print("-- lmstudio: MODELOS: NINGUNO en router_models para provider_id='lmstudio' (sin modelo elegible)")
+        print("-- lmstudio: HERRAMIENTAS: sin modelos que evaluar")
+    else:
+        det=[]; act=coo=dis=venc=0
+        for mid,st,cdu,el in models:
+            eff=(st or "").lower(); note=""
+            cdt=_ts(cdu)
+            if cdu and (cdt is None or cdt>now):
+                # Cooldown VIGENTE, evaluado independientemente de status:
+                # el modelo NO es elegible aunque status sea 'active'. Fecha
+                # no interpretable ⇒ fail-closed (se considera vigente).
+                if cdt is not None:
+                    note=f" (cooldown vigente hasta {cdu})"
+                else:
+                    note=" (cooldown vigente: fecha no interpretable; fail-closed)"
+                coo+=1
+            elif cdt is not None:
+                # Cooldown VENCIDO: solo informativo; la clasificación depende
+                # de status (status='cooldown' vencido NUNCA se reporta como
+                # 'inactive' ni como activo).
+                note=" (cooldown vencido)"
+                if eff=="cooldown": venc+=1
+                elif eff=="active": act+=1
+                elif eff=="disabled": dis+=1
+            elif eff=="active":
+                act+=1
+            elif eff=="disabled":
+                dis+=1
+            elif eff=="cooldown":
+                note=" (status=cooldown sin cooldown_until interpretable)"
+            det.append(f"{mid}: {eff}{note}")
+        # Prioridad: activo real > cooldown vigente > disabled > cooldown
+        # vencido > sin modelos activos. 'cooldown vencido' va a su bucket
+        # propio (venc), jamás a activo.
+        if act: print(f"-- lmstudio: MODELOS: ELEGIBLE ({act} modelo(s) activo(s): {'; '.join(det)})")
+        elif coo: print(f"-- lmstudio: MODELOS: NO ELEGIBLE (cooldown vigente: {'; '.join(det)})")
+        elif dis: print(f"-- lmstudio: MODELOS: NO ELEGIBLE (status=disabled: {'; '.join(det)})")
+        elif venc: print(f"-- lmstudio: MODELOS: NO ELEGIBLE (cooldown vencido: {'; '.join(det)})")
+        else: print(f"-- lmstudio: MODELOS: NO ELEGIBLE (sin modelos activos: {'; '.join(det)})")
+        # d) Herramientas: criterio eligibility_json.toolsVerified===true por modelo
+        ver=nov=abs_=inv=0; tdet=[]
+        for mid,st,cdu,el in models:
+            if el is None or not str(el).strip():
+                abs_+=1; tdet.append(f"{mid}: eligibility_json ausente/vacío"); continue
+            try:
+                e=json.loads(el)
+            except ValueError:
+                inv+=1; tdet.append(f"{mid}: eligibility_json JSON INVÁLIDO"); continue
+            if not isinstance(e,dict):
+                inv+=1; tdet.append(f"{mid}: eligibility_json no es un objeto JSON"); continue
+            if e.get("toolsVerified") is True:
+                ver+=1; tdet.append(f"{mid}: toolsVerified=true")
+            elif "toolsVerified" in e:
+                nov+=1; tdet.append(f"{mid}: toolsVerified={json.dumps(e.get('toolsVerified'))}")
+            else:
+                abs_+=1; tdet.append(f"{mid}: toolsVerified ausente")
+        if ver: print(f"-- lmstudio: HERRAMIENTAS: VERIFICADAS (eligibility_json.toolsVerified=true; {'; '.join(tdet)})")
+        elif inv: print(f"-- lmstudio: HERRAMIENTAS: JSON INVÁLIDO en eligibility_json ({'; '.join(tdet)}); no se puede afirmar verificación")
+        elif nov: print(f"-- lmstudio: HERRAMIENTAS: NO VERIFICADAS (toolsVerified≠true: {'; '.join(tdet)}); habilitar requiere verificación humana")
+        else: print(f"-- lmstudio: HERRAMIENTAS: toolsVerified AUSENTE en eligibility_json ({'; '.join(tdet)}); no se puede afirmar verificación")
+    sys.exit(0)
+except sqlite3.Error as e:
+    print(f"-- lmstudio: ERROR de consulta al registro FAMR (sqlite: {e}); no se puede afirmar habilitación, elegibilidad ni verificación de herramientas")
+    sys.exit(3)
+except Exception as e:
+    print(f"-- lmstudio: ERROR de consulta al registro FAMR ({type(e).__name__}: {e}); no se puede afirmar habilitación, elegibilidad ni verificación de herramientas")
+    sys.exit(3)
+PYLMDOCTOR
+)" || LM_STUDIO_REG_RC=$?
+    if [[ -n "$LM_STUDIO_REG_OUT" ]]; then
+      printf '%s\n' "$LM_STUDIO_REG_OUT"
+    fi
+    if [[ "$LM_STUDIO_REG_RC" -ne 0 ]]; then
+      # Propagación explícita: error de consulta NO equivale a deshabilitado.
+      DOCTOR_LMSTUDIO_RC=3
+      if [[ -z "$LM_STUDIO_REG_OUT" ]]; then
+        info "-- lmstudio: ERROR de consulta al registro FAMR (el diagnóstico interno no produjo salida; rc=$LM_STUDIO_REG_RC)"
+      fi
     fi
   fi
   if [[ "${FACTORY_NATIVE_CLAUDE_REAL:-}" == "1" ]]; then info "gate Claude real: ACTIVO en este entorno"; else info "gate Claude real: inactivo (la sesión 'start' lo activará solo para ese proceso)"; fi
   if [[ -n "${FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL:-}" ]]; then info "AVISO: FACTORY_NATIVE_CLAUDE_ALLOW_UNSANDBOXED_REAL está heredada; el perfil operativo la ignora/retira."; fi
+  if [[ "$DOCTOR_LMSTUDIO_RC" -ne 0 ]]; then
+    return "$DOCTOR_LMSTUDIO_RC"
+  fi
 }
 
 gw_default_models() { # espejo de run-factory-gateway.sh (defaults sin secretos)

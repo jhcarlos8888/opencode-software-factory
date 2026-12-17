@@ -46,6 +46,10 @@ const server=createServer(async (req,res)=>{
   if(sub==="prompt"&&req.method==="POST"){
    const body=await readBody(req);
    const text=String(body.text??"");
+   // C1.1 (opt-in): registro de prompts recibidos para pruebas P4. Solo con
+   // FACTORY_MOCK_PROMPT_LOG definido; una línea JSON por prompt. Sin la
+   // variable el comportamiento es idéntico al previo.
+   if(process.env.FACTORY_MOCK_PROMPT_LOG){try{appendFileSync(process.env.FACTORY_MOCK_PROMPT_LOG,JSON.stringify({sessionId:id,prompt:text})+"\n");}catch{}}
    // Modo auditoría (contrato): solo para prompts del orquestador, marcados con
    // "FASE N ·", "Unidad de cobertura" o "Fingerprint". Las delegaciones
    // ordinarias conservan la respuesta de handoff.
@@ -79,14 +83,31 @@ const server=createServer(async (req,res)=>{
     // assistant (suma 1234/567, caché 100/2). SIN_TELEMETRIA reproduce la
     // ausencia total de telemetría (consumo desconocido, jamás estimado).
     s.noTelemetry=text.includes("SIN_TELEMETRIA");
-    const hid=(text.match(/HANDOFF-[A-Z0-9]+-[0-9A-F]{8}/)??[])[0];
+    const hid=(text.match(/HANDOFF-[A-Z0-9]+-[0-9A-F]{8}/g)??[]).at(-1);
+    // Opt-in RC8 (solo si el prompt contiene INFORME_LARGO_<n>): informe
+    // sintético largo y determinista, con un dato crítico al FINAL y un
+    // secreto cerca del final para verificar redacción. Se calcula en una
+    // variable APARTE (longReport): `report` se mantiene const con el literal
+    // original para que la inyección de sonda de las pruebas (replace exacto
+    // del literal `const report=...`) siga aplicando. Sin el disparador el
+    // mock conserva el comportamiento previo.
+    const longMatch=text.match(/INFORME_LARGO_(\d+)/);
+    const longReport=(!auditPrompt&&longMatch)?(()=>{
+     const n=longMatch[1];
+     const target=n==="1"?13000:n==="2"?52000:12000+1000*Number(n);
+     const line="Detalle determinista de la revisión estática: sección verificada sin hallazgos adicionales. ";
+     let body="Informe largo sintético (INFORME_LARGO_"+n+") del especialista simulado: análisis estático completado sobre el alcance entregado.\n";
+     while(body.length<target)body+=line;
+     body+="\nSección final: credenciales de prueba password=mock-secret-value para verificar redacción.\nDATO_CRITICO_FINAL_9f3a_"+n;
+     return (hid?hid+"\n\n":"")+body;
+    })():null;
     const report=auditPrompt?structured:((hid?hid+"\n\n":"HANDOFF-ID: ninguna (delegación simulada). ")+"Informe del especialista simulado: análisis estático completado sobre el alcance entregado. Credenciales de prueba password=mock-secret-value para verificar redacción.");
     const t1=s.noTelemetry?undefined:{input:1000,output:500,reasoning:7,cache:{read:80,write:2}};
     const t2=s.noTelemetry?undefined:{input:234,output:67,reasoning:3,cache:{read:20,write:0}};
     s.messages=[
      {id:"msg_user_1",info:{role:"user",finish:"stop"},parts:[{type:"text",text}]},
      {id:"msg_assistant_1",info:{role:"assistant",finish:"tool-calls",...(t1?{tokens:t1,cost:0}:{})},parts:[{type:"tool",tool:"read"}]},
-     {id:"msg_assistant_2",info:{role:"assistant",finish:"stop",...(t2?{tokens:t2,cost:0}:{})},parts:[{type:"text",text:report}]}
+     {id:"msg_assistant_2",info:{role:"assistant",finish:"stop",...(t2?{tokens:t2,cost:0}:{})},parts:[{type:"text",text:(!auditPrompt&&longMatch)?longReport:report}]}
     ];
     s.prompted=true;
    };

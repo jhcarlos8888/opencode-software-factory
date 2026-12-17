@@ -1,6 +1,10 @@
 import {createInterface} from "node:readline";
 import {planTask} from "../../control-center/src/api/task-planner.js";
 import {adaptiveRosterFromPlan,deriveWavePlan} from "../../control-center/src/api/adaptive-harness.js";
+import {planAdaptiveBudget} from "../../control-center/src/api/adaptive-optimization.js";
+// Fase B (opt-in): presupuestos adaptativos consultivos en plan_task.
+// Sin FACTORY_NATIVE_ADAPTIVE_OPTIMIZATION=1 la salida es byte-idéntica.
+import {isNativeAdaptiveOptimizationEnabled} from "./optimization.mjs";
 import {requiresFullTeamInstructions} from "../../control-center/src/api/orchestration.js";
 import {detectSecurityAuditIntent} from "../../control-center/src/api/security-audit-intent.js";
 const status={mode:"experimental-read-only",coordinator:"claude-code",available:["adaptive-planning","project-rooted-filesystem","advisory-agents","isolated-persistence-ledger","auditor-invariant-hooks","run-ledger","opencode-delegation-preparation","security-intent-detection","provider-profiles","security-audit-simulation","security-audit-profiles","remediation-revalidation-simulation","productive-engine-routes-gated","deterministic-certifier"],pending:["opencode-real-execution-authorization","audit-real-execution-authorization","claude-engine-productive-adapter"],authorizesExecution:false};
@@ -40,7 +44,20 @@ function call(name:unknown,a:unknown){
    roster={tier:4,agents:["architect","build","implementer","reviewer","tester","reverse","cloud-arbiter"],reasons:[...computed.reasons,"Modo Deep (Misión IV §2): equipo completo para máximo contraste."]};
    modeReasons.push("Modo Deep aplicado: equipo completo.");
  }
- return {kind:p.kind,depth:p.depth,securityOperation:p.securityOperation,changesExpected:p.changesExpected,mode,requestedMode,derivedMode,criticalPrecedence,modeReasons,roster,waves:deriveWavePlan(roster.agents),authorizesExecution:false,executionAvailable:false};
+ const result={kind:p.kind,depth:p.depth,securityOperation:p.securityOperation,changesExpected:p.changesExpected,mode,requestedMode,derivedMode,criticalPrecedence,modeReasons,roster,waves:deriveWavePlan(roster.agents),authorizesExecution:false,executionAvailable:false};
+ // Fase B (opt-in): presupuestos adaptativos ADITIVOS, solo con el flag.
+ if(isNativeAdaptiveOptimizationEnabled()){
+  const note="Presupuestos adaptativos consultivos; nunca amplían cápsulas base ni autorizan ejecución.";
+  try{
+   const adaptiveBudgets=roster.agents.map((agentId:string)=>{
+    const input:{agentId:string;tier:1|2|3|4;changesExpected?:boolean}={agentId,tier:roster.tier as 1|2|3|4};
+    if(p.changesExpected===true||p.changesExpected===false)input.changesExpected=p.changesExpected;
+    return planAdaptiveBudget(input);
+   });
+   (result as Record<string,unknown>).optimization={advisory:true,note,adaptiveBudgets};
+  }catch(e){(result as Record<string,unknown>).optimization={advisory:true,note,adaptiveBudgets:[],error:("Error: "+String(e)).slice(0,200)};}
+ }
+ return result;
 }
 const send=(m:unknown)=>process.stdout.write(JSON.stringify(m)+"\n");
 for await(const line of createInterface({input:process.stdin,crlfDelay:Infinity})){
